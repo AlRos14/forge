@@ -1144,13 +1144,24 @@ impl MergeService {
     }
 
     /// Rebuild the exact merge candidate and Gate evidence for a PR rework push
-    /// while its Task integration claim is held. An active Task review policy
-    /// must be pinned by the admitted v4 Gate revision.
+    /// while its Task integration claim is held. Review coverage is opt-in per
+    /// Task: without a current review policy there is no coverage condition to
+    /// refresh, so the push keeps the 0.9.2 path. With a policy, the admitted
+    /// Gate revision must be v4 and pin that policy.
     pub(crate) async fn ensure_current_gate_evaluation_for_pr_rework_push(
         &self,
         task_id: &str,
         evaluation_id: &str,
     ) -> Result<()> {
+        // C0 DR2 and the "Sin política" rule: existing Tasks without a policy
+        // keep the current behavior, and the V185 coverage guard is likewise a
+        // no-op for them.
+        if db::ReviewPolicyRepo::get_current_task_review_policy(&*self.db, task_id)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
         let evaluation = GateRepo::get_gate_evaluation(&*self.db, evaluation_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("GateEvaluation", evaluation_id.to_owned()))?;
@@ -1183,18 +1194,10 @@ impl MergeService {
                         format!("{}:{active_revision}", gate.id),
                     )
                 })?;
-        let current_review_policy =
-            db::ReviewPolicyRepo::get_current_task_review_policy(&*self.db, task_id).await?;
-        if current_review_policy.is_some() && active_policy.schema_version != 4 {
+        if active_policy.schema_version != 4 {
             return Err(ServiceError::Coordination {
                 code: "gate.review_coverage_missing",
                 message: "an active Task review policy requires a v4 merge-readiness Gate before PR rework can be pushed".to_owned(),
-            });
-        }
-        if active_policy.schema_version == 4 && current_review_policy.is_none() {
-            return Err(ServiceError::Coordination {
-                code: "gate.review_coverage_missing",
-                message: "the v4 merge-readiness Gate has no current Task review policy".to_owned(),
             });
         }
         let repository_set = TaskRepositorySetRepo::get_current(&*self.db, task_id)

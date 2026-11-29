@@ -311,6 +311,8 @@ fn review_range_coverage_applies_status_precedence() {
         ReviewCoverageStatus::NotRequired
     );
 
+    // C0.6 freezes `findings_open` above both `unchanged` and `in_review`
+    // (docs/plans/review-ranges.md, C0.6 "Precedencia de estado").
     rows.failing_result_lines.push("line".to_owned());
     assert_eq!(
         evaluate_coverage(&rows, &facts).status,
@@ -318,6 +320,17 @@ fn review_range_coverage_applies_status_precedence() {
     );
 
     checkpoint(&mut rows, "active", ReviewCheckpointState::InReview);
+    let findings_before_review = evaluate_coverage(&rows, &facts);
+    assert_eq!(
+        findings_before_review.status,
+        ReviewCoverageStatus::FindingsOpen
+    );
+    assert_eq!(
+        findings_before_review.active_checkpoint_id.as_deref(),
+        Some("active")
+    );
+
+    rows.failing_result_lines.clear();
     let in_review = evaluate_coverage(&rows, &facts);
     assert_eq!(in_review.status, ReviewCoverageStatus::InReview);
     assert_eq!(in_review.active_checkpoint_id.as_deref(), Some("active"));
@@ -328,6 +341,13 @@ fn review_range_coverage_applies_status_precedence() {
         evaluate_coverage(&rows, &unchanged).status,
         ReviewCoverageStatus::Unchanged
     );
+
+    rows.failing_result_lines.push("line".to_owned());
+    assert_eq!(
+        evaluate_coverage(&rows, &unchanged).status,
+        ReviewCoverageStatus::FindingsOpen
+    );
+    rows.failing_result_lines.clear();
 
     checkpoint(&mut rows, "blocked", ReviewCheckpointState::Blocked);
     let blocked = evaluate_coverage(&rows, &unchanged);
