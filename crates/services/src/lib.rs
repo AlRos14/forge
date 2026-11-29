@@ -334,6 +334,11 @@ impl From<db::DbError> for ServiceError {
                 }
             }
             db::DbError::DependencyGate => Self::DependencyGate,
+            db::DbError::TaskWorkspaceAuthorityBusy => Self::Coordination {
+                code: "coordination.turn_running",
+                message: "a Task-scoped coordination turn or workspace authority is still active; retry after it finishes"
+                    .to_owned(),
+            },
             db::DbError::AgentPaused { agent_id } => Self::AgentPaused { agent_id },
             db::DbError::QualityRequestBudgetExhausted => Self::Coordination {
                 code: "coordination.budget_exhausted",

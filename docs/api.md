@@ -89,6 +89,13 @@ listing it in `started_execution_ids`; read that exact Execution and its
 `execution_start_uncertain` state. Do not create another attempt or resend the
 Start automatically.
 
+An orchestrator action effect whose exact wake, Execution attempt, or TaskRole
+snapshot changed before the effect committed is rejected as
+`409 orchestrator_action.stale`; the effect is not written. This guard applies
+only to the action's creation event (`message.created`, `handoff.created`,
+`work_unit.created`, `proposal.created`), so later Human events on that entity
+remain independent.
+
 REST WorkUnit creation currently has no idempotency key. The MCP creation tool
 uses an explicit caller-scoped key. Validation of PR14's
 original head observed `POST /tasks/{task_id}/work-units` return
@@ -403,10 +410,18 @@ Typed coordination errors use `403 coordination.not_authorized`,
 `409 coordination.version_conflict`, `409 coordination.authorization_stale`,
 `409 coordination.plan_digest_mismatch`, `409 coordination.idempotency_conflict`,
 `409 coordination.already_materialized`, `409 coordination.plan_not_approved`,
+`409 coordination.turn_running`, `409 coordination.plan_pending_materialization`,
 `409 coordination.paused`, `422 coordination.invalid_plan`,
 `422 coordination.unsupported_plan_item`, `422 coordination.human_turn_unsupported`,
 `429 coordination.budget_exhausted`, `503 coordination.host_unavailable`,
 `coordination.output_not_permitted`, and `coordination.replan_limit_reached`.
+`coordination.turn_running` is returned when a Task-scoped Execution,
+workspace lease, or integration terminal still holds legacy Task workspace
+authority during WorkUnit creation or plan materialization; retry after the
+current coordination turn finishes. A coordination plan Decision does not wake
+the event-driven Orchestrator, and `coordination.plan_pending_materialization`
+rejects an orchestrator WorkUnit-creation action while an approved plan has no
+materialization receipt.
 The generic coordination request route can also return
 `409 project_plan_batch_inactive` when the supplied authorization version belongs to
 a Project batch; batch continuations must retain their exact scheduler, quality,

@@ -2139,6 +2139,41 @@ async fn pr6_action_effect_guard_is_atomic_for_each_typed_result_mapping() {
         assert_eq!(state, "reserved");
     }
 
+    // V186 regression: a later Human event on an orchestrator-created
+    // WorkUnit must not revalidate the original action receipt. Only the
+    // effect-creation event belongs to that authority boundary.
+    let work_unit_result_id = result_ids[2].clone();
+    let owner_id: String = sqlx::query_scalar(
+        "SELECT project.owner_id
+         FROM project JOIN task ON task.project_id = project.id
+         WHERE task.id = ?",
+    )
+    .bind(&task_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("Task Project owner loads");
+    DomainEventRepo::append_event(
+        &db,
+        CreateDomainEvent {
+            id: new_uuid_v4(),
+            event_type: "work_unit.status_changed".to_owned(),
+            entity_type: "work_unit".to_owned(),
+            entity_id: work_unit_result_id,
+            actor_type: "human".to_owned(),
+            actor_id: Some(owner_id),
+            scope_type: "task".to_owned(),
+            scope_id: task_id.clone(),
+            correlation_id: new_uuid_v4(),
+            causation_id: None,
+            causation_depth: 0,
+            dedupe_key: None,
+            payload_json: serde_json::json!({ "status": "completed" }).to_string(),
+            created_at: now_rfc3339(),
+        },
+    )
+    .await
+    .expect("a later Human WorkUnit event is independent of the completed orchestrator action");
+
     let normal_message_id = new_uuid_v4();
     write_pr6_action_effect(
         &db,
@@ -2664,6 +2699,94 @@ async fn seed_workspace_for_task(db: &SqliteDb, task_id: &str, repo_id: &str) ->
     .await
     .expect("workspace creates");
     workspace_id
+}
+
+#[tokio::test]
+async fn work_unit_creation_under_active_legacy_task_authority_is_a_typed_conflict() {
+    let db = sqlite_db().await;
+    let (project_id, repo_id, agent_id) = seed_authorized_project_repo_agent(&db).await;
+    let task_id = seed_task(
+        &db,
+        &project_id,
+        &repo_id,
+        Some(&agent_id),
+        "in_progress".to_owned(),
+        "Legacy Task authority fixture",
+    )
+    .await;
+    let executor_config_snapshot_json = authorized_agent_execution_snapshot(&db, &agent_id).await;
+    let now = now_rfc3339();
+    ExecutionRepo::create(
+        &db,
+        CreateExecution {
+            id: new_uuid_v4(),
+            task_id: task_id.clone(),
+            agent_id: Some(agent_id.clone()),
+            actor_ref: Some(crate::ActorRef::Agent(agent_id.clone())),
+            harness_session_id: None,
+            role: "implementer".to_owned(),
+            status: ExecutionStatus::Running,
+            stop_reason: None,
+            stopped_by: None,
+            resume_policy: None,
+            stopped_at: None,
+            parent_execution_id: None,
+            agent_message_id: None,
+            last_activity_at: Some(now.clone()),
+            summary: None,
+            logs_path: None,
+            before_sha: None,
+            after_sha: None,
+            error: None,
+            executor_config_snapshot_json: Some(executor_config_snapshot_json),
+            workspace_id: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("a legacy Task-scoped running Execution exists without a WorkUnit");
+    let work_unit_id = new_uuid_v4();
+    let error = crate::WorkUnitRepo::create(
+        &db,
+        crate::CreateWorkUnit {
+            id: work_unit_id.clone(),
+            task_id: task_id.clone(),
+            parent_work_unit_id: None,
+            title: "Racing WorkUnit".to_owned(),
+            scope: "bounded test scope".to_owned(),
+            execution_instructions: None,
+            role: "implementer".to_owned(),
+            assigned_actor: Some(crate::ActorRef::Agent(agent_id.clone())),
+            requires_integration: false,
+            provenance: None,
+            artifact_input_ids: Vec::new(),
+            repository_ids: Vec::new(),
+            review_approval_gate_id: None,
+            review_approval_line_id: None,
+            created_by: crate::ActorRef::Agent(agent_id),
+            created_at: now.clone(),
+        },
+        CreateDomainEvent {
+            id: new_uuid_v4(),
+            event_type: "work_unit.created".to_owned(),
+            entity_type: "work_unit".to_owned(),
+            entity_id: work_unit_id,
+            actor_type: "agent".to_owned(),
+            actor_id: None,
+            scope_type: "task".to_owned(),
+            scope_id: task_id,
+            correlation_id: new_uuid_v4(),
+            causation_id: None,
+            causation_depth: 0,
+            dedupe_key: None,
+            payload_json: "{}".to_owned(),
+            created_at: now,
+        },
+    )
+    .await
+    .expect_err("the V091 legacy authority guard rejects the write");
+    assert!(matches!(error, DbError::TaskWorkspaceAuthorityBusy));
 }
 
 #[tokio::test]

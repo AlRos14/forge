@@ -24,6 +24,24 @@ source version is 0.9.2.
   adds `defer` for non-blocking P2/P3 range findings; exhaustive clients must
   handle the new enum value. P0/P1 findings cannot be deferred or waived.
 
+### Fixed
+
+- A Task coordination plan Decision no longer wakes the event-driven
+  Orchestrator to create WorkUnits outside the approved plan. An approved but
+  unmaterialized plan rejects orchestrator WorkUnit creation, and deterministic
+  plan materialization remains the only creator. A plan write that races an
+  active Task-scoped Execution or workspace lease now returns the typed
+  `409 coordination.turn_running` instead of an internal database error.
+- The PR6 orchestrator action effect guard now applies only to
+  `message.created`, `handoff.created`, `work_unit.created`, and
+  `proposal.created`. Later Human events on an orchestrator-created entity no
+  longer fail against stale action authority. A stale action reaching the API
+  returns `409 orchestrator_action.stale`.
+- Agent-facing coordinator prompt context now includes only repository id,
+  name, and default branch; it no longer exposes a Project repository's source
+  `local_path`. Worker prompts continue to name only their exact WorkUnit
+  Workspace, never a source repository path.
+
 ## [0.9.2] - 2026-11-27
 
 Multirepo Tasks, per-Agent Git attribution, and coordination fixes found in a

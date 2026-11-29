@@ -40,6 +40,11 @@ pub enum DbError {
     #[error("orchestrator action authority became stale before its effect was written")]
     StaleOrchestratorAction,
 
+    #[error(
+        "Task workspace authority is busy: a Task-scoped Execution, lease, or integration terminal is active"
+    )]
+    TaskWorkspaceAuthorityBusy,
+
     #[error("a Task integration operation is already active")]
     TaskIntegrationOperationBusy,
 

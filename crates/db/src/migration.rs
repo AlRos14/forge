@@ -92,6 +92,9 @@ use std::{
 // reports, the finding ledger, coverage revisions). V185 adapts review
 // independence, reviewer workspace, triage, coordination source, Proposal
 // target, Gate input and merge-readiness authority to range review.
+// V186 narrows the PR6 orchestrator action effect guard to effect-creation
+// events so later Human events on an orchestrator-created entity are not
+// revalidated against stale action authority.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

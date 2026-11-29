@@ -123,7 +123,10 @@ Execution start/completion/failure/stall, WorkUnit completion, dependency
 satisfaction, Handoff, addressed Message, Proposal resolution, validation or
 review failure, merge conflict, quota issue, and Human input. Log-token
 streaming is not a wake event by default; implementations may debounce or
-coalesce related events.
+coalesce related events. A Decision on a Task coordination plan Proposal is not
+a generic wake: the deterministic plan materialization path is the only creator
+for that approved plan, and an approved but unmaterialized plan rejects
+event-driven WorkUnit creation.
 
 Each wake is a new orchestrator Execution. The target architecture permits
 resuming a compatible task-scoped HarnessSession; PR6 always uses Start with a

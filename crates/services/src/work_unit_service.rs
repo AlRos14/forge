@@ -393,9 +393,11 @@ impl WorkUnitService {
         .fetch_one(self.db.pool())
         .await?;
         if legacy_authority_active != 0 {
-            return Err(ServiceError::conflict(
-                "Task still has active Task-scoped repository authority; finish it before creating WorkUnits",
-            ));
+            return Err(ServiceError::Coordination {
+                code: "coordination.turn_running",
+                message: "a Task-scoped coordination turn or workspace authority is still active; retry after it finishes"
+                    .to_owned(),
+            });
         }
         for integration_workspace in
             WorkspaceRepo::list_integrations_by_task(&*self.db, &task.id).await?

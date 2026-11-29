@@ -66,7 +66,10 @@ event admits an exact-Actor workspace-free wake; its Execution returns one
 capabilities, WorkUnits, or worker Starts. Deterministic materialization validates
 the exact plan, envelope, team, Task version, and authorization version and
 creates WorkUnits, dependencies, review subjects, and Artifact input pins in one
-transaction with an idempotent receipt. V160 marks the authorization stale on
+transaction with an idempotent receipt. A coordination plan Decision is not a
+generic event-driven Orchestrator wake: the deterministic materialization path
+is the only creator for an approved plan, and an approved but unmaterialized
+plan rejects orchestrator WorkUnit creation. V160 marks the authorization stale on
 any TaskRole, capability, or membership mutation; materialization and Provider
 Start revalidate revocation, team state, dispatch, lifecycle, and the exact
 coordination request under their own write locks. `manual` remains the default
@@ -166,6 +169,12 @@ authority continue to use the contracts below.
 
 `HarnessAdapter` is the boundary for supported harness detection, profile/configuration translation, capability evidence, Start/Resume, cancellation, normalized results, and usage observations. Forge fails closed when a required capability is unknown or unsupported. It does not read a harness's private credential store.
 
+Agent-facing prompt and context builders name a Project repository by id, name,
+and default branch only. They never include the stored source `local_path`.
+A worker receives the paths of its exact WorkUnit Workspace or WorkspaceGroup,
+not a path to the Project's source repository, so repository work remains inside
+its isolated checkout.
+
 A Human Execution has no HarnessSession. An Agent Execution references a HarnessSession explicitly when continuity is used. Resume never selects a session by Task, Role, Agent model label, or latest Execution.
 
 Execution admission and external provider Start are separate durable boundaries. Forge commits the Running Execution, its exact WorkspaceLease when required, the `execution.started` event, and a pending Provider Start receipt together. Before sending Start, it atomically records that one attempt has been claimed. An accepted or rejected result is replayed from the receipt. An uncertain result is exposed as `execution_start_uncertain` and does not authorize another provider Start. Execution updates, exact review-subject freezing, HarnessSession result binding, durable event checkpoints, and Orchestrator attempt reservation acquire the SQLite writer before reading the state they will mutate. This prevents WAL read-to-write upgrade failures while preserving the same authority and version checks.
@@ -219,7 +228,7 @@ A Gate is a deterministic policy over exact durable records. Its immutable GateE
 
 ## Persistence and history
 
-SQLite is the current persistence layer. Numbered migrations V001–V181 and their receipts remain in migration order; do not edit historical migration files (V176 is unused because V177–V179 already exist). V181 adds ordered Task repository scopes, mirrors the primary repository to `task.repo_id`, and stores explicit WorkUnit repository selections. PR13 preserved exact legacy provenance in dedicated history tables and removed retired runtime schemas after history cutovers. V135 repairs the canonical Project owner membership representation without inventing owners for ownerless Projects. V149–V156 add versioned TaskRole capability configuration and admission snapshots, durable automatic rework intents, Project defaults, review lines, exact approval inputs, immutable Artifact input/manifests, and audited reconciliation with an exact manual rework receipt. V157 advances a review line from its exact reviewed result across reports. V158–V160 add Task coordination, plans, materialization, quality requests, interventions, and resolution records; V161 adds durable quality-route counters and Human-escalation evidence. V167 adds optional Project plans and batch authorization. V171–V172 add the validation catalog, request kinds, and coordinator-replan ledger; V173–V175 add SCM credential references, PR feedback, Human decisions, and same-PR rework records. V180 adds immutable fallback and micro-fix receipts.
+SQLite is the current persistence layer. Numbered migrations V001–V186 and their receipts remain in migration order; do not edit historical migration files (V176 is unused because V177–V179 already exist). V181 adds ordered Task repository scopes, mirrors the primary repository to `task.repo_id`, and stores explicit WorkUnit repository selections. PR13 preserved exact legacy provenance in dedicated history tables and removed retired runtime schemas after history cutovers. V135 repairs the canonical Project owner membership representation without inventing owners for ownerless Projects. V149–V156 add versioned TaskRole capability configuration and admission snapshots, durable automatic rework intents, Project defaults, review lines, exact approval inputs, immutable Artifact input/manifests, and audited reconciliation with an exact manual rework receipt. V157 advances a review line from its exact reviewed result across reports. V158–V160 add Task coordination, plans, materialization, quality requests, interventions, and resolution records; V161 adds durable quality-route counters and Human-escalation evidence. V167 adds optional Project plans and batch authorization. V171–V172 add the validation catalog, request kinds, and coordinator-replan ledger; V173–V175 add SCM credential references, PR feedback, Human decisions, and same-PR rework records. V180 adds immutable fallback and micro-fix receipts. V184–V185 add the review-range model and its authority; V186 narrows the PR6 orchestrator action effect guard to effect-creation events.
 
 Historical `agent_session_history`, immutable Execution records, ProjectRelease snapshots, Artifact and Evidence references, HarnessSession identities, cross-record IDs, migration decisions, ADRs, and upstream license attribution remain readable history. History does not regain runtime authority. ProjectRelease is a read-only historical snapshot and does not create a current Charter, milestone, readiness workflow, or release operation.
 

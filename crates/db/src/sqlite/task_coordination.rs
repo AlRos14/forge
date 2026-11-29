@@ -1501,6 +1501,12 @@ async fn append_optional_event(
 }
 
 fn check_error(error: sqlx::Error) -> DbError {
+    if let Some(mapped) = super::work_unit_creation_authority_error(&error) {
+        return mapped;
+    }
+    if let Some(mapped) = super::stale_orchestrator_action_error(&error) {
+        return mapped;
+    }
     if let Some(mapped) = project_plan_batch_write_error(&error) {
         return mapped;
     }

@@ -345,10 +345,12 @@ fn automatic_work_unit_prompt(task: &db::Task, work_unit: &db::WorkUnit) -> Stri
          Task brief:\n{}\n\n\
          WorkUnit ({} v{}, role {}):\n{}\n\n\
          Complete exactly this WorkUnit scope. Do not integrate, merge, publish, or \
-         modify sibling WorkUnits. A repository WorkUnit must leave its committed result \
-         in its exact Workspace; integration is a separate explicit operation. If a \
-         repository change is not required, do not claim one. Report concrete results, \
-         findings, and any blocker that prevents completion.",
+         modify sibling WorkUnits. Work only inside your exact WorkUnit Workspace: \
+         never write, commit, or push to a Project repository source path. A repository \
+         WorkUnit must leave its committed result in its exact Workspace; integration \
+         is a separate explicit operation. If a repository change is not required, do \
+         not claim one. Report concrete results, findings, and any blocker that \
+         prevents completion.",
         task.title,
         brief,
         work_unit.title,
@@ -410,5 +412,11 @@ mod tests {
         assert!(prompt.contains("Implement endpoint"));
         assert!(prompt.contains("v3"));
         assert!(!prompt.to_ascii_lowercase().contains("purpose"));
+        // A worker sees only its exact WorkUnit Workspace paths. The prompt
+        // never names a Project repository source path or stored local_path.
+        assert!(prompt.contains("never write, commit, or push to a Project repository source path"));
+        assert!(!prompt.contains("local_path"));
+        assert!(!prompt.contains("/home/"));
+        assert!(!prompt.contains("/srv/"));
     }
 }

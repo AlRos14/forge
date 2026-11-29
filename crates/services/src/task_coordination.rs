@@ -59,6 +59,11 @@ const MAX_RESOLUTION_BYTES: usize = 4096;
 const MAX_INSTRUCTION_BYTES: usize = 16 * 1024;
 const MAX_PLAN_REVIEW_CHECKPOINTS: usize = 8;
 
+/// The Proposal action pinned by the deterministic Task coordination plan
+/// path. Only materialization may act on an approved plan, so a Decision on
+/// such a Proposal is not a generic event-driven Orchestrator wake.
+pub(crate) const COORDINATION_PLAN_PROPOSAL_ACTION: &str = "materialize_work_unit_plan";
+
 fn coordination_error(code: &'static str, message: impl Into<String>) -> ServiceError {
     ServiceError::Coordination {
         code,
@@ -3185,7 +3190,7 @@ impl TaskCoordinationService {
                             kind: db::ProposalTargetKind::Task,
                             id: request.task_id.clone(),
                         },
-                        action: "materialize_work_unit_plan".to_owned(),
+                        action: COORDINATION_PLAN_PROPOSAL_ACTION.to_owned(),
                         reason: if within_envelope {
                             "Review the Task coordination plan before materializing it".to_owned()
                         } else {

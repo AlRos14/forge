@@ -604,6 +604,14 @@ impl From<DbError> for ApiError {
                 message: "idempotency key was already used for a different mutation".to_owned(),
                 details: None,
             },
+            DbError::TaskWorkspaceAuthorityBusy => Self::conflict_with_code(
+                "coordination.turn_running",
+                "a Task-scoped Execution or workspace lease still holds Task workspace authority; retry after the current coordination turn finishes",
+            ),
+            DbError::StaleOrchestratorAction => Self::conflict_with_code(
+                "orchestrator_action.stale",
+                "the orchestrator action authority is stale; the effect was not written",
+            ),
             DbError::TaskVersionConflict { expected, actual } => Self {
                 status: StatusCode::CONFLICT,
                 code: "version_conflict",
@@ -752,6 +760,22 @@ mod tests {
         });
         assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error.code, "coordination.coordinator_harness_unsupported");
+    }
+
+    #[test]
+    fn task_workspace_authority_busy_and_stale_actions_are_typed_conflicts() {
+        let busy = ApiError::from(DbError::TaskWorkspaceAuthorityBusy);
+        assert_eq!(busy.status, StatusCode::CONFLICT);
+        assert_eq!(busy.code, "coordination.turn_running");
+
+        let busy_from_service =
+            ApiError::from(ServiceError::from(DbError::TaskWorkspaceAuthorityBusy));
+        assert_eq!(busy_from_service.status, StatusCode::CONFLICT);
+        assert_eq!(busy_from_service.code, "coordination.turn_running");
+
+        let stale = ApiError::from(DbError::StaleOrchestratorAction);
+        assert_eq!(stale.status, StatusCode::CONFLICT);
+        assert_eq!(stale.code, "orchestrator_action.stale");
     }
 
     #[test]
