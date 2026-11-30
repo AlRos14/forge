@@ -520,7 +520,7 @@ async fn v187_preserves_scalar_single_repository_integration_binding() {
             status: WorkspaceStatus::Ready,
             before_sha: Some("primary-target-base".to_owned()),
             created_at: now.clone(),
-            updated_at: now,
+            updated_at: now.clone(),
         },
     )
     .await
