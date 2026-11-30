@@ -1232,6 +1232,17 @@ pub trait ExecutionRepo: Send + Sync {
         update: UpdateExecution,
         event: CreateDomainEvent,
     ) -> Result<PendingProviderStartFailure>;
+    /// Terminalize a Running Execution only after its in-process local
+    /// dispatch task returned an error and its exact accepted provider Start
+    /// is already durable. This is never valid for attempted-only or
+    /// uncertain external Starts; those remain authoritative Running attempts
+    /// for their existing recovery paths.
+    async fn fail_local_provider_start_after_dispatch(
+        &self,
+        execution_id: &str,
+        update: UpdateExecution,
+        event: CreateDomainEvent,
+    ) -> Result<LocalProviderStartFailure>;
     /// Fail an external execution only if it is still Running and has no
     /// unattempted provider-start receipt at the serialized write boundary.
     async fn fail_running_unless_provider_start_pending(
@@ -1306,6 +1317,13 @@ pub enum PendingProviderStartFailure {
     Resolved(Box<Execution>, DomainEvent),
     Attempted(Execution),
     NotPending(Execution),
+    NotRunning(Execution),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalProviderStartFailure {
+    Failed(Box<Execution>, DomainEvent),
+    NotAccepted(Execution),
     NotRunning(Execution),
 }
 

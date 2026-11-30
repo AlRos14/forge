@@ -26,6 +26,13 @@ source version is 0.9.2.
 
 ### Fixed
 
+- A local embedded Execution whose dispatch task returns an error after its
+  accepted provider Start now terminalizes as Failed instead of remaining
+  Running indefinitely and consuming the Agent's Execution slot. The embedded
+  provider records acceptance before starting local dispatch, so a pre-spawn
+  failure cannot race that receipt. The write requires the exact
+  embedded-daemon route and accepted Start receipt; attempted-only and
+  uncertain Starts remain fail-closed.
 - WorkUnit integration admission now accepts a completed Execution whose
   scalar Workspace and result SHA are absent when the exact persisted
   `execution_repository_result` matches the parent source Workspace and SHA.
@@ -51,6 +58,12 @@ source version is 0.9.2.
 - The shared MCP-only capability probe used by Project Copilot and read-only
   review runs now recognizes Claude Code 2.1.332's `--tools` help wording.
   Unknown empty-tools semantics still fail closed.
+- Read-only Claude Code review Executions no longer install the mutable-worktree
+  Stop hook. A single-repository range review starts in its reviewed checkout,
+  whose write bits are removed, so hook installation failed with `os error 13`
+  before any native session or execution log existed. Read-only invocations
+  already pass `disableAllHooks` and retain their `Read,Glob,Grep` tool
+  isolation.
 
 ## [0.9.2] - 2026-11-27
 

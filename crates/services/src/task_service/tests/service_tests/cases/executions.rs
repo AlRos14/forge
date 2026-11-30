@@ -1,4 +1,5 @@
 use super::super::*;
+use crate::daemon_transport::ExecutionProvider;
 use api_types::ActorRef;
 use db::{CollaborationRepo, CoordinationMode, ProjectMemberRepo, TaskLifecycleRepo, TaskRoleRepo};
 use serde_json::Value;
@@ -66,6 +67,34 @@ impl executors::TaskExecutor for RecoveryDispatchExecutor {
             status: executors::ExecutionOutcome::Completed,
             ..Default::default()
         })
+    }
+
+    async fn cancel(
+        &self,
+        _execution_id: &str,
+    ) -> std::result::Result<(), executors::ExecutorError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct EmbeddedDispatchFailureExecutor {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl executors::TaskExecutor for EmbeddedDispatchFailureExecutor {
+    async fn execute(
+        &self,
+        _ctx: executors::ExecutionContext,
+    ) -> std::result::Result<executors::ExecutionResult, executors::ExecutorError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Models the Claude adapter's pre-spawn stop-hook write into a
+        // read-only range-review worktree.
+        Err(executors::ExecutorError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "range review workspace rejected the harness hook",
+        )))
     }
 
     async fn cancel(
@@ -3386,6 +3415,256 @@ async fn run_execution_emits_terminal_execution_event() {
 }
 
 #[tokio::test]
+async fn embedded_dispatch_failure_terminalizes_accepted_execution_and_releases_capacity() {
+    let db = Arc::new(sqlite_db().await);
+    let event_bus = Arc::new(EventBus::new(32));
+    let workspace_root = TempDir::new().expect("workspace root creates");
+    let service = TaskService::new(Arc::clone(&db), Arc::clone(&event_bus))
+        .with_workspace_root(workspace_root.path().to_path_buf());
+    let (project_id, repo_id, _repo_dir) = seed_project_repo(&db).await;
+    let agent_id = seed_agent_with_executor_type(&db, "claude_code", "{}").await;
+    let embedded_daemon_id = route_agent_to_embedded_daemon(&db, &agent_id).await;
+    let task = seed_task_with_status(&db, &project_id, &repo_id, TaskLifecycleState::Active).await;
+    let (execution, workspace) = create_running_repository_execution(
+        &db,
+        &service,
+        &task,
+        &agent_id,
+        "implementer",
+        workspace_root.path(),
+        Some("range review dispatch boundary".to_owned()),
+        None,
+    )
+    .await;
+    let snapshot: Value = serde_json::from_str(
+        execution
+            .executor_config_snapshot_json
+            .as_deref()
+            .expect("embedded Execution retains its exact snapshot"),
+    )
+    .expect("embedded Execution snapshot is valid JSON");
+    assert_eq!(
+        snapshot["resolved_daemon_id"].as_str(),
+        Some(embedded_daemon_id.as_str())
+    );
+
+    assert_eq!(
+        ExecutionRepo::claim_provider_start(
+            &*db,
+            &execution.id,
+            provider_start_receipt_for_test(&execution, "execution.provider_start_attempted"),
+        )
+        .await
+        .expect("embedded fixture claims the exact provider attempt"),
+        db::ProviderStartClaim::Claimed
+    );
+
+    let executor = Arc::new(EmbeddedDispatchFailureExecutor::default());
+    let provider = crate::daemon_transport::EmbeddedExecutionProvider::new(
+        Arc::new(service.clone()),
+        executor.clone(),
+    );
+    let accepted = provider
+        .start(api_types::ExecutionStartParams {
+            task_id: task.id.clone(),
+            execution_id: execution.id.clone(),
+            role: "implementer".to_owned(),
+            task_role_capabilities: Vec::new(),
+            review_read_paths: Vec::new(),
+            workspace_path: workspace.worktree_path.clone(),
+            executor_type: "claude_code".to_owned(),
+            executor_config: json!({}),
+            prompt: json!({}),
+            invocation: api_types::HarnessInvocation::Start,
+            max_turns: None,
+        })
+        .await
+        .expect("embedded provider accepts the local dispatch");
+    assert!(accepted.accepted);
+    assert_eq!(accepted.execution_id, execution.id);
+
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let current = ExecutionRepo::get_by_id(&*db, &execution.id)
+                .await
+                .expect("Execution reloads after local dispatch")
+                .expect("Execution remains present");
+            if current.status != ExecutionStatus::Running {
+                break current;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("embedded local dispatch failure terminalizes its Execution");
+    assert_eq!(terminal.status, ExecutionStatus::Failed, "{terminal:#?}");
+    assert!(
+        terminal
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("range review workspace rejected the harness hook")),
+        "{:?}",
+        terminal.error
+    );
+    assert_eq!(
+        executor.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the embedded provider must not replay its local dispatch"
+    );
+    let running: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM execution WHERE agent_id = ? AND status = 'running'",
+    )
+    .bind(&agent_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("running Execution count loads");
+    assert_eq!(
+        running, 0,
+        "terminalizing the failed local dispatch must release reviewer capacity"
+    );
+    for (event_type, expected) in [
+        ("execution.provider_start_attempted", 1_i64),
+        ("execution.provider_start_accepted", 1),
+        ("execution.failed", 1),
+    ] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM domain_event WHERE entity_id = ? AND event_type = ?",
+        )
+        .bind(&execution.id)
+        .bind(event_type)
+        .fetch_one(db.pool())
+        .await
+        .expect("Execution receipt count loads");
+        assert_eq!(count, expected, "{event_type} receipt count");
+    }
+}
+
+#[tokio::test]
+async fn embedded_dispatch_failure_preserves_execution_without_accepted_start() {
+    let db = Arc::new(sqlite_db().await);
+    let event_bus = Arc::new(EventBus::new(16));
+    let workspace_root = TempDir::new().expect("workspace root creates");
+    let service = TaskService::new(Arc::clone(&db), Arc::clone(&event_bus))
+        .with_workspace_root(workspace_root.path().to_path_buf());
+    let (project_id, repo_id, _repo_dir) = seed_project_repo(&db).await;
+    let agent_id = seed_agent_with_executor_type(&db, "claude_code", "{}").await;
+    route_agent_to_embedded_daemon(&db, &agent_id).await;
+    let task = seed_task_with_status(&db, &project_id, &repo_id, TaskLifecycleState::Active).await;
+    let (execution, _workspace) = create_running_repository_execution(
+        &db,
+        &service,
+        &task,
+        &agent_id,
+        "implementer",
+        workspace_root.path(),
+        Some("unaccepted local start boundary".to_owned()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        ExecutionRepo::claim_provider_start(
+            &*db,
+            &execution.id,
+            provider_start_receipt_for_test(&execution, "execution.provider_start_attempted"),
+        )
+        .await
+        .expect("embedded fixture claims the exact provider attempt"),
+        db::ProviderStartClaim::Claimed
+    );
+
+    let preserved = service
+        .fail_embedded_execution_after_dispatch(
+            &execution.id,
+            "local dispatch failed before the accepted outcome".to_owned(),
+        )
+        .await
+        .expect("the guard inspects the exact durable outcome");
+    assert_eq!(
+        preserved.status,
+        ExecutionStatus::Running,
+        "an attempted-only Start must keep its authoritative Running state"
+    );
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM domain_event WHERE entity_id = ? AND event_type = 'execution.failed'",
+    )
+    .bind(&execution.id)
+    .fetch_one(db.pool())
+    .await
+    .expect("failed event count loads");
+    assert_eq!(failed_events, 0);
+}
+
+#[tokio::test]
+async fn embedded_dispatch_failure_preserves_remote_routed_execution() {
+    let db = Arc::new(sqlite_db().await);
+    let event_bus = Arc::new(EventBus::new(16));
+    let workspace_root = TempDir::new().expect("workspace root creates");
+    let service = TaskService::new(Arc::clone(&db), Arc::clone(&event_bus))
+        .with_workspace_root(workspace_root.path().to_path_buf());
+    let (project_id, repo_id, _repo_dir) = seed_project_repo(&db).await;
+    // The seeded Agent remains routed to a non-embedded daemon.
+    let agent_id = seed_agent_with_executor_type(&db, "claude_code", "{}").await;
+    let task = seed_task_with_status(&db, &project_id, &repo_id, TaskLifecycleState::Active).await;
+    let (execution, _workspace) = create_running_repository_execution(
+        &db,
+        &service,
+        &task,
+        &agent_id,
+        "implementer",
+        workspace_root.path(),
+        Some("remote route boundary".to_owned()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        ExecutionRepo::claim_provider_start(
+            &*db,
+            &execution.id,
+            provider_start_receipt_for_test(&execution, "execution.provider_start_attempted"),
+        )
+        .await
+        .expect("remote fixture claims the exact provider attempt"),
+        db::ProviderStartClaim::Claimed
+    );
+    ExecutionRepo::record_provider_start_outcome(
+        &*db,
+        &execution.id,
+        provider_start_receipt_for_test(&execution, "execution.provider_start_accepted"),
+    )
+    .await
+    .expect("remote fixture records accepted provider Start");
+
+    let error = service
+        .fail_embedded_execution_after_dispatch(
+            &execution.id,
+            "embedded dispatch must not own a remote Execution".to_owned(),
+        )
+        .await
+        .expect_err("remote routing rejects embedded terminalization");
+    assert!(
+        matches!(&error, ServiceError::InvalidOperation { .. }),
+        "{error:?}"
+    );
+    let preserved = ExecutionRepo::get_by_id(&*db, &execution.id)
+        .await
+        .expect("Execution reloads after the rejected write")
+        .expect("Execution remains present");
+    assert_eq!(
+        preserved.status,
+        ExecutionStatus::Running,
+        "a remote-routed Execution keeps its authoritative Running state"
+    );
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM domain_event WHERE entity_id = ? AND event_type = 'execution.failed'",
+    )
+    .bind(&execution.id)
+    .fetch_one(db.pool())
+    .await
+    .expect("failed event count loads");
+    assert_eq!(failed_events, 0);
+}
+
+#[tokio::test]
 async fn run_execution_rejects_when_terminal_active_in_workspace() {
     let db = Arc::new(sqlite_db().await);
     let event_bus = Arc::new(EventBus::new(16));
@@ -6691,7 +6970,7 @@ async fn ordinary_provider_start_failure_keeps_one_admitted_execution_and_event(
     assert_eq!(transitions, 1);
 }
 
-async fn route_agent_to_embedded_daemon(db: &SqliteDb, agent_id: &str) {
+async fn route_agent_to_embedded_daemon(db: &SqliteDb, agent_id: &str) -> String {
     let agent = AgentRepo::get_by_id(db, agent_id)
         .await
         .expect("Agent loads")
@@ -6762,7 +7041,7 @@ async fn route_agent_to_embedded_daemon(db: &SqliteDb, agent_id: &str) {
                 prompt_template: None,
                 capabilities_json: None,
                 config_json: None,
-                daemon_id: Some(Some(daemon_id)),
+                daemon_id: Some(Some(daemon_id.clone())),
                 max_concurrent_tasks: None,
                 heartbeat_interval_seconds: None,
                 max_missed_heartbeats: None,
@@ -6776,6 +7055,7 @@ async fn route_agent_to_embedded_daemon(db: &SqliteDb, agent_id: &str) {
         .await
         .expect("Agent routes to the exact embedded execution host");
     }
+    daemon_id
 }
 
 async fn wait_for_execution_completed(

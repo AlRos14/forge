@@ -190,6 +190,15 @@ treated as a fresh provider attempt. A crash after the pending receipt but
 before the attempt claim is recoverable; a crash after the attempt claim is
 fail-closed against a duplicate external effect.
 
+An in-process embedded dispatch owns the entire local run. The embedded provider
+records its accepted Start receipt before starting local dispatch, so a failure
+before a child process exists cannot race ahead of the acceptance. If its
+dispatch task returns an error after that receipt, no local provider attempt can
+still be live, so the Execution is terminalized as Failed and its Agent slot is
+released. That write requires the exact embedded-daemon route and accepted Start
+receipt; attempted-only and uncertain Starts retain the fail-closed Running
+state above.
+
 Recovery reconciles provider effects only after the attempted receipt exists.
 An old pending Execution is not failed because it exceeds a timeout or is
 missing from a remote daemon's active-session report. If its exact Workspace,

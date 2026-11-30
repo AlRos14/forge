@@ -54,6 +54,26 @@ fn provider_start_receipt_event(execution: &Execution, event_type: &str) -> db::
 }
 
 impl TaskService {
+    /// Persist the embedded provider's acceptance before its local dispatch
+    /// task can run. The caller's later accepted receipt replays this exact
+    /// event through the durable dedupe path, so a pre-spawn dispatch failure
+    /// can never race ahead of the receipt that authorizes terminalization.
+    pub(crate) async fn record_embedded_provider_start_accepted(
+        &self,
+        execution_id: &str,
+    ) -> Result<()> {
+        let execution = ExecutionRepo::get_by_id(&*self.db, execution_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("execution", execution_id.to_owned()))?;
+        ExecutionRepo::record_provider_start_outcome(
+            &*self.db,
+            execution_id,
+            provider_start_receipt_event(&execution, "execution.provider_start_accepted"),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn freeze_review_subject_and_inputs(
         &self,
         execution: Execution,

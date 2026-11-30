@@ -37,6 +37,12 @@ impl ExecutionProvider for EmbeddedExecutionProvider {
         let execution_id = params.execution_id.clone();
         let task_service = Arc::clone(&self.task_service);
         let task_executor = Arc::clone(&self.task_executor);
+        // The local provider owns dispatch. Persist acceptance before the task
+        // can observe a pre-spawn failure; the caller's accepted receipt is an
+        // idempotent replay of this exact event.
+        task_service
+            .record_embedded_provider_start_accepted(&execution_id)
+            .await?;
         let dispatch_span = tracing::info_span!(
             "embedded_execution_dispatch",
             execution_id = %execution_id,
@@ -48,9 +54,19 @@ impl ExecutionProvider for EmbeddedExecutionProvider {
                     .await
                 {
                     tracing::error!(%error, "embedded execution dispatch failed");
-                    let _ = task_service
-                        .fail_execution_before_dispatch(&execution_id, error.to_string())
-                        .await;
+                    // This task owns the entire in-process provider run. Once
+                    // it returns, an accepted local Start cannot still be
+                    // live, so the pre-dispatch fail-closed rule for
+                    // unknown/duplicate external Starts does not apply.
+                    if let Err(mark_error) = task_service
+                        .fail_embedded_execution_after_dispatch(&execution_id, error.to_string())
+                        .await
+                    {
+                        tracing::error!(
+                            %mark_error,
+                            "failed to terminalize embedded execution after dispatch failure"
+                        );
+                    }
                 }
             }
             .instrument(dispatch_span),

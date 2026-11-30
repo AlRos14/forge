@@ -165,4 +165,95 @@ impl TaskService {
         }
         Ok(execution)
     }
+
+    /// Terminalize an Execution only after this process's embedded dispatch
+    /// task returned an error. The embedded provider owns the entire local run,
+    /// so its return proves no provider attempt is still live on this host.
+    /// An attempted-only or uncertain Start never reaches this path: the
+    /// database write requires the exact accepted receipt, and the Execution
+    /// must be routed to this host's embedded daemon.
+    pub(crate) async fn fail_embedded_execution_after_dispatch(
+        &self,
+        execution_id: &str,
+        error: String,
+    ) -> Result<db::Execution> {
+        let current = ExecutionRepo::get_by_id(&*self.db, execution_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("execution", execution_id.to_owned()))?;
+        if current.status != ExecutionStatus::Running {
+            return Ok(current);
+        }
+        let daemon_id =
+            crate::daemon_transport::router::resolved_daemon_id_for_execution(&current)?;
+        let daemon = db::DaemonRepo::get_by_id(&*self.db, &daemon_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("daemon", daemon_id.clone()))?;
+        if !crate::embedded_daemon::is_embedded_daemon_machine(&daemon.machine_id) {
+            return Err(ServiceError::invalid_operation(
+                "embedded dispatch failure cannot terminalize an Execution owned by another daemon",
+            ));
+        }
+
+        let failed_at = now_rfc3339();
+        let event = super::super::execution_status_domain_event(
+            &current,
+            &ExecutionStatus::Failed,
+            &failed_at,
+        );
+        let update = db::UpdateExecution {
+            id: execution_id.to_owned(),
+            status: Some(ExecutionStatus::Failed),
+            stop_reason: Some(Some(db::StopReason::ExecutorFailed)),
+            stopped_by: Some(Some(
+                api_types::Actor::system(api_types::SystemComponent::Dispatch).display(),
+            )),
+            resume_policy: Some(Some(db::ResumePolicy::Manual)),
+            stopped_at: Some(Some(failed_at.clone())),
+            external_session_id: None,
+            agent_message_id: None,
+            last_activity_at: None,
+            summary: None,
+            logs_path: None,
+            before_sha: None,
+            after_sha: None,
+            error: Some(Some(error)),
+            executor_config_snapshot_json: None,
+            updated_at: failed_at,
+        };
+        let (execution, committed_event) =
+            match ExecutionRepo::fail_local_provider_start_after_dispatch(
+                &*self.db,
+                execution_id,
+                update,
+                event,
+            )
+            .await?
+            {
+                db::LocalProviderStartFailure::Failed(execution, event) => (*execution, event),
+                db::LocalProviderStartFailure::NotAccepted(execution)
+                | db::LocalProviderStartFailure::NotRunning(execution) => {
+                    tracing::warn!(
+                        execution_id,
+                        status = %execution.status,
+                        "embedded dispatch failure did not match an accepted local provider Start; preserving the Execution"
+                    );
+                    return Ok(execution);
+                }
+            };
+        self.publish_committed_domain_event(&committed_event);
+        self.revoke_active_workspace_lease_for_execution(&execution.task_id, &execution.id)
+            .await;
+        super::publish_terminal_execution_event(self, &execution);
+        if should_block_task_for_failed_execution(&execution) {
+            if let Err(error) = self.annotate_dispatch_failure_block(&execution).await {
+                tracing::warn!(
+                    execution_id = %execution.id,
+                    task_id = %execution.task_id,
+                    %error,
+                    "failed to block task after embedded dispatch failure"
+                );
+            }
+        }
+        Ok(execution)
+    }
 }

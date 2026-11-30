@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     now_rfc3339, ActorKind, AgentExecutionStats, ExecutionStatus, ExecutionTaskRoleAuthority,
-    ExecutionTaskRoleAuthorityRepo, PendingProviderStartFailure, RunningExecutionFailure,
+    ExecutionTaskRoleAuthorityRepo, LocalProviderStartFailure, PendingProviderStartFailure,
+    RunningExecutionFailure,
 };
 use std::collections::HashSet;
 
@@ -1103,6 +1104,114 @@ impl ExecutionRepo for SqliteDb {
         let committed_event = DomainEventRepo::append_event_in_tx(self, &mut tx, &event).await?;
         tx.commit().await?;
         Ok(PendingProviderStartFailure::Resolved(
+            Box::new(updated),
+            committed_event,
+        ))
+    }
+
+    async fn fail_local_provider_start_after_dispatch(
+        &self,
+        execution_id: &str,
+        update: UpdateExecution,
+        event: CreateDomainEvent,
+    ) -> Result<LocalProviderStartFailure> {
+        if update.id != execution_id
+            || update.status != Some(ExecutionStatus::Failed)
+            || event.event_type != "execution.failed"
+            || event.entity_type != "execution"
+            || event.entity_id != execution_id
+        {
+            return Err(DbError::Check(
+                "local provider Start failure must target its exact Execution".to_owned(),
+            ));
+        }
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let execution = sqlx::query("SELECT * FROM execution WHERE id = ?")
+            .bind(execution_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(map_execution)
+            .transpose()?
+            .ok_or(DbError::NotFound)?;
+        if execution.status != ExecutionStatus::Running {
+            tx.commit().await?;
+            return Ok(LocalProviderStartFailure::NotRunning(execution));
+        }
+
+        let attempt_exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM domain_event
+                WHERE entity_type = 'execution'
+                  AND entity_id = ?
+                  AND event_type = 'execution.provider_start_attempted'
+                  AND dedupe_key = 'execution.provider_start_attempted:' || ?
+            )",
+        )
+        .bind(execution_id)
+        .bind(execution_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !attempt_exists {
+            tx.commit().await?;
+            return Ok(LocalProviderStartFailure::NotAccepted(execution));
+        }
+
+        let accepted_outcome_is_exact: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM domain_event AS outcome
+                WHERE outcome.dedupe_key = 'execution.provider_start_accepted:' || ?
+                  AND outcome.event_type = 'execution.provider_start_accepted'
+                  AND outcome.entity_type = 'execution'
+                  AND outcome.entity_id = ?
+                  AND outcome.actor_type = ?
+                  AND outcome.actor_id IS ?
+                  AND outcome.scope_type = 'task'
+                  AND outcome.scope_id = ?
+                  AND outcome.correlation_id = ?
+                  AND outcome.causation_id IS ?
+                  AND outcome.causation_depth = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM domain_event AS competing
+                      WHERE competing.entity_type = 'execution'
+                        AND competing.entity_id = outcome.entity_id
+                        AND competing.event_type IN (
+                            'execution.provider_start_rejected',
+                            'execution.provider_start_uncertain'
+                        )
+                  )
+            )",
+        )
+        .bind(execution_id)
+        .bind(execution_id)
+        .bind(
+            execution
+                .actor_ref()
+                .as_ref()
+                .map(|actor| actor.kind().to_string())
+                .unwrap_or_default(),
+        )
+        .bind(
+            execution
+                .actor_ref()
+                .as_ref()
+                .map(|actor| actor.id().to_owned()),
+        )
+        .bind(&execution.task_id)
+        .bind(&execution.id)
+        .bind(&execution.parent_execution_id)
+        .bind(i64::from(execution.parent_execution_id.is_some()))
+        .fetch_one(&mut *tx)
+        .await?;
+        if !accepted_outcome_is_exact {
+            tx.commit().await?;
+            return Ok(LocalProviderStartFailure::NotAccepted(execution));
+        }
+
+        let updated = update_execution_in_tx(&mut tx, update).await?;
+        let committed_event = DomainEventRepo::append_event_in_tx(self, &mut tx, &event).await?;
+        tx.commit().await?;
+        Ok(LocalProviderStartFailure::Failed(
             Box::new(updated),
             committed_event,
         ))

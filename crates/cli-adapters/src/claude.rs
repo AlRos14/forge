@@ -416,11 +416,7 @@ impl ClaudeCodeAdapter {
         cmd.current_dir(&ctx.worktree_path);
         let run_started_at = std::time::SystemTime::now();
 
-        let hook_path = if ctx.role == "project_copilot" {
-            None
-        } else {
-            install_stop_hook(Path::new(&ctx.worktree_path)).await?
-        };
+        let hook_path = install_stop_hook_for_execution(&ctx, &config).await?;
 
         let mut child = ProcessGroupChild::spawn(&mut cmd)?;
         let stdin = match child.inner().stdin.take() {
@@ -1335,6 +1331,20 @@ fn stop_hook_settings() -> serde_json::Value {
     })
 }
 
+/// A read-only Task invocation (formal review or an isolated coordination
+/// context) must not write into its worktree. Its CLI arguments already pass
+/// `disableAllHooks`, and a reviewed checkout can have every write bit
+/// removed, so the mutable-worktree stop hook is neither needed nor creatable.
+async fn install_stop_hook_for_execution(
+    ctx: &ExecutionContext,
+    config: &ClaudeCodeConfig,
+) -> Result<Option<PathBuf>, ExecutorError> {
+    if ctx.role == "project_copilot" || config.forge_task_read_only == Some(true) {
+        return Ok(None);
+    }
+    install_stop_hook(Path::new(&ctx.worktree_path)).await
+}
+
 async fn install_stop_hook(worktree_path: &Path) -> Result<Option<PathBuf>, ExecutorError> {
     let claude_dir = worktree_path.join(".claude");
     let settings_path = claude_dir.join("settings.local.json");
@@ -1537,8 +1547,60 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args.windows(2).any(|a| a == ["--tools", "Read,Glob,Grep"]));
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--settings", r#"{"disableAllHooks":true}"#])
+        );
         assert!(args.contains(&"--strict-mcp-config".to_owned()));
         assert!(!args.contains(&"--dangerously-skip-permissions".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn read_only_review_never_attempts_a_stop_hook_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let reviewed = dir.path().join("reviewed-checkout");
+        std::fs::write(&reviewed, "immutable\n").unwrap();
+
+        let mut context = crate::test_execution_context(
+            executors::HarnessInvocation::Start,
+            serde_json::json!({}),
+        );
+        context.role = "reviewer".to_owned();
+        context.task_role_capabilities = vec![executors::TaskRoleCapability::FormalReview];
+        context.worktree_path = reviewed.to_string_lossy().into_owned();
+        let config = ClaudeCodeAdapter::resolve_config(&context);
+        assert_eq!(config.forge_task_read_only, Some(true));
+
+        let hook = install_stop_hook_for_execution(&context, &config)
+            .await
+            .expect("a read-only review must not attempt a hook write");
+        assert!(hook.is_none());
+        assert_eq!(std::fs::read_to_string(&reviewed).unwrap(), "immutable\n");
+    }
+
+    #[tokio::test]
+    async fn writable_execution_still_installs_the_stop_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = crate::test_execution_context(
+            executors::HarnessInvocation::Start,
+            serde_json::json!({}),
+        );
+        context.worktree_path = dir.path().to_string_lossy().into_owned();
+        let config = ClaudeCodeAdapter::resolve_config(&context);
+        assert!(config.forge_task_read_only.is_none());
+
+        let hook = install_stop_hook_for_execution(&context, &config)
+            .await
+            .expect("writable context installs the hook")
+            .expect("writable context returns the hook path");
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(&hook).expect("hook settings are written"),
+        )
+        .expect("hook settings are JSON");
+        assert!(settings["hooks"]["Stop"].is_array());
+
+        uninstall_stop_hook(Some(hook.clone())).await;
+        assert!(!hook.exists());
     }
 
     #[test]
