@@ -95,6 +95,9 @@ use std::{
 // V186 narrows the PR6 orchestrator action effect guard to effect-creation
 // events so later Human events on an orchestrator-created entity are not
 // revalidated against stale action authority.
+// V187 admits a WorkUnit integration parent row from the exact persisted
+// repository result when the completed Execution has no scalar Workspace/SHA,
+// while preserving the historical scalar binding.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

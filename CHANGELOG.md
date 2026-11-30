@@ -26,6 +26,13 @@ source version is 0.9.2.
 
 ### Fixed
 
+- WorkUnit integration admission now accepts a completed Execution whose
+  scalar Workspace and result SHA are absent when the exact persisted
+  `execution_repository_result` matches the parent source Workspace and SHA.
+  This unblocks `POST /work-units/{id}/integrations` for a WorkUnit that
+  completed only a non-primary repository. Historical scalar single-repository
+  integration rows remain admissible, and the source and target must still name
+  one exact repository. (Migration V187.)
 - A Task coordination plan Decision no longer wakes the event-driven
   Orchestrator to create WorkUnits outside the approved plan. An approved but
   unmaterialized plan rejects orchestrator WorkUnit creation, and deterministic
@@ -41,6 +48,9 @@ source version is 0.9.2.
   name, and default branch; it no longer exposes a Project repository's source
   `local_path`. Worker prompts continue to name only their exact WorkUnit
   Workspace, never a source repository path.
+- The shared MCP-only capability probe used by Project Copilot and read-only
+  review runs now recognizes Claude Code 2.1.332's `--tools` help wording.
+  Unknown empty-tools semantics still fail closed.
 
 ## [0.9.2] - 2026-11-27
 
