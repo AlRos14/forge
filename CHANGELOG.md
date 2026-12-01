@@ -4,9 +4,14 @@ This changelog preserves the source repository's recorded history. Sections
 from 0.9.0 onward describe releases of AlRos14/forge, published on GitHub
 Releases from `v*` tags. Entries for 0.8.0 and earlier are inherited history
 and do not assert that this fork published matching artifacts. The workspace
-source version is 0.9.2.
+source version is 0.9.3.
 
 ## [Unreleased]
+
+## [0.9.3] - 2026-12-01
+
+Commit-range reviews, per-repository review coverage and Gate v4 for opted-in
+Tasks. Includes forward migrations V184–V187.
 
 ### Added
 
@@ -22,7 +27,8 @@ source version is 0.9.2.
   schema v4 coverage evidence for each changed writable repository. Existing
   Tasks without a policy keep their current behavior. `TaskReviewDisposition`
   adds `defer` for non-blocking P2/P3 range findings; exhaustive clients must
-  handle the new enum value. P0/P1 findings cannot be deferred or waived.
+  handle the new enum value. P0/P1 findings cannot be deferred. An authorized
+  Human can waive P1 with a recorded reference. P0 cannot be waived.
 
 ### Fixed
 
@@ -75,6 +81,14 @@ source version is 0.9.2.
   are supplied. Diff/HEAD, path, command, and `AGENTS.md`/`CLAUDE.md`
   observations belong in summary, criteria, or findings. The strict version 2
   report validation and durable reference provenance are unchanged.
+
+### Known limitations
+
+- Gate policies with an explicit WorkUnit result requirement and Project Plan
+  delivery completion still use the scalar Execution result SHA. A WorkUnit
+  scoped only to a non-primary repository records its result per repository,
+  so it can integrate and satisfy range coverage while those paths still
+  reject the missing scalar.
 
 ## [0.9.2] - 2026-11-27
 
