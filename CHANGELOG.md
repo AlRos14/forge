@@ -26,6 +26,12 @@ source version is 0.9.2.
 
 ### Fixed
 
+- A completed commit-range Review Execution no longer persists an adapter-
+  reported scalar `after_sha`. A range review keeps its exact frozen
+  `WorkUnitReviewRange`/`ReviewRange` subject and the Execution's scalar
+  Workspace/base/head fields remain NULL, so the V099 ReviewReport immutability
+  guard accepts the terminal update. Historical scalar result reviews and
+  normal repository WorkUnit results keep their exact commit bindings.
 - A local embedded Execution whose dispatch task returns an error after its
   accepted provider Start now terminalizes as Failed instead of remaining
   Running indefinitely and consuming the Agent's Execution slot. The embedded

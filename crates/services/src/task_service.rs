@@ -1760,7 +1760,15 @@ impl TaskService {
             .or(current_execution.executor_config_snapshot_json.as_deref())
             .map(ToOwned::to_owned);
 
-        let mut terminal_after_sha = notification.after_sha.clone().map(Some);
+        // A commit-range Review has no scalar Execution Workspace/SHA; its
+        // subject is the frozen range and report ledger. Never replace those
+        // NULL bindings with an executor-reported scalar SHA.
+        let mut terminal_after_sha = if is_formal_review && current_execution.workspace_id.is_none()
+        {
+            None
+        } else {
+            notification.after_sha.clone().map(Some)
+        };
         if outcome == "completed" && !is_formal_review && current_execution.work_unit_id.is_some() {
             match self
                 .record_execution_repository_results(&current_execution.id)

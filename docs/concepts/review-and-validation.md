@@ -135,7 +135,9 @@ The first successful Task integration pins the repository review base from its
 frontier to an exact successful integration head. A caller may request a
 checkpoint by repository and reason, but cannot choose either commit. Each
 checkpoint creates reviewer WorkUnits with a single-repository read-only
-range, its digest, and frozen input findings. Result-review WorkUnits remain
+range, its digest, and frozen input findings. A range reviewer Execution has no
+scalar Workspace or base/head commit columns; the frozen range, checkout
+digests, and report ledger are its exact subject. Result-review WorkUnits remain
 available for non-repository deliverables; repository-backed range review does
 not review a sequence of implementation WorkUnits one by one.
 

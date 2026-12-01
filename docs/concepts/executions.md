@@ -66,6 +66,11 @@ result commits, and captured workspace snapshot digest. `Execution.workspace_id`
 when the WorkUnit selected it. For a single-repository WorkUnit, the scalar
 fields retain their prior values and the result list has one row.
 
+A commit-range reviewer selects no writable primary repository and therefore
+keeps `Execution.workspace_id`, `before_sha`, and `after_sha` NULL. Its exact
+subject is the frozen `WorkUnitReviewRange`/`ReviewRange` and the range report
+ledger; an adapter-reported scalar result SHA is never written to those columns.
+
 Actor-driven validation cognition, such as investigation, reproduction, or
 interpretation, is ordinary WorkUnit work. Deterministic commands and trusted
 checks use a core-controlled ValidationRun instead; they do not need a Human,

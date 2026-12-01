@@ -1388,6 +1388,20 @@ impl TaskService {
             .as_ref()
             .and_then(usage_model_fallback);
 
+        // A commit-range Review binds its exact subject through the frozen
+        // WorkUnitReviewRange and report ledger, not the scalar Execution
+        // Workspace/SHA columns. Some adapters still return a repository CWD
+        // result SHA; persisting it would diverge from the frozen range and
+        // the V099 ReviewReport immutability guard would reject the terminal
+        // update. Historical scalar Review Executions keep their Workspace
+        // binding and normal WorkUnit results keep their exact result SHAs.
+        let terminal_after_sha = if is_review_execution && current_execution.workspace_id.is_none()
+        {
+            None
+        } else {
+            Some(result.after_sha)
+        };
+
         let now = now_rfc3339();
         let (status, stop_reason, stopped_by, resume_policy, stopped_at) = match result.status {
             ExecutionOutcome::Completed => (ExecutionStatus::Completed, None, None, None, None),
@@ -1435,7 +1449,7 @@ impl TaskService {
                 summary: Some(result.summary),
                 logs_path: Some(Some(logs_path)),
                 before_sha: None,
-                after_sha: Some(result.after_sha),
+                after_sha: terminal_after_sha,
                 error: Some(result.error),
                 executor_config_snapshot_json: snapshot_update.map(Some),
                 updated_at: now_rfc3339(),
