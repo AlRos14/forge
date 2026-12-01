@@ -203,6 +203,10 @@ fn render(input: &RangePromptInput<'_>) -> String {
     }
 
     prompt.push_str(
+        "\n`evidence_considered` is only for exact persisted Forge Evidence or Artifact reference objects supplied to this review. Each entry must be an object with exactly one `evidence_id` or `artifact_id`, such as `{\"evidence_id\":\"<id>\"}` or `{\"artifact_id\":\"<id>\"}`; when no such inputs are supplied it must be `[]`. Never put free-text observations, diff/HEAD notes, paths, commands, or `AGENTS.md`/`CLAUDE.md` checks in this array; use `summary`, `criteria`, or `findings` for those. The frozen input findings above are resolved only through `resolutions`.\n",
+    );
+
+    prompt.push_str(
         "\nSeverity: P0 blocks release, P1 blocks merge, P2 is fixed or accepted, P3 is backlog. `pass` admits no new P0/P1 and no `still_open` P0/P1 input. `fail` needs at least one new finding or one `still_open` input. `needs_human` needs nonempty `questions` and empty `findings` and `resolutions`; otherwise `questions` is empty. Every P0/P1 input finding needs exactly one resolution; resolutions name only the input findings above. `fixed` means the head fixes it. ",
     );
     if input.recheck {
@@ -293,7 +297,9 @@ mod tests {
             "git diff basesha..headsha",
             "1 files, 4 lines added, 1 lines deleted",
             "agent `producer` (WorkUnit work)",
+            "Open findings frozen as input to this review",
             "finding_id `finding-1` [P1]",
+            "resolutions name only the input findings above",
             "recorded real provider responses",
             "MUST (and MUST NOT)",
             "\"schema_version\":2",
@@ -306,6 +312,32 @@ mod tests {
         let prompt = render(&input);
         assert!(!prompt.contains("recorded real provider responses"));
         assert!(prompt.contains("`not_reproduced` is allowed"));
+    }
+
+    #[test]
+    fn review_range_prompt_scopes_evidence_considered_to_exact_forge_inputs() {
+        let range = range();
+        let prompt = render(&RangePromptInput {
+            range: &range,
+            repository_path: "/checkout",
+            recheck: false,
+            external_provider_contrast: false,
+            contributors: &[],
+            diffstat: &[],
+            findings: &[],
+        });
+        for expected in [
+            "`evidence_considered` is only for exact persisted Forge Evidence or Artifact reference objects supplied to this review",
+            "an object with exactly one `evidence_id` or `artifact_id`",
+            "`{\"evidence_id\":\"<id>\"}` or `{\"artifact_id\":\"<id>\"}`",
+            "when no such inputs are supplied it must be `[]`",
+            "Never put free-text observations, diff/HEAD notes, paths, commands, or `AGENTS.md`/`CLAUDE.md` checks in this array",
+            "use `summary`, `criteria`, or `findings` for those",
+            "The frozen input findings above are resolved only through `resolutions`",
+            "\"evidence_considered\":[]",
+        ] {
+            assert!(prompt.contains(expected), "{expected}");
+        }
     }
 
     #[test]

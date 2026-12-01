@@ -155,6 +155,11 @@ valid later range resolves it or a Human waiver is recorded. Waiver requires an
 active Human Task member or Project owner/admin, a rationale and a non-empty
 reference. P0 is never waivable. Commit attribution and re-baselining are
 owner/admin Human decisions with exact version or coverage-revision checks.
+`evidence_considered` names only exact persisted Evidence or Artifact inputs
+supplied to the review and is empty when none are supplied; diff/HEAD, path,
+command, and `AGENTS.md`/`CLAUDE.md` observations belong in the summary,
+criteria, or findings, while frozen input findings are tracked through
+`resolutions`.
 
 The Task review panel shows the policy and per-repository coverage summary.
 SSE review events are invalidation hints; clients fetch the authoritative

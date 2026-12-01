@@ -2278,7 +2278,7 @@ WorkUnit de rango; `1` sigue siendo el único válido para resultado de WorkUnit
     "summary": {"type":"string","minLength":1,"maxLength":8192},
     "criteria": {"type":"array"},
     "questions": {"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":2048}},
-    "evidence_considered": {"type":"array"},
+    "evidence_considered": {"type":"array","description":"Exact pinned Evidence/Artifact reference objects only; empty when none were supplied. Not an inspection log."},
     "findings": {"type":"array","maxItems":100,"items":{
       "type":"object","additionalProperties":false,
       "required":["label","severity","title","evidence","locations"],
@@ -2304,6 +2304,14 @@ WorkUnit de rango; `1` sigue siendo el único válido para resultado de WorkUnit
   }
 }
 ```
+
+`evidence_considered` no es un registro de inspección libre. Cada entrada es un
+objeto que nombra exactamente un `evidence_id` o `artifact_id` de un input de
+Evidence o Artifact suministrado al review; si no se suministró ninguno, el
+array es `[]`. Las observaciones de diff/HEAD, rutas, comandos y comprobaciones
+de `AGENTS.md`/`CLAUDE.md` van en `summary`, `criteria` o `findings`. Los
+hallazgos de entrada congelados se resuelven solo mediante `resolutions`; la
+ingesta estricta y su procedencia durable no cambian.
 
 Los `maxLength` se aplican en **bytes UTF-8**. Validación Rust, todo o nada
 (`collaboration_service/range_report.rs`, lane C):

@@ -64,6 +64,11 @@ source version is 0.9.2.
   before any native session or execution log existed. Read-only invocations
   already pass `disableAllHooks` and retain their `Read,Glob,Grep` tool
   isolation.
+- Commit-range reviewer prompts now define `evidence_considered` as exact
+  persisted Forge Evidence/Artifact input references only, or `[]` when none
+  are supplied. Diff/HEAD, path, command, and `AGENTS.md`/`CLAUDE.md`
+  observations belong in summary, criteria, or findings. The strict version 2
+  report validation and durable reference provenance are unchanged.
 
 ## [0.9.2] - 2026-11-27
 
