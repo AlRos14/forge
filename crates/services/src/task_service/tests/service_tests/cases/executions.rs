@@ -3,7 +3,7 @@ use crate::daemon_transport::ExecutionProvider;
 use api_types::ActorRef;
 use db::{
     CollaborationRepo, CoordinationMode, ProjectMemberRepo, ReviewCheckpointRepo, ReviewLedgerRepo,
-    ReviewRangeReportRepo, TaskLifecycleRepo, TaskRoleRepo, WorkUnitRepositoryIntegrationRepo,
+    ReviewRangeReportRepo, TaskLifecycleRepo, TaskRoleRepo,
 };
 use serde_json::Value;
 
