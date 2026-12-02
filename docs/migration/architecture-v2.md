@@ -789,6 +789,8 @@ reads or writes.
 | V160 | Fence coordination authorization against TaskRole, capability, and membership changes; link quality requests to exact coordination turns and resolution evidence. |
 | V161 | Add per-source-chain quality-route counters, stable review-line identity, pending-role cycle evidence, and durable Human-escalation reasons. Existing request states and exact review/rework evidence are preserved. |
 | V168 | Preserve existing coordination requests and batch origins while adding exact `review_findings` request sources, typed ReviewTriage origins, immutable source guards and terminal `triaged` decision receipts. No historical request is replayed or reclassified as a review turn. |
+| V186 | Narrow the PR6 orchestrator action effect authority guard to `message.created`, `handoff.created`, `work_unit.created`, and `proposal.created`. Later events on the same entity remain independent of the stale action receipt; the effect-creation authority check itself is unchanged. |
+| V187 | Replace the V091 WorkUnit integration admission guard so a completed Execution with no scalar Workspace/SHA is admitted from the exact persisted `execution_repository_result`. The historical scalar binding remains valid; a missing scalar binding binds the parent source Workspace, repository, and SHA to that one result, and the integration target must name the same repository. |
 
 ProjectRelease GETs are read-only and reconstruct only from `project_release`,
 `project_release_history_*`, shared media assets, and tombstones. They validate

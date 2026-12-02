@@ -98,6 +98,7 @@ mod project_member;
 mod project_task_role_defaults;
 mod provider_authorization;
 mod repo;
+mod review_range;
 mod role;
 mod runtime;
 mod shared_media;
@@ -291,7 +292,34 @@ fn parse_enum<T: FromStr<Err = String>>(value: String) -> Result<T> {
     value.parse().map_err(|_| DbError::InvalidTransition)
 }
 
+/// V091 keeps Task-scoped Execution/lease/terminal authority and WorkUnit
+/// creation mutually exclusive. A direct WorkUnit insert (for example plan
+/// materialization) can race an admitted coordination turn, so this rejection
+/// is a retryable conflict rather than an internal database failure.
+fn work_unit_creation_authority_error(error: &sqlx::Error) -> Option<DbError> {
+    let sqlx::Error::Database(database_error) = error else {
+        return None;
+    };
+    (database_error.message()
+        == "WorkUnit creation blocked by active legacy Task workspace authority")
+        .then_some(DbError::TaskWorkspaceAuthorityBusy)
+}
+
+fn stale_orchestrator_action_error(error: &sqlx::Error) -> Option<DbError> {
+    let sqlx::Error::Database(database_error) = error else {
+        return None;
+    };
+    (database_error.message() == "PR6_STALE_ORCHESTRATOR_ACTION")
+        .then_some(DbError::StaleOrchestratorAction)
+}
+
 fn check_error(error: sqlx::Error) -> DbError {
+    if let Some(mapped) = work_unit_creation_authority_error(&error) {
+        return mapped;
+    }
+    if let Some(mapped) = stale_orchestrator_action_error(&error) {
+        return mapped;
+    }
     if let sqlx::Error::Database(database_error) = &error {
         match database_error.message() {
             "FORGE_COORDINATION_REVIEW_SOURCE_STALE"

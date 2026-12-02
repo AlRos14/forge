@@ -318,6 +318,16 @@ impl From<DbError> for McpToolError {
                 "Project plan apply is incomplete; retry the same request",
             )
             .with_data(json!({"code":"project_plan_apply_incomplete"})),
+            DbError::TaskWorkspaceAuthorityBusy => Self::new(
+                -32009,
+                "a Task-scoped coordination turn or workspace authority is still active",
+            )
+            .with_data(json!({"code": "coordination.turn_running"})),
+            DbError::StaleOrchestratorAction => Self::new(
+                -32009,
+                "orchestrator action authority became stale before its effect was written",
+            )
+            .with_data(json!({"code": "orchestrator_action.stale"})),
             DbError::InvalidTransition => Self::new(-32010, "invalid transition"),
             DbError::InvalidSoftDelete => Self::new(-32010, "invalid soft delete"),
             DbError::AgentAtCapacity => Self::new(-32029, "agent at capacity"),
@@ -343,6 +353,23 @@ mod tests {
         assert_eq!(
             error.data.expect("typed error code")["code"],
             "project_plan_apply_incomplete"
+        );
+    }
+
+    #[test]
+    fn task_workspace_authority_and_stale_action_errors_keep_typed_codes() {
+        let busy = McpToolError::from(DbError::TaskWorkspaceAuthorityBusy);
+        assert_eq!(busy.code, -32009);
+        assert_eq!(
+            busy.data.expect("typed busy code")["code"],
+            "coordination.turn_running"
+        );
+
+        let stale = McpToolError::from(DbError::StaleOrchestratorAction);
+        assert_eq!(stale.code, -32009);
+        assert_eq!(
+            stale.data.expect("typed stale code")["code"],
+            "orchestrator_action.stale"
         );
     }
 }

@@ -58,10 +58,14 @@ current Task scope until its first Execution.
 
 WorkUnit integration runs in `primary` then `affected.position` order. Each
 repository records its own source and target Workspaces, commits, and outcome
-under the existing idempotent parent integration. A conflict or uncertain
-result does not undo successful repository rows. The WorkUnit response keeps
-all child results visible, and retrying the same Execution resumes only pending
-repositories with the same idempotency key.
+under the existing idempotent parent integration. The scalar parent keeps the
+historical Execution source when one exists; when a completed Execution has no
+scalar Workspace/SHA (for example, a WorkUnit that selected only non-primary
+repositories), admission binds the parent to the first selected repository's
+exact persisted result instead. A conflict or uncertain result does not undo
+successful repository rows. The WorkUnit response keeps all child results
+visible, and retrying the same Execution resumes only pending repositories with
+the same idempotency key.
 
 ## Allocation
 

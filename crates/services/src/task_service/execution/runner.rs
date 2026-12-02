@@ -54,6 +54,26 @@ fn provider_start_receipt_event(execution: &Execution, event_type: &str) -> db::
 }
 
 impl TaskService {
+    /// Persist the embedded provider's acceptance before its local dispatch
+    /// task can run. The caller's later accepted receipt replays this exact
+    /// event through the durable dedupe path, so a pre-spawn dispatch failure
+    /// can never race ahead of the receipt that authorizes terminalization.
+    pub(crate) async fn record_embedded_provider_start_accepted(
+        &self,
+        execution_id: &str,
+    ) -> Result<()> {
+        let execution = ExecutionRepo::get_by_id(&*self.db, execution_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("execution", execution_id.to_owned()))?;
+        ExecutionRepo::record_provider_start_outcome(
+            &*self.db,
+            execution_id,
+            provider_start_receipt_event(&execution, "execution.provider_start_accepted"),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn freeze_review_subject_and_inputs(
         &self,
         execution: Execution,
@@ -1258,7 +1278,8 @@ impl TaskService {
                     let collaboration = crate::CollaborationService::new(
                         Arc::clone(&self.db),
                         Arc::clone(&self.event_bus),
-                    );
+                    )
+                    .with_review_workspace_root(self.workspace_root.clone());
                     let materialized = match collaboration
                         .ensure_review_subject_current(&current_execution)
                         .await
@@ -1367,6 +1388,20 @@ impl TaskService {
             .as_ref()
             .and_then(usage_model_fallback);
 
+        // A commit-range Review binds its exact subject through the frozen
+        // WorkUnitReviewRange and report ledger, not the scalar Execution
+        // Workspace/SHA columns. Some adapters still return a repository CWD
+        // result SHA; persisting it would diverge from the frozen range and
+        // the V099 ReviewReport immutability guard would reject the terminal
+        // update. Historical scalar Review Executions keep their Workspace
+        // binding and normal WorkUnit results keep their exact result SHAs.
+        let terminal_after_sha = if is_review_execution && current_execution.workspace_id.is_none()
+        {
+            None
+        } else {
+            Some(result.after_sha)
+        };
+
         let now = now_rfc3339();
         let (status, stop_reason, stopped_by, resume_policy, stopped_at) = match result.status {
             ExecutionOutcome::Completed => (ExecutionStatus::Completed, None, None, None, None),
@@ -1414,7 +1449,7 @@ impl TaskService {
                 summary: Some(result.summary),
                 logs_path: Some(Some(logs_path)),
                 before_sha: None,
-                after_sha: Some(result.after_sha),
+                after_sha: terminal_after_sha,
                 error: Some(result.error),
                 executor_config_snapshot_json: snapshot_update.map(Some),
                 updated_at: now_rfc3339(),
@@ -1617,6 +1652,29 @@ impl TaskService {
         }
         let mut ids = Vec::new();
         if let Some(id) = execution.work_unit_id.as_deref() {
+            if crate::work_unit_service::range_review::frozen_range(&self.db, id)
+                .await?
+                .is_some()
+            {
+                // Only the verified read-only range checkout is readable.
+                let mut paths = Vec::new();
+                for member in crate::work_unit_service::range_review::verify_range_checkout(
+                    &self.db,
+                    &execution.task_id,
+                    id,
+                )
+                .await?
+                {
+                    let workspace = WorkspaceRepo::get_by_id(&*self.db, &member.workspace_id)
+                        .await?
+                        .ok_or_else(|| {
+                            ServiceError::invalid_operation("Exact review Workspace is unavailable")
+                        })?;
+                    paths.push(workspace.worktree_path);
+                }
+                paths.sort();
+                return Ok(paths);
+            }
             let subject = crate::task_rework::get_review_subject(&self.db, id)
                 .await?
                 .ok_or_else(|| {
@@ -1703,6 +1761,27 @@ impl TaskService {
             ServiceError::invalid_operation("WorkspaceGroup Execution has no WorkUnit")
         })?;
         let selected = WorkUnitRepo::list_repository_ids(&*self.db, work_unit_id).await?;
+        if is_review
+            && crate::work_unit_service::range_review::frozen_range(&self.db, work_unit_id)
+                .await?
+                .is_some()
+        {
+            // No-write verification of the lease-free range checkout.
+            let checkout = crate::work_unit_service::range_review::verify_range_checkout(
+                &self.db,
+                &execution.task_id,
+                work_unit_id,
+            )
+            .await?;
+            let expected_repos = checkout
+                .into_iter()
+                .map(|member| member.repo_id)
+                .collect::<HashSet<_>>();
+            return ensure_no_unexpected_git_repositories(
+                Path::new(&group.root_path),
+                &expected_repos,
+            );
+        }
         let mut expected_context = HashSet::new();
         if !is_review {
             expected_context.extend(

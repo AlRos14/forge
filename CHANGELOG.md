@@ -4,9 +4,91 @@ This changelog preserves the source repository's recorded history. Sections
 from 0.9.0 onward describe releases of AlRos14/forge, published on GitHub
 Releases from `v*` tags. Entries for 0.8.0 and earlier are inherited history
 and do not assert that this fork published matching artifacts. The workspace
-source version is 0.9.2.
+source version is 0.9.3.
 
 ## [Unreleased]
+
+## [0.9.3] - 2026-12-01
+
+Commit-range reviews, per-repository review coverage and Gate v4 for opted-in
+Tasks. Includes forward migrations V184–V187.
+
+### Added
+
+- Add optional versioned Project-default and Task review policies, immutable
+  per-repository commit-range checkpoints, structured findings and resolutions,
+  review coverage projections, waiver/attribution/re-baseline decisions, and
+  coverage-aware merge-readiness Gates. REST, MCP, SSE and the Task review panel
+  expose the new review surfaces.
+
+### Changed
+
+- For Tasks with an opted-in review policy, merge-readiness now requires Gate
+  schema v4 coverage evidence for each changed writable repository. Existing
+  Tasks without a policy keep their current behavior. `TaskReviewDisposition`
+  adds `defer` for non-blocking P2/P3 range findings; exhaustive clients must
+  handle the new enum value. P0/P1 findings cannot be deferred. An authorized
+  Human can waive P1 with a recorded reference. P0 cannot be waived.
+
+### Fixed
+
+- A completed commit-range Review Execution no longer persists an adapter-
+  reported scalar `after_sha`. A range review keeps its exact frozen
+  `WorkUnitReviewRange`/`ReviewRange` subject and the Execution's scalar
+  Workspace/base/head fields remain NULL, so the V099 ReviewReport immutability
+  guard accepts the terminal update. Historical scalar result reviews and
+  normal repository WorkUnit results keep their exact commit bindings.
+- A local embedded Execution whose dispatch task returns an error after its
+  accepted provider Start now terminalizes as Failed instead of remaining
+  Running indefinitely and consuming the Agent's Execution slot. The embedded
+  provider records acceptance before starting local dispatch, so a pre-spawn
+  failure cannot race that receipt. The write requires the exact
+  embedded-daemon route and accepted Start receipt; attempted-only and
+  uncertain Starts remain fail-closed.
+- WorkUnit integration admission now accepts a completed Execution whose
+  scalar Workspace and result SHA are absent when the exact persisted
+  `execution_repository_result` matches the parent source Workspace and SHA.
+  This unblocks `POST /work-units/{id}/integrations` for a WorkUnit that
+  completed only a non-primary repository. Historical scalar single-repository
+  integration rows remain admissible, and the source and target must still name
+  one exact repository. (Migration V187.)
+- A Task coordination plan Decision no longer wakes the event-driven
+  Orchestrator to create WorkUnits outside the approved plan. An approved but
+  unmaterialized plan rejects orchestrator WorkUnit creation, and deterministic
+  plan materialization remains the only creator. A plan write that races an
+  active Task-scoped Execution or workspace lease now returns the typed
+  `409 coordination.turn_running` instead of an internal database error.
+- The PR6 orchestrator action effect guard now applies only to
+  `message.created`, `handoff.created`, `work_unit.created`, and
+  `proposal.created`. Later Human events on an orchestrator-created entity no
+  longer fail against stale action authority. A stale action reaching the API
+  returns `409 orchestrator_action.stale`.
+- Agent-facing coordinator prompt context now includes only repository id,
+  name, and default branch; it no longer exposes a Project repository's source
+  `local_path`. Worker prompts continue to name only their exact WorkUnit
+  Workspace, never a source repository path.
+- The shared MCP-only capability probe used by Project Copilot and read-only
+  review runs now recognizes Claude Code 2.1.332's `--tools` help wording.
+  Unknown empty-tools semantics still fail closed.
+- Read-only Claude Code review Executions no longer install the mutable-worktree
+  Stop hook. A single-repository range review starts in its reviewed checkout,
+  whose write bits are removed, so hook installation failed with `os error 13`
+  before any native session or execution log existed. Read-only invocations
+  already pass `disableAllHooks` and retain their `Read,Glob,Grep` tool
+  isolation.
+- Commit-range reviewer prompts now define `evidence_considered` as exact
+  persisted Forge Evidence/Artifact input references only, or `[]` when none
+  are supplied. Diff/HEAD, path, command, and `AGENTS.md`/`CLAUDE.md`
+  observations belong in summary, criteria, or findings. The strict version 2
+  report validation and durable reference provenance are unchanged.
+
+### Known limitations
+
+- Gate policies with an explicit WorkUnit result requirement and Project Plan
+  delivery completion still use the scalar Execution result SHA. A WorkUnit
+  scoped only to a non-primary repository records its result per repository,
+  so it can integrate and satisfy range coverage while those paths still
+  reject the missing scalar.
 
 ## [0.9.2] - 2026-11-27
 

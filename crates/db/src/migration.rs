@@ -88,6 +88,16 @@ use std::{
 // V182 adds the Task repository context snapshots and WorkUnit repository
 // result requirements. V183 adds versioned Task repository sets, repository
 // integration results, per-repository PR metadata, and exact merge batches.
+// V184 adds the review-range model (policies, bases, ranges, checkpoints,
+// reports, the finding ledger, coverage revisions). V185 adapts review
+// independence, reviewer workspace, triage, coordination source, Proposal
+// target, Gate input and merge-readiness authority to range review.
+// V186 narrows the PR6 orchestrator action effect guard to effect-creation
+// events so later Human events on an orchestrator-created entity are not
+// revalidated against stale action authority.
+// V187 admits a WorkUnit integration parent row from the exact persisted
+// repository result when the completed Execution has no scalar Workspace/SHA,
+// while preserving the historical scalar binding.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

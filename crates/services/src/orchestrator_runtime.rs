@@ -43,6 +43,7 @@ const CONSUMER_NAME: &str = "task-orchestrator-wakes";
 const EVENT_LEASE_SECONDS: i64 = 60;
 const WAKE_LEASE_SECONDS: i64 = 60;
 const FALLBACK_POLL: StdDuration = StdDuration::from_secs(5);
+const REVIEW_RECOVERY_INTERVAL: StdDuration = StdDuration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::seconds(15);
 const MAX_AUTOMATIC_ATTEMPTS: i64 = 3;
 const MAX_CONTEXT_ROWS: i64 = 30;
@@ -73,6 +74,8 @@ pub struct OrchestratorRuntime {
     event_bus: Arc<EventBus>,
     task_service: Arc<TaskService>,
     gate_engine: crate::gate_engine::GateEngine,
+    review_scheduler: Arc<crate::review_range::ReviewScheduler>,
+    last_review_recovery: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
     consumer_name: String,
     lease_owner: String,
     #[cfg(test)]
@@ -140,6 +143,7 @@ enum OrchestratorActionKind {
     RequestValidation,
     AskHuman,
     ProposeReplan,
+    RequestRangeReview,
     MicroFix,
 }
 
@@ -156,6 +160,9 @@ fn coordinator_output_kinds(
                 }
                 OrchestratorActionKind::AskHuman => Some(CoordinatorOutputKind::AskHuman),
                 OrchestratorActionKind::ProposeReplan => Some(CoordinatorOutputKind::ProposeReplan),
+                OrchestratorActionKind::RequestRangeReview => {
+                    Some(CoordinatorOutputKind::RequestRangeReview)
+                }
                 OrchestratorActionKind::MicroFix => Some(CoordinatorOutputKind::MicroFix),
                 _ => None,
             })
@@ -234,6 +241,7 @@ impl TaskRoleOrchestratorPolicy {
             OrchestratorActionKind::RequestValidation
                 | OrchestratorActionKind::AskHuman
                 | OrchestratorActionKind::ProposeReplan
+                | OrchestratorActionKind::RequestRangeReview
                 | OrchestratorActionKind::MicroFix
         ) {
             // Asymmetric rule: new kinds are never implied by an absent list.
@@ -325,6 +333,14 @@ impl OrchestratorRuntime {
                 Arc::clone(&db),
                 Arc::clone(&event_bus),
             ),
+            review_scheduler: Arc::new(
+                crate::review_range::ReviewScheduler::new(
+                    Arc::clone(&db),
+                    task_service.workspace_root().to_path_buf(),
+                )
+                .with_event_bus(Arc::clone(&event_bus)),
+            ),
+            last_review_recovery: Arc::new(tokio::sync::Mutex::new(None)),
             db,
             event_bus,
             task_service,
@@ -368,21 +384,38 @@ impl OrchestratorRuntime {
     }
 
     pub async fn run_once(&self, limit: i64) -> Result<OrchestratorRun> {
+        // Keep the orchestration state machine on the heap. This method is
+        // awaited directly by the runtime loop and by integration tests; the
+        // inline future would otherwise become part of every caller's stack.
+        Box::pin(self.run_once_inner(limit)).await
+    }
+
+    async fn run_once_inner(&self, limit: i64) -> Result<OrchestratorRun> {
+        // Range review recovery is a bounded durable scan. Event-triggered
+        // runs can be frequent, so throttle the fallback scan independently;
+        // matching events still reconcile promptly below.
+        {
+            let mut last_recovery = self.last_review_recovery.lock().await;
+            let now = tokio::time::Instant::now();
+            if last_recovery.is_none_or(|last| now.duration_since(last) >= REVIEW_RECOVERY_INTERVAL)
+            {
+                Box::pin(self.review_scheduler.recover(100)).await?;
+                *last_recovery = Some(now);
+            }
+        }
         // Pending automatic rework is durable and remains pending across a
         // Task pause. The periodic run rechecks it after resume, even though
         // Task dispatch transitions are not EventBus-delivered.
-        crate::task_rework::TaskReworkService::new(
+        let rework = crate::task_rework::TaskReworkService::new(
             Arc::clone(&self.db),
             Arc::clone(&self.event_bus),
-        )
-        .process_pending_automatic_rework(100)
-        .await?;
-        crate::task_quality::TaskQualityService::new(
+        );
+        Box::pin(rework.process_pending_automatic_rework(100)).await?;
+        let quality = crate::task_quality::TaskQualityService::new(
             Arc::clone(&self.db),
             Arc::clone(&self.event_bus),
-        )
-        .process_pending(100)
-        .await?;
+        );
+        Box::pin(quality.process_pending(100)).await?;
         let now = now_rfc3339();
         let events = DomainEventRepo::claim_event_batch(
             &*self.db,
@@ -405,19 +438,22 @@ impl OrchestratorRuntime {
         };
 
         for event in events {
-            self.gate_engine.process_domain_event(&event).await?;
-            crate::task_rework::TaskReworkService::new(
+            Box::pin(self.gate_engine.process_domain_event(&event)).await?;
+            Box::pin(self.review_scheduler.process_domain_event(&event)).await?;
+            let rework = crate::task_rework::TaskReworkService::new(
                 Arc::clone(&self.db),
                 Arc::clone(&self.event_bus),
-            )
-            .process_domain_event(&event)
-            .await?;
+            );
+            Box::pin(rework.process_domain_event(&event)).await?;
             if event.event_type == "artifact.created" && event.entity_type == "artifact" {
-                if let Err(error) = crate::task_coordination::TaskCoordinationService::new(
+                let coordination = crate::task_coordination::TaskCoordinationService::new(
                     Arc::clone(&self.db),
                     Arc::clone(&self.event_bus),
+                );
+                if let Err(error) = Box::pin(
+                    coordination
+                        .request_review_findings_for_report(&event.scope_id, &event.entity_id),
                 )
-                .request_review_findings_for_report(&event.scope_id, &event.entity_id)
                 .await
                 {
                     tracing::warn!(
@@ -428,28 +464,28 @@ impl OrchestratorRuntime {
                     );
                 }
             }
-            crate::task_quality::TaskQualityService::new(
+            let quality = crate::task_quality::TaskQualityService::new(
                 Arc::clone(&self.db),
                 Arc::clone(&self.event_bus),
-            )
-            .process_domain_event(&event)
-            .await?;
+            );
+            Box::pin(quality.process_domain_event(&event)).await?;
             if event.event_type == "execution.completed" {
-                self.task_service
-                    .complete_coordination_delivery_for_execution(&event.entity_id)
-                    .await?;
+                Box::pin(
+                    self.task_service
+                        .complete_coordination_delivery_for_execution(&event.entity_id),
+                )
+                .await?;
             }
-            crate::task_failure_retry::TaskFailureRetryService::new(
+            let failure_retry = crate::task_failure_retry::TaskFailureRetryService::new(
                 Arc::clone(&self.db),
                 Arc::clone(&self.event_bus),
-            )
-            .process_domain_event(&event)
-            .await?;
-            if self.reconcile_orchestrator_terminal(&event).await? {
+            );
+            Box::pin(failure_retry.process_domain_event(&event)).await?;
+            if Box::pin(self.reconcile_orchestrator_terminal(&event)).await? {
                 // Orchestrator lifecycle is handled only for its exact source
                 // wake. It never enters generic event classification.
-            } else if let Some(signal) = self.classify_event(&event).await? {
-                run.admitted_wakes += self.admit_signal(&event, signal).await?;
+            } else if let Some(signal) = Box::pin(self.classify_event(&event)).await? {
+                run.admitted_wakes += Box::pin(self.admit_signal(&event, signal)).await?;
             }
             let dedupe_key = event.dedupe_key.clone().unwrap_or_else(|| event.id.clone());
             DomainEventRepo::complete_claimed_event(
@@ -470,18 +506,17 @@ impl OrchestratorRuntime {
         // An artifact.created event may have added a pending intent above.
         // Process it after the whole claimed batch has been classified so a
         // crash/replay cannot make event ordering the source of authority.
-        crate::task_rework::TaskReworkService::new(
+        let rework = crate::task_rework::TaskReworkService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.event_bus),
+        );
+        Box::pin(rework.process_pending_automatic_rework(100)).await?;
+        let review_findings = crate::task_coordination::TaskCoordinationService::new(
             Arc::clone(&self.db),
             Arc::clone(&self.event_bus),
         )
-        .process_pending_automatic_rework(100)
-        .await?;
-        crate::task_coordination::TaskCoordinationService::new(
-            Arc::clone(&self.db),
-            Arc::clone(&self.event_bus),
-        )
-        .process_pending_review_findings_requests(100)
-        .await?;
+        .with_workspace_root(self.task_service.workspace_root().to_path_buf());
+        Box::pin(review_findings.process_pending_review_findings_requests(100)).await?;
         {
             // Terminal catalog checks and answered human decisions are durable
             // sources; the request is the receipt, so retries charge no turn.
@@ -489,12 +524,8 @@ impl OrchestratorRuntime {
                 Arc::clone(&self.db),
                 Arc::clone(&self.event_bus),
             );
-            coordination
-                .process_pending_validation_findings_requests(100)
-                .await?;
-            coordination
-                .process_pending_human_decision_resumes(100)
-                .await?;
+            Box::pin(coordination.process_pending_validation_findings_requests(100)).await?;
+            Box::pin(coordination.process_pending_human_decision_resumes(100)).await?;
         }
         {
             // Phase 2: trusted PR feedback, the effects of triaged feedback
@@ -506,30 +537,24 @@ impl OrchestratorRuntime {
                 Arc::clone(&self.event_bus),
             )
             .with_work_unit_service(Arc::new(self.task_service.orchestrator_work_unit_service()));
-            coordination
-                .process_pending_external_feedback_requests(100)
-                .await?;
-            coordination
-                .process_pending_external_feedback_effects(100)
-                .await?;
-            coordination
-                .process_external_feedback_decision_effects(100)
-                .await?;
+            Box::pin(coordination.process_pending_external_feedback_requests(100)).await?;
+            Box::pin(coordination.process_pending_external_feedback_effects(100)).await?;
+            Box::pin(coordination.process_external_feedback_decision_effects(100)).await?;
         }
-        crate::task_quality::TaskQualityService::new(
+        let quality = crate::task_quality::TaskQualityService::new(
             Arc::clone(&self.db),
             Arc::clone(&self.event_bus),
-        )
-        .process_pending(100)
-        .await?;
+        );
+        Box::pin(quality.process_pending(100)).await?;
 
-        run.admitted_wakes += self.recover_unlinked_review_findings_requests(100).await?;
-        run.processed_events += self.recover_completed_review_findings_requests(100).await?;
-        run.admitted_wakes += self.recover_unlinked_new_kind_requests(100).await?;
-        run.processed_events += self.recover_completed_new_kind_requests(100).await?;
+        run.admitted_wakes += Box::pin(self.recover_unlinked_review_findings_requests(100)).await?;
+        run.processed_events +=
+            Box::pin(self.recover_completed_review_findings_requests(100)).await?;
+        run.admitted_wakes += Box::pin(self.recover_unlinked_new_kind_requests(100)).await?;
+        run.processed_events += Box::pin(self.recover_completed_new_kind_requests(100)).await?;
 
         for _ in 0..16 {
-            match self.dispatch_one().await? {
+            match Box::pin(self.dispatch_one()).await? {
                 DispatchOutcome::Idle => break,
                 DispatchOutcome::Dispatched => run.dispatched_wakes += 1,
                 DispatchOutcome::Retried => run.retried_wakes += 1,
@@ -1102,6 +1127,14 @@ impl OrchestratorRuntime {
                     return Ok(None);
                 };
                 if proposal.task_id != task_id {
+                    return Ok(None);
+                }
+                // An approved Task coordination plan is materialized only by
+                // its deterministic plan path. Waking the event-driven
+                // Orchestrator on this Decision would let it create unpinned
+                // WorkUnits outside the approved plan and its workspace
+                // preparation, racing materialization for Task authority.
+                if proposal.action == crate::task_coordination::COORDINATION_PLAN_PROPOSAL_ACTION {
                     return Ok(None);
                 }
                 let work_unit_id = if proposal.target.kind == ProposalTargetKind::WorkUnit {
@@ -2659,7 +2692,10 @@ impl OrchestratorRuntime {
             None
         };
         Ok(json!({
-            "repository": repository.as_ref().map(|repo| json!({"name":repo.name,"local_path":repo.local_path,"default_branch":repo.default_branch})),
+            // Agent-facing context names repository identity, never the
+            // Project source local_path. A worker must operate only in its
+            // exact WorkUnit Workspace paths.
+            "repository": repository.as_ref().map(|repo| json!({"id":repo.id,"name":repo.name,"default_branch":repo.default_branch})),
             "coordination_authorization_version": coordination.as_ref().map(|c|c.authorization_version),
             "task": {
                 "id": task.id,
@@ -3302,6 +3338,28 @@ impl OrchestratorRuntime {
         Ok(true)
     }
 
+    /// An approved Task coordination plan is materialized only by the
+    /// deterministic plan path. Until its exact receipt exists, a generic
+    /// event-driven orchestrator turn must not create parallel WorkUnits
+    /// outside the plan's repository pins and workspace preparation.
+    async fn has_approved_unmaterialized_coordination_plan(&self, task_id: &str) -> Result<bool> {
+        let has_plan: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM task_coordination_plan AS plan
+                WHERE plan.task_id = ?
+                  AND plan.state = 'approved'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM task_coordination_materialization AS receipt
+                      WHERE receipt.plan_artifact_id = plan.artifact_id
+                  )
+            )",
+        )
+        .bind(task_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        Ok(has_plan)
+    }
+
     async fn apply_completed_actions(
         &self,
         execution: &db::Execution,
@@ -3338,6 +3396,19 @@ impl OrchestratorRuntime {
         let collaboration =
             CollaborationService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
         let work_units = self.task_service.orchestrator_work_unit_service();
+        if response
+            .actions
+            .iter()
+            .any(|action| matches!(action, OrchestratorAction::CreateWorkUnit { .. }))
+            && self
+                .has_approved_unmaterialized_coordination_plan(&wake.task_id)
+                .await?
+        {
+            return Err(ServiceError::Coordination {
+                code: "coordination.plan_pending_materialization",
+                message: "an approved Task coordination plan is not materialized yet; only plan materialization may create its WorkUnits".to_owned(),
+            });
+        }
         for (index, action) in response.actions.into_iter().enumerate() {
             let action_json = serde_json::to_vec(&action)
                 .map_err(|_| invalid_action("orchestrator action cannot be serialized"))?;
@@ -7295,6 +7366,363 @@ mod tests {
             task_role_id,
             terminal_event,
         }
+    }
+
+    async fn append_coordination_decision_event(
+        fixture: &Pr6CompletedExecutionFixture,
+        proposal_action: &str,
+    ) -> db::DomainEvent {
+        let task = TaskRepo::get_by_id(&*fixture.database, &fixture.task_id, false)
+            .await
+            .expect("Task lookup succeeds")
+            .expect("fixture Task exists");
+        let project = ProjectRepo::get_by_id(&*fixture.database, &task.project_id)
+            .await
+            .expect("Project lookup succeeds")
+            .expect("fixture Project exists");
+        let decider = project.owner_id.expect("fixture Project has an owner");
+        let now = now_rfc3339();
+        let proposal_id = new_uuid_v4();
+        let decision_id = new_uuid_v4();
+        let digest = "0".repeat(64);
+        let mut transaction = fixture
+            .database
+            .pool()
+            .begin()
+            .await
+            .expect("decision fixture transaction begins");
+        sqlx::query(
+            "INSERT INTO proposal (
+                id, task_id, proposer_actor_kind, proposer_actor_id,
+                target_kind, target_id, action, reason, target_version,
+                target_digest, required_policy_ref, required_policy_version,
+                required_policy_digest, content_version, status,
+                supersedes_proposal_id, created_at
+             ) VALUES (?, ?, 'human', ?, 'task', ?, ?, 'review the plan', 1, ?,
+                       'forge.task-coordination.envelope', 1, ?, 1, 'open', NULL, ?)",
+        )
+        .bind(&proposal_id)
+        .bind(&fixture.task_id)
+        .bind(&decider)
+        .bind(&fixture.task_id)
+        .bind(proposal_action)
+        .bind(&digest)
+        .bind(&digest)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await
+        .expect("Proposal fixture inserts");
+        sqlx::query(
+            "INSERT INTO decision_actor (decision_id, actor_kind, actor_id, task_id)
+             VALUES (?, 'human', ?, ?)",
+        )
+        .bind(&decision_id)
+        .bind(&decider)
+        .bind(&fixture.task_id)
+        .execute(&mut *transaction)
+        .await
+        .expect("Decision actor fixture inserts");
+        sqlx::query(
+            "INSERT INTO decision (
+                id, task_id, proposal_id, proposal_version, outcome,
+                rationale, policy_ref, policy_version, policy_digest, created_at
+             ) VALUES (?, ?, ?, 1, 'approve', 'approved', NULL, NULL, NULL, ?)",
+        )
+        .bind(&decision_id)
+        .bind(&fixture.task_id)
+        .bind(&proposal_id)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await
+        .expect("Decision fixture inserts");
+        transaction
+            .commit()
+            .await
+            .expect("decision fixture transaction commits");
+        db::DomainEventRepo::append_event(
+            &*fixture.database,
+            db::CreateDomainEvent {
+                id: new_uuid_v4(),
+                event_type: "decision.recorded".to_owned(),
+                entity_type: "decision".to_owned(),
+                entity_id: decision_id,
+                actor_type: "human".to_owned(),
+                actor_id: Some(decider),
+                scope_type: "task".to_owned(),
+                scope_id: fixture.task_id.clone(),
+                correlation_id: new_uuid_v4(),
+                causation_id: None,
+                causation_depth: 0,
+                dedupe_key: None,
+                payload_json: "{}".to_owned(),
+                created_at: now,
+            },
+        )
+        .await
+        .expect("decision.recorded event appends")
+    }
+
+    #[tokio::test]
+    async fn coordination_plan_decision_does_not_wake_the_event_driven_orchestrator() {
+        let fixture = completed_pr6_execution_fixture(Vec::new()).await;
+        let plan_decision_event = append_coordination_decision_event(
+            &fixture,
+            crate::task_coordination::COORDINATION_PLAN_PROPOSAL_ACTION,
+        )
+        .await;
+        assert!(
+            fixture
+                .runtime
+                .classify_event(&plan_decision_event)
+                .await
+                .expect("plan Decision classification succeeds")
+                .is_none(),
+            "the deterministic plan materialization path owns an approved plan; a generic decision wake would create unpinned WorkUnits"
+        );
+
+        let ordinary_decision_event = append_coordination_decision_event(&fixture, "merge").await;
+        assert!(
+            fixture
+                .runtime
+                .classify_event(&ordinary_decision_event)
+                .await
+                .expect("ordinary Decision classification succeeds")
+                .is_some(),
+            "an ordinary Decision on the coordinator proposal still wakes its proposer"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_prompt_contexts_never_expose_project_repository_source_paths() {
+        let fixture = completed_pr6_execution_fixture(Vec::new()).await;
+        let task = TaskRepo::get_by_id(&*fixture.database, &fixture.task_id, false)
+            .await
+            .expect("Task lookup succeeds")
+            .expect("fixture Task exists");
+        let now = now_rfc3339();
+        let repo_id = new_uuid_v4();
+        let source_path = "/srv/forge/projects/firepos/source".to_owned();
+        db::RepoRepo::create(
+            &*fixture.database,
+            db::CreateRepo {
+                id: repo_id.clone(),
+                project_id: task.project_id.clone(),
+                name: "firepos".to_owned(),
+                remote_url: "https://example.invalid/firepos.git".to_owned(),
+                local_path: Some(source_path.clone()),
+                work_mode: db::WorkMode::DirectMerge,
+                default_branch: "main".to_owned(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("Project source repository creates");
+        sqlx::query("UPDATE task SET repo_id = ? WHERE id = ?")
+            .bind(&repo_id)
+            .bind(&fixture.task_id)
+            .execute(fixture.database.pool())
+            .await
+            .expect("fixture Task names its primary repository");
+        let role = TaskRoleRepo::get_by_id(&*fixture.database, &fixture.task_role_id)
+            .await
+            .expect("TaskRole lookup succeeds")
+            .expect("fixture TaskRole exists");
+        let members = RoleMembershipRepo::list_by_role(&*fixture.database, &role.id, false)
+            .await
+            .expect("TaskRole memberships load");
+        let policy = TaskRoleOrchestratorPolicy::parse(&role.policy_json)
+            .expect("fixture TaskRole policy parses");
+        let context = fixture
+            .runtime
+            .build_context(&fixture.wake, &role, &members, &policy, None)
+            .await
+            .expect("coordinator context builds");
+        assert_eq!(context["repository"]["id"], repo_id);
+        assert_eq!(context["repository"]["name"], "firepos");
+        assert_eq!(context["repository"]["default_branch"], "main");
+        assert!(
+            context["repository"].get("local_path").is_none(),
+            "coordinator context must not expose the Project source path"
+        );
+        let rendered = serde_json::to_string(&context).expect("context serializes");
+        assert!(
+            !rendered.contains(&source_path),
+            "coordinator context leaked the Project source local_path"
+        );
+    }
+
+    async fn seed_approved_unmaterialized_plan(fixture: &Pr6CompletedExecutionFixture) -> String {
+        let now = now_rfc3339();
+        let artifact_id = new_uuid_v4();
+        let request_id = new_uuid_v4();
+        let digest = "a".repeat(64);
+        let mut transaction = fixture
+            .database
+            .pool()
+            .begin()
+            .await
+            .expect("plan fixture transaction begins");
+        sqlx::query(
+            "INSERT INTO artifact_execution_producer (artifact_id, execution_id, task_id)
+             VALUES (?, ?, ?)",
+        )
+        .bind(&artifact_id)
+        .bind(&fixture.execution.id)
+        .bind(&fixture.task_id)
+        .execute(&mut *transaction)
+        .await
+        .expect("plan Artifact producer fixture inserts");
+        sqlx::query(
+            "INSERT INTO artifact (
+                id, task_id, kind, storage_kind, content, content_ref,
+                metadata_json, digest, created_at
+             ) VALUES (?, ?, 'work_unit_plan', 'inline', '{}', NULL, '{}', ?, ?)",
+        )
+        .bind(&artifact_id)
+        .bind(&fixture.task_id)
+        .bind(&digest)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await
+        .expect("plan Artifact fixture inserts");
+        sqlx::query(
+            "INSERT INTO task_coordination_request (
+                id, task_id, authorization_version, mode, brief_json,
+                objective_digest, request_digest, idempotency_key, state,
+                plan_artifact_id, version, created_at, updated_at
+             ) VALUES (?, ?, 1, 'proposal', '{}', ?, ?, 'approved-plan-fixture',
+                       'plan_ready', ?, 2, ?, ?)",
+        )
+        .bind(&request_id)
+        .bind(&fixture.task_id)
+        .bind(&digest)
+        .bind(&digest)
+        .bind(&artifact_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await
+        .expect("coordination request fixture inserts");
+        sqlx::query(
+            "INSERT INTO task_coordination_plan (
+                artifact_id, task_id, request_id, authorization_version,
+                plan_digest, state, version, created_at, updated_at
+             ) VALUES (?, ?, ?, 1, ?, 'approved', 1, ?, ?)",
+        )
+        .bind(&artifact_id)
+        .bind(&fixture.task_id)
+        .bind(&request_id)
+        .bind(&digest)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await
+        .expect("approved plan fixture inserts");
+        transaction
+            .commit()
+            .await
+            .expect("plan fixture transaction commits");
+        artifact_id
+    }
+
+    #[tokio::test]
+    async fn approved_unmaterialized_plan_rejects_orchestrator_work_unit_creation() {
+        let action = OrchestratorAction::CreateWorkUnit {
+            title: "Unplanned WorkUnit".to_owned(),
+            scope: "must not be created outside the approved plan".to_owned(),
+            role: "orchestrator".to_owned(),
+            parent_work_unit_id: None,
+            assigned_actor: None,
+            requires_integration: false,
+            review_subject: None,
+        };
+        let fixture = completed_pr6_execution_fixture(vec![action]).await;
+        assert!(
+            !fixture
+                .runtime
+                .has_approved_unmaterialized_coordination_plan(&fixture.task_id)
+                .await
+                .expect("plan state lookup succeeds"),
+            "fixture starts without an approved plan"
+        );
+        seed_approved_unmaterialized_plan(&fixture).await;
+        assert!(fixture
+            .runtime
+            .has_approved_unmaterialized_coordination_plan(&fixture.task_id)
+            .await
+            .expect("plan state lookup succeeds"));
+        assert!(fixture
+            .runtime
+            .reconcile_orchestrator_terminal(&fixture.terminal_event)
+            .await
+            .expect("terminal reconciliation handles the typed plan conflict"));
+        let units: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_unit WHERE task_id = ?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.database.pool())
+            .await
+            .expect("WorkUnit count loads");
+        assert_eq!(
+            units, 0,
+            "the approved plan is the only creator of its WorkUnits"
+        );
+        let wake =
+            db::OrchestratorWakeRepo::get_orchestrator_wake(&*fixture.database, &fixture.wake.id)
+                .await
+                .expect("wake lookup succeeds")
+                .expect("wake exists");
+        assert_eq!(wake.state, OrchestratorWakeState::Failed);
+        assert!(wake
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("coordination.plan_pending_materialization")));
+    }
+
+    #[tokio::test]
+    async fn human_can_complete_an_orchestrator_created_work_unit_after_its_execution() {
+        let action = OrchestratorAction::CreateWorkUnit {
+            title: "Human-completable WorkUnit".to_owned(),
+            scope: "the Human closes the created scope explicitly".to_owned(),
+            role: "orchestrator".to_owned(),
+            parent_work_unit_id: None,
+            assigned_actor: None,
+            requires_integration: false,
+            review_subject: None,
+        };
+        let fixture = completed_pr6_execution_fixture(vec![action]).await;
+        assert!(fixture
+            .runtime
+            .reconcile_orchestrator_terminal(&fixture.terminal_event)
+            .await
+            .expect("completed orchestrator action applies"));
+        let work_unit_id: String = sqlx::query_scalar("SELECT id FROM work_unit WHERE task_id = ?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.database.pool())
+            .await
+            .expect("orchestrator-created WorkUnit loads");
+        let owner_id: String = sqlx::query_scalar(
+            "SELECT project.owner_id
+             FROM project JOIN task ON task.project_id = project.id
+             WHERE task.id = ?",
+        )
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.database.pool())
+        .await
+        .expect("Task Project owner loads");
+        let work_units = fixture
+            .runtime
+            .task_service
+            .orchestrator_work_unit_service();
+        let completed = work_units
+            .transition(
+                CollaborationActorSource::Human(owner_id),
+                &work_unit_id,
+                1,
+                WorkUnitStatus::Completed,
+            )
+            .await
+            .expect("a Human may complete the WorkUnit after the orchestrator Execution finished");
+        assert_eq!(completed.status, WorkUnitStatus::Completed);
     }
 
     #[tokio::test]

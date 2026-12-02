@@ -267,6 +267,7 @@ impl From<ServiceError> for ApiError {
                     || code == "validation.catalog_forbidden"
                     || code == "human_decision.authority_required"
                     || code == "pr_feedback.policy_forbidden"
+                    || code == "review.range.not_permitted"
                 {
                     StatusCode::FORBIDDEN
                 } else if code.ends_with("host_unavailable") {
@@ -283,12 +284,21 @@ impl From<ServiceError> for ApiError {
                             | "coordination.coordinator_harness_unsupported"
                             | "pr_feedback.extend_out_of_scope"
                             | "pr_feedback.plan_without_extend"
+                            | "review.report.invalid_findings"
+                            | "review.policy.invalid"
+                            | "review.finding.not_waivable"
+                            | "review.finding.rework_requires_human"
+                            | "review.range.repo_not_writable"
                     )
                 {
                     StatusCode::UNPROCESSABLE_ENTITY
-                } else if code.ends_with("budget_exhausted") {
+                } else if code.ends_with("budget_exhausted")
+                    || code == "review.checkpoint.limit_reached"
+                {
                     StatusCode::TOO_MANY_REQUESTS
                 } else {
+                    // Every other domain rule violation, including review
+                    // version, base and checkpoint conflicts, is a 409.
                     StatusCode::CONFLICT
                 };
                 Self {
@@ -514,6 +524,16 @@ impl From<DbError> for ApiError {
                     "The Project Copilot delegation is no longer valid",
                 )
             }
+            DbError::Sqlx(error)
+                if error
+                    .as_database_error()
+                    .is_some_and(|error| error.message() == "gate.review_coverage_missing") =>
+            {
+                Self::conflict_with_code(
+                    "gate.review_coverage_missing",
+                    "required review coverage is missing",
+                )
+            }
             DbError::NotFound => Self {
                 status: StatusCode::NOT_FOUND,
                 code: "not_found",
@@ -584,6 +604,14 @@ impl From<DbError> for ApiError {
                 message: "idempotency key was already used for a different mutation".to_owned(),
                 details: None,
             },
+            DbError::TaskWorkspaceAuthorityBusy => Self::conflict_with_code(
+                "coordination.turn_running",
+                "a Task-scoped Execution or workspace lease still holds Task workspace authority; retry after the current coordination turn finishes",
+            ),
+            DbError::StaleOrchestratorAction => Self::conflict_with_code(
+                "orchestrator_action.stale",
+                "the orchestrator action authority is stale; the effect was not written",
+            ),
             DbError::TaskVersionConflict { expected, actual } => Self {
                 status: StatusCode::CONFLICT,
                 code: "version_conflict",
@@ -732,6 +760,22 @@ mod tests {
         });
         assert_eq!(error.status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(error.code, "coordination.coordinator_harness_unsupported");
+    }
+
+    #[test]
+    fn task_workspace_authority_busy_and_stale_actions_are_typed_conflicts() {
+        let busy = ApiError::from(DbError::TaskWorkspaceAuthorityBusy);
+        assert_eq!(busy.status, StatusCode::CONFLICT);
+        assert_eq!(busy.code, "coordination.turn_running");
+
+        let busy_from_service =
+            ApiError::from(ServiceError::from(DbError::TaskWorkspaceAuthorityBusy));
+        assert_eq!(busy_from_service.status, StatusCode::CONFLICT);
+        assert_eq!(busy_from_service.code, "coordination.turn_running");
+
+        let stale = ApiError::from(DbError::StaleOrchestratorAction);
+        assert_eq!(stale.status, StatusCode::CONFLICT);
+        assert_eq!(stale.code, "orchestrator_action.stale");
     }
 
     #[test]

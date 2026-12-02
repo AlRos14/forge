@@ -1,6 +1,10 @@
 use super::super::*;
+use crate::daemon_transport::ExecutionProvider;
 use api_types::ActorRef;
-use db::{CollaborationRepo, CoordinationMode, ProjectMemberRepo, TaskLifecycleRepo, TaskRoleRepo};
+use db::{
+    CollaborationRepo, CoordinationMode, ProjectMemberRepo, ReviewCheckpointRepo, ReviewLedgerRepo,
+    ReviewRangeReportRepo, TaskLifecycleRepo, TaskRoleRepo,
+};
 use serde_json::Value;
 
 #[derive(Default)]
@@ -66,6 +70,34 @@ impl executors::TaskExecutor for RecoveryDispatchExecutor {
             status: executors::ExecutionOutcome::Completed,
             ..Default::default()
         })
+    }
+
+    async fn cancel(
+        &self,
+        _execution_id: &str,
+    ) -> std::result::Result<(), executors::ExecutorError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct EmbeddedDispatchFailureExecutor {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl executors::TaskExecutor for EmbeddedDispatchFailureExecutor {
+    async fn execute(
+        &self,
+        _ctx: executors::ExecutionContext,
+    ) -> std::result::Result<executors::ExecutionResult, executors::ExecutorError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Models the Claude adapter's pre-spawn stop-hook write into a
+        // read-only range-review worktree.
+        Err(executors::ExecutorError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "range review workspace rejected the harness hook",
+        )))
     }
 
     async fn cancel(
@@ -162,6 +194,8 @@ fn human_review_request(
         artifact_ids,
         reviewed_work_unit_id: None,
         reviewed_work_unit_version: None,
+        structured_findings: None,
+        resolutions: None,
     }
 }
 
@@ -807,6 +841,430 @@ async fn multirepo_workspace_review_group_is_read_only_and_exact_subject_scoped(
             .expect("Review active leases load")
             .is_empty()
     );
+}
+
+struct RangeReviewScalarResultExecutor;
+
+#[async_trait]
+impl TaskExecutor for RangeReviewScalarResultExecutor {
+    async fn execute(
+        &self,
+        _ctx: ExecutionContext,
+    ) -> std::result::Result<executors::ExecutionResult, executors::ExecutorError> {
+        Ok(executors::ExecutionResult {
+            status: executors::ExecutionOutcome::Completed,
+            assistant_output: Some(
+                "FORGE_RESULT: {\"schema_version\":2,\"kind\":\"review\",\"verdict\":\"pass\",\"summary\":\"The exact integrated range passes.\",\"criteria\":[\"correctness\"],\"findings\":[],\"questions\":[],\"evidence_considered\":[],\"resolutions\":[]}".to_owned(),
+            ),
+            // Models an adapter that reports a repository CWD result even
+            // though a commit-range Review has no scalar Execution subject.
+            after_sha: Some("adapter-scalar-after-sha".to_owned()),
+            summary: Some("Range review completed".to_owned()),
+            ..Default::default()
+        })
+    }
+
+    async fn cancel(
+        &self,
+        _execution_id: &str,
+    ) -> std::result::Result<(), executors::ExecutorError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn range_review_completion_never_persists_an_adapter_scalar_after_sha() {
+    let db = Arc::new(sqlite_db().await);
+    let event_bus = Arc::new(EventBus::new(32));
+    let workspace_root = TempDir::new().expect("Range review workspace root creates");
+    let workspace_exec_locks = Arc::new(crate::WorkspaceExecutionLockManager::new());
+    let service = TaskService::new(Arc::clone(&db), Arc::clone(&event_bus))
+        .with_workspace_root(workspace_root.path().to_path_buf())
+        .with_workspace_exec_locks(Arc::clone(&workspace_exec_locks));
+    let (project_id, repo_id, _repo_dir) = seed_project_repo(&db).await;
+    let task = seed_task_with_status(&db, &project_id, &repo_id, TaskLifecycleState::Active).await;
+    let producer_agent_id = seed_agent(&db).await;
+    let reviewer_agent_id = seed_agent(&db).await;
+    let work_unit_service = crate::work_unit_service::WorkUnitService::new(
+        Arc::clone(&db),
+        Arc::clone(&event_bus),
+        workspace_root.path().to_path_buf(),
+        Arc::new(::workspace::RepoCacheLockManager::new()),
+        Arc::clone(&workspace_exec_locks),
+    );
+
+    let (source_execution, source_workspace) = create_running_repository_execution(
+        &db,
+        &service,
+        &task,
+        &producer_agent_id,
+        "implementer",
+        workspace_root.path(),
+        None,
+        None,
+    )
+    .await;
+    let source_path = std::path::Path::new(&source_workspace.worktree_path);
+    std::fs::write(
+        source_path.join("range-review.txt"),
+        "integrated range head\n",
+    )
+    .expect("Range fixture change writes");
+    run_workspace_git(source_path, &["add", "range-review.txt"]);
+    run_workspace_git(
+        source_path,
+        &[
+            "-c",
+            "user.name=Forge Test",
+            "-c",
+            "user.email=test@forge.dev",
+            "commit",
+            "-m",
+            "integrated range head",
+        ],
+    );
+    let source_head = run_workspace_git(source_path, &["rev-parse", "HEAD"]);
+    let source_completed = service
+        .run_execution(source_execution.id.clone(), &NoDiffExecutor)
+        .await
+        .expect("Repository WorkUnit result completes");
+    assert_eq!(source_completed.status, ExecutionStatus::Completed);
+    assert_eq!(
+        source_completed.after_sha.as_deref(),
+        Some(source_head.as_str())
+    );
+
+    let source_unit = db::WorkUnitRepo::get_by_id(
+        &*db,
+        source_completed
+            .work_unit_id
+            .as_deref()
+            .expect("source WorkUnit binds"),
+    )
+    .await
+    .expect("source WorkUnit lookup succeeds")
+    .expect("source WorkUnit exists");
+    let source = match source_unit.created_by.clone() {
+        db::ActorRef::Human(user_id) => crate::CollaborationActorSource::Human(user_id),
+        actor => panic!("fixture WorkUnit must have a Human creator, got {actor:?}"),
+    };
+    let completed_unit = work_unit_service
+        .transition(
+            source.clone(),
+            &source_unit.id,
+            source_unit.version,
+            db::WorkUnitStatus::Completed,
+        )
+        .await
+        .expect("source WorkUnit accepts its exact result");
+    let integration_batch = work_unit_service
+        .integrate(
+            source.clone(),
+            &completed_unit.id,
+            &source_completed.id,
+            "range-review-regression-integration",
+        )
+        .await
+        .expect("source result integrates");
+    assert_eq!(integration_batch.items.len(), 1);
+    assert_eq!(integration_batch.items[0].outcome, "success");
+    let integration = db::WorkUnitRepositoryIntegrationRepo::get_by_id(
+        &*db,
+        &integration_batch.items[0].integration_id,
+    )
+    .await
+    .expect("repository integration lookup succeeds")
+    .expect("repository integration exists");
+    let range_base = integration.target_before_sha.clone();
+    let range_head = integration
+        .target_after_sha
+        .clone()
+        .expect("successful integration has an exact head");
+    let range_digest = "a".repeat(64);
+
+    let owner_id = "test-account".to_owned();
+    let now = now_rfc3339();
+    let policy = crate::review_range::ReviewPolicyService::new(
+        Arc::clone(&db),
+        workspace_root.path().to_path_buf(),
+    )
+    .set(
+        &owner_id,
+        &task.id,
+        None,
+        db::ReviewPolicyDocument {
+            schema_version: 1,
+            risk_class: db::ReviewRiskClass::R1,
+            coverage_required: true,
+            trigger_mode: db::ReviewTriggerMode::Manual,
+            reviewer_role: "reviewer".to_owned(),
+            required_reviewers: 1,
+            require_human: false,
+            size_threshold: db::ReviewSizeThreshold {
+                changed_lines: 800,
+                changed_files: 25,
+            },
+            coordinator_may_request: false,
+            max_checkpoints_per_repo: 8,
+        },
+    )
+    .await
+    .expect("Range review policy pins its base");
+    service
+        .create_task_role_with_configuration(
+            &task.id,
+            "reviewer",
+            CoordinationMode::Collaborative,
+            "{}".to_owned(),
+            r#"{"schema_version":1,"display_label":null,"capabilities":["formal_review"],"rework":null}"#.to_owned(),
+        )
+        .await
+        .expect("Range reviewer TaskRole creates");
+    service
+        .add_task_role_member(
+            &task.id,
+            "reviewer",
+            ActorRef::Agent(reviewer_agent_id.clone()),
+        )
+        .await
+        .expect("Range reviewer Agent joins its TaskRole");
+
+    let checkpoint_id = db::new_uuid_v4();
+    ReviewCheckpointRepo::upsert_queued_review_checkpoint(
+        &*db,
+        db::UpsertQueuedReviewCheckpoint {
+            checkpoint: db::ReviewCheckpoint {
+                id: checkpoint_id.clone(),
+                task_id: task.id.clone(),
+                repo_id: repo_id.clone(),
+                state: db::ReviewCheckpointState::Queued,
+                reasons: vec![db::ReviewCheckpointReason::Baseline],
+                attempt: 1,
+                base_commit: None,
+                head_commit: range_head.clone(),
+                range_id: None,
+                policy_revision: policy.revision,
+                blocked_code: None,
+                blocked_detail_json: None,
+                version: 1,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            request: None,
+            supersede: Vec::new(),
+            events: Vec::new(),
+        },
+    )
+    .await
+    .expect("Range checkpoint queues");
+    let expected_coverage_revision =
+        ReviewLedgerRepo::load_review_coverage_rows(&*db, &task.id, &repo_id)
+            .await
+            .expect("Range coverage rows load")
+            .state_revision;
+    let repo = db::RepoRepo::get_by_id(&*db, &repo_id)
+        .await
+        .expect("Range repository loads")
+        .expect("Range repository exists");
+    let repo_path = repo
+        .local_path
+        .as_deref()
+        .expect("Range repository has a local path");
+    let range_id = db::new_uuid_v4();
+    let review_unit_id = db::new_uuid_v4();
+    ReviewCheckpointRepo::activate_review_checkpoint(
+        &*db,
+        db::ActivateReviewCheckpoint {
+            checkpoint_id: checkpoint_id.clone(),
+            expected_version: 1,
+            expected_coverage_revision,
+            range: db::ReviewRange {
+                id: range_id.clone(),
+                task_id: task.id.clone(),
+                repo_id: repo_id.clone(),
+                repository_set_revision: integration_batch.repository_revision,
+                base_commit: range_base.clone(),
+                head_commit: range_head.clone(),
+                base_tree: git::resolve_tree(std::path::Path::new(repo_path), &range_base)
+                    .await
+                    .expect("Range base tree resolves"),
+                head_tree: git::resolve_tree(std::path::Path::new(repo_path), &range_head)
+                    .await
+                    .expect("Range head tree resolves"),
+                range_digest: range_digest.clone(),
+                integration_workspace_id: integration.target_workspace_id.clone(),
+                head_integration_id: integration.id.clone(),
+                created_at: now.clone(),
+            },
+            contributors: Vec::new(),
+            work_unit: db::CreateWorkUnit {
+                id: review_unit_id.clone(),
+                task_id: task.id.clone(),
+                parent_work_unit_id: None,
+                title: "Review the exact integrated range".to_owned(),
+                scope: "Review the frozen commit range".to_owned(),
+                execution_instructions: None,
+                role: "reviewer".to_owned(),
+                assigned_actor: Some(db::ActorRef::Agent(reviewer_agent_id.clone())),
+                requires_integration: false,
+                provenance: None,
+                artifact_input_ids: Vec::new(),
+                repository_ids: vec![repo_id.clone()],
+                review_approval_gate_id: None,
+                review_approval_line_id: None,
+                created_by: db::ActorRef::Human(owner_id.clone()),
+                created_at: now.clone(),
+            },
+            review_range: db::WorkUnitReviewRange {
+                review_work_unit_id: review_unit_id.clone(),
+                task_id: task.id.clone(),
+                checkpoint_id: checkpoint_id.clone(),
+                range_id: range_id.clone(),
+                repo_id: repo_id.clone(),
+                input_findings: Vec::new(),
+                input_findings_digest: "b".repeat(64),
+                created_at: now.clone(),
+            },
+            updated_at: now.clone(),
+            events: Vec::new(),
+        },
+    )
+    .await
+    .expect("Range checkpoint activates its reviewer WorkUnit");
+    work_unit_service
+        .prepare_workspace_group(
+            crate::CollaborationActorSource::Human(owner_id.clone()),
+            &review_unit_id,
+        )
+        .await
+        .expect("Read-only range review WorkspaceGroup prepares");
+    let review_unit = db::WorkUnitRepo::get_by_id(&*db, &review_unit_id)
+        .await
+        .expect("Range review WorkUnit loads")
+        .expect("Range review WorkUnit exists");
+    let execution_time = now_rfc3339();
+    let review_execution = service
+        .create_running_work_unit_execution_with_artifact_inputs(
+            &review_unit.id,
+            review_unit.version,
+            db::CreateExecution {
+                id: db::new_uuid_v4(),
+                task_id: task.id.clone(),
+                agent_id: Some(reviewer_agent_id.clone()),
+                actor_ref: Some(db::ActorRef::Agent(reviewer_agent_id.clone())),
+                harness_session_id: None,
+                role: "reviewer".to_owned(),
+                status: ExecutionStatus::Running,
+                stop_reason: None,
+                stopped_by: None,
+                resume_policy: None,
+                stopped_at: None,
+                parent_execution_id: None,
+                agent_message_id: None,
+                last_activity_at: None,
+                summary: Some("Range review regression Execution".to_owned()),
+                logs_path: None,
+                before_sha: None,
+                after_sha: None,
+                error: None,
+                executor_config_snapshot_json: Some(
+                    authorized_execution_snapshot(&db, &task, &reviewer_agent_id).await,
+                ),
+                workspace_id: None,
+                created_at: execution_time.clone(),
+                updated_at: execution_time,
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("Range Review Execution admits without scalar Workspace/SHA bindings");
+    assert!(review_execution.workspace_id.is_none());
+    assert!(review_execution.before_sha.is_none());
+    assert!(review_execution.after_sha.is_none());
+
+    let completed = service
+        .run_execution(
+            review_execution.id.clone(),
+            &RangeReviewScalarResultExecutor,
+        )
+        .await
+        .expect("valid range ReviewReport completes without an immutability failure");
+    assert_eq!(
+        completed.status,
+        ExecutionStatus::Completed,
+        "{completed:#?}"
+    );
+    assert_eq!(completed.workspace_id, None);
+    assert_eq!(completed.before_sha, None);
+    assert_eq!(completed.after_sha, None);
+    assert!(
+        db::ExecutionRepo::get_review_execution_subject(&*db, &completed.id)
+            .await
+            .expect("Range scalar subject lookup succeeds")
+            .is_none()
+    );
+    assert!(
+        db::ExecutionRepo::list_repository_results(&*db, &completed.id)
+            .await
+            .expect("Range repository results load")
+            .is_empty()
+    );
+
+    let report = CollaborationRepo::get_execution_artifact_output(
+        &*db,
+        &completed.id,
+        db::ArtifactKind::ReviewReport,
+    )
+    .await
+    .expect("Range ReviewReport lookup succeeds")
+    .expect("Range ReviewReport persists");
+    let content: Value = serde_json::from_str(
+        report
+            .content
+            .as_deref()
+            .expect("Range ReviewReport has inline content"),
+    )
+    .expect("Range ReviewReport content parses");
+    assert_eq!(
+        content.pointer("/subject/kind").and_then(Value::as_str),
+        Some("commit_range")
+    );
+    assert_eq!(
+        content.pointer("/subject/range/id").and_then(Value::as_str),
+        Some(range_id.as_str())
+    );
+    assert_eq!(
+        content
+            .pointer("/subject/range/base_commit")
+            .and_then(Value::as_str),
+        Some(range_base.as_str())
+    );
+    assert_eq!(
+        content
+            .pointer("/subject/range/head_commit")
+            .and_then(Value::as_str),
+        Some(range_head.as_str())
+    );
+    assert_eq!(
+        content
+            .pointer("/subject/range/range_digest")
+            .and_then(Value::as_str),
+        Some(range_digest.as_str())
+    );
+    let ledger = ReviewRangeReportRepo::get_review_range_report(&*db, &report.id)
+        .await
+        .expect("Range report ledger lookup succeeds")
+        .expect("Range report ledger persists");
+    assert_eq!(ledger.range_id, range_id);
+    assert_eq!(ledger.checkpoint_id, checkpoint_id);
+    assert_eq!(ledger.execution_id, completed.id);
+    assert_eq!(ledger.verdict, db::ReviewVerdict::Pass);
+    let checkpoint = ReviewCheckpointRepo::get_review_checkpoint(&*db, &checkpoint_id)
+        .await
+        .expect("Range checkpoint lookup succeeds")
+        .expect("Range checkpoint exists");
+    assert_eq!(checkpoint.state, db::ReviewCheckpointState::Reviewed);
+    assert_eq!(checkpoint.range_id.as_deref(), Some(range_id.as_str()));
 }
 
 #[tokio::test]
@@ -3381,6 +3839,256 @@ async fn run_execution_emits_terminal_execution_event() {
         EventContext::ExecutionCompleted { task_id } => assert_eq!(task_id, task.id),
         other => panic!("unexpected event context: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn embedded_dispatch_failure_terminalizes_accepted_execution_and_releases_capacity() {
+    let db = Arc::new(sqlite_db().await);
+    let event_bus = Arc::new(EventBus::new(32));
+    let workspace_root = TempDir::new().expect("workspace root creates");
+    let service = TaskService::new(Arc::clone(&db), Arc::clone(&event_bus))
+        .with_workspace_root(workspace_root.path().to_path_buf());
+    let (project_id, repo_id, _repo_dir) = seed_project_repo(&db).await;
+    let agent_id = seed_agent_with_executor_type(&db, "claude_code", "{}").await;
+    let embedded_daemon_id = route_agent_to_embedded_daemon(&db, &agent_id).await;
+    let task = seed_task_with_status(&db, &project_id, &repo_id, TaskLifecycleState::Active).await;
+    let (execution, workspace) = create_running_repository_execution(
+        &db,
+        &service,
+        &task,
+        &agent_id,
+        "implementer",
+        workspace_root.path(),
+        Some("range review dispatch boundary".to_owned()),
+        None,
+    )
+    .await;
+    let snapshot: Value = serde_json::from_str(
+        execution
+            .executor_config_snapshot_json
+            .as_deref()
+            .expect("embedded Execution retains its exact snapshot"),
+    )
+    .expect("embedded Execution snapshot is valid JSON");
+    assert_eq!(
+        snapshot["resolved_daemon_id"].as_str(),
+        Some(embedded_daemon_id.as_str())
+    );
+
+    assert_eq!(
+        ExecutionRepo::claim_provider_start(
+            &*db,
+            &execution.id,
+            provider_start_receipt_for_test(&execution, "execution.provider_start_attempted"),
+        )
+        .await
+        .expect("embedded fixture claims the exact provider attempt"),
+        db::ProviderStartClaim::Claimed
+    );
+
+    let executor = Arc::new(EmbeddedDispatchFailureExecutor::default());
+    let provider = crate::daemon_transport::EmbeddedExecutionProvider::new(
+        Arc::new(service.clone()),
+        executor.clone(),
+    );
+    let accepted = provider
+        .start(api_types::ExecutionStartParams {
+            task_id: task.id.clone(),
+            execution_id: execution.id.clone(),
+            role: "implementer".to_owned(),
+            task_role_capabilities: Vec::new(),
+            review_read_paths: Vec::new(),
+            workspace_path: workspace.worktree_path.clone(),
+            executor_type: "claude_code".to_owned(),
+            executor_config: json!({}),
+            prompt: json!({}),
+            invocation: api_types::HarnessInvocation::Start,
+            max_turns: None,
+        })
+        .await
+        .expect("embedded provider accepts the local dispatch");
+    assert!(accepted.accepted);
+    assert_eq!(accepted.execution_id, execution.id);
+
+    let terminal = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let current = ExecutionRepo::get_by_id(&*db, &execution.id)
+                .await
+                .expect("Execution reloads after local dispatch")
+                .expect("Execution remains present");
+            if current.status != ExecutionStatus::Running {
+                break current;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("embedded local dispatch failure terminalizes its Execution");
+    assert_eq!(terminal.status, ExecutionStatus::Failed, "{terminal:#?}");
+    assert!(
+        terminal
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("range review workspace rejected the harness hook")),
+        "{:?}",
+        terminal.error
+    );
+    assert_eq!(
+        executor.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the embedded provider must not replay its local dispatch"
+    );
+    let running: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM execution WHERE agent_id = ? AND status = 'running'",
+    )
+    .bind(&agent_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("running Execution count loads");
+    assert_eq!(
+        running, 0,
+        "terminalizing the failed local dispatch must release reviewer capacity"
+    );
+    for (event_type, expected) in [
+        ("execution.provider_start_attempted", 1_i64),
+        ("execution.provider_start_accepted", 1),
+        ("execution.failed", 1),
+    ] {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM domain_event WHERE entity_id = ? AND event_type = ?",
+        )
+        .bind(&execution.id)
+        .bind(event_type)
+        .fetch_one(db.pool())
+        .await
+        .expect("Execution receipt count loads");
+        assert_eq!(count, expected, "{event_type} receipt count");
+    }
+}
+
+#[tokio::test]
+async fn embedded_dispatch_failure_preserves_execution_without_accepted_start() {
+    let db = Arc::new(sqlite_db().await);
+    let event_bus = Arc::new(EventBus::new(16));
+    let workspace_root = TempDir::new().expect("workspace root creates");
+    let service = TaskService::new(Arc::clone(&db), Arc::clone(&event_bus))
+        .with_workspace_root(workspace_root.path().to_path_buf());
+    let (project_id, repo_id, _repo_dir) = seed_project_repo(&db).await;
+    let agent_id = seed_agent_with_executor_type(&db, "claude_code", "{}").await;
+    route_agent_to_embedded_daemon(&db, &agent_id).await;
+    let task = seed_task_with_status(&db, &project_id, &repo_id, TaskLifecycleState::Active).await;
+    let (execution, _workspace) = create_running_repository_execution(
+        &db,
+        &service,
+        &task,
+        &agent_id,
+        "implementer",
+        workspace_root.path(),
+        Some("unaccepted local start boundary".to_owned()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        ExecutionRepo::claim_provider_start(
+            &*db,
+            &execution.id,
+            provider_start_receipt_for_test(&execution, "execution.provider_start_attempted"),
+        )
+        .await
+        .expect("embedded fixture claims the exact provider attempt"),
+        db::ProviderStartClaim::Claimed
+    );
+
+    let preserved = service
+        .fail_embedded_execution_after_dispatch(
+            &execution.id,
+            "local dispatch failed before the accepted outcome".to_owned(),
+        )
+        .await
+        .expect("the guard inspects the exact durable outcome");
+    assert_eq!(
+        preserved.status,
+        ExecutionStatus::Running,
+        "an attempted-only Start must keep its authoritative Running state"
+    );
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM domain_event WHERE entity_id = ? AND event_type = 'execution.failed'",
+    )
+    .bind(&execution.id)
+    .fetch_one(db.pool())
+    .await
+    .expect("failed event count loads");
+    assert_eq!(failed_events, 0);
+}
+
+#[tokio::test]
+async fn embedded_dispatch_failure_preserves_remote_routed_execution() {
+    let db = Arc::new(sqlite_db().await);
+    let event_bus = Arc::new(EventBus::new(16));
+    let workspace_root = TempDir::new().expect("workspace root creates");
+    let service = TaskService::new(Arc::clone(&db), Arc::clone(&event_bus))
+        .with_workspace_root(workspace_root.path().to_path_buf());
+    let (project_id, repo_id, _repo_dir) = seed_project_repo(&db).await;
+    // The seeded Agent remains routed to a non-embedded daemon.
+    let agent_id = seed_agent_with_executor_type(&db, "claude_code", "{}").await;
+    let task = seed_task_with_status(&db, &project_id, &repo_id, TaskLifecycleState::Active).await;
+    let (execution, _workspace) = create_running_repository_execution(
+        &db,
+        &service,
+        &task,
+        &agent_id,
+        "implementer",
+        workspace_root.path(),
+        Some("remote route boundary".to_owned()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        ExecutionRepo::claim_provider_start(
+            &*db,
+            &execution.id,
+            provider_start_receipt_for_test(&execution, "execution.provider_start_attempted"),
+        )
+        .await
+        .expect("remote fixture claims the exact provider attempt"),
+        db::ProviderStartClaim::Claimed
+    );
+    ExecutionRepo::record_provider_start_outcome(
+        &*db,
+        &execution.id,
+        provider_start_receipt_for_test(&execution, "execution.provider_start_accepted"),
+    )
+    .await
+    .expect("remote fixture records accepted provider Start");
+
+    let error = service
+        .fail_embedded_execution_after_dispatch(
+            &execution.id,
+            "embedded dispatch must not own a remote Execution".to_owned(),
+        )
+        .await
+        .expect_err("remote routing rejects embedded terminalization");
+    assert!(
+        matches!(&error, ServiceError::InvalidOperation { .. }),
+        "{error:?}"
+    );
+    let preserved = ExecutionRepo::get_by_id(&*db, &execution.id)
+        .await
+        .expect("Execution reloads after the rejected write")
+        .expect("Execution remains present");
+    assert_eq!(
+        preserved.status,
+        ExecutionStatus::Running,
+        "a remote-routed Execution keeps its authoritative Running state"
+    );
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM domain_event WHERE entity_id = ? AND event_type = 'execution.failed'",
+    )
+    .bind(&execution.id)
+    .fetch_one(db.pool())
+    .await
+    .expect("failed event count loads");
+    assert_eq!(failed_events, 0);
 }
 
 #[tokio::test]
@@ -6689,7 +7397,7 @@ async fn ordinary_provider_start_failure_keeps_one_admitted_execution_and_event(
     assert_eq!(transitions, 1);
 }
 
-async fn route_agent_to_embedded_daemon(db: &SqliteDb, agent_id: &str) {
+async fn route_agent_to_embedded_daemon(db: &SqliteDb, agent_id: &str) -> String {
     let agent = AgentRepo::get_by_id(db, agent_id)
         .await
         .expect("Agent loads")
@@ -6760,7 +7468,7 @@ async fn route_agent_to_embedded_daemon(db: &SqliteDb, agent_id: &str) {
                 prompt_template: None,
                 capabilities_json: None,
                 config_json: None,
-                daemon_id: Some(Some(daemon_id)),
+                daemon_id: Some(Some(daemon_id.clone())),
                 max_concurrent_tasks: None,
                 heartbeat_interval_seconds: None,
                 max_missed_heartbeats: None,
@@ -6774,6 +7482,7 @@ async fn route_agent_to_embedded_daemon(db: &SqliteDb, agent_id: &str) {
         .await
         .expect("Agent routes to the exact embedded execution host");
     }
+    daemon_id
 }
 
 async fn wait_for_execution_completed(

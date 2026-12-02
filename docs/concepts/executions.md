@@ -66,6 +66,11 @@ result commits, and captured workspace snapshot digest. `Execution.workspace_id`
 when the WorkUnit selected it. For a single-repository WorkUnit, the scalar
 fields retain their prior values and the result list has one row.
 
+A commit-range reviewer selects no writable primary repository and therefore
+keeps `Execution.workspace_id`, `before_sha`, and `after_sha` NULL. Its exact
+subject is the frozen `WorkUnitReviewRange`/`ReviewRange` and the range report
+ledger; an adapter-reported scalar result SHA is never written to those columns.
+
 Actor-driven validation cognition, such as investigation, reproduction, or
 interpretation, is ordinary WorkUnit work. Deterministic commands and trusted
 checks use a core-controlled ValidationRun instead; they do not need a Human,
@@ -189,6 +194,15 @@ external terminal result or the existing stalled-Execution monitor; it is not
 treated as a fresh provider attempt. A crash after the pending receipt but
 before the attempt claim is recoverable; a crash after the attempt claim is
 fail-closed against a duplicate external effect.
+
+An in-process embedded dispatch owns the entire local run. The embedded provider
+records its accepted Start receipt before starting local dispatch, so a failure
+before a child process exists cannot race ahead of the acceptance. If its
+dispatch task returns an error after that receipt, no local provider attempt can
+still be live, so the Execution is terminalized as Failed and its Agent slot is
+released. That write requires the exact embedded-daemon route and accepted Start
+receipt; attempted-only and uncertain Starts retain the fail-closed Running
+state above.
 
 Recovery reconciles provider effects only after the attempted receipt exists.
 An old pending Execution is not failed because it exceeds a timeout or is

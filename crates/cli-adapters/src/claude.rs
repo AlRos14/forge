@@ -416,11 +416,7 @@ impl ClaudeCodeAdapter {
         cmd.current_dir(&ctx.worktree_path);
         let run_started_at = std::time::SystemTime::now();
 
-        let hook_path = if ctx.role == "project_copilot" {
-            None
-        } else {
-            install_stop_hook(Path::new(&ctx.worktree_path)).await?
-        };
+        let hook_path = install_stop_hook_for_execution(&ctx, &config).await?;
 
         let mut child = ProcessGroupChild::spawn(&mut cmd)?;
         let stdin = match child.inner().stdin.take() {
@@ -769,13 +765,52 @@ fn project_copilot_cli_supports_mcp_only(help: &str) -> bool {
         "--disable-slash-commands",
         "--strict-mcp-config",
         "--tools <tools...>",
-        "Use \"\" to disable all tools",
         "--allowedTools",
         "dontAsk",
     ];
     required
         .iter()
         .all(|option| normalized_help.contains(option))
+        && tools_option_disables_all_tools(help)
+}
+
+/// Claude Code must document that the empty `--tools` value disables the
+/// complete built-in tool set. The wording is not stable across CLI releases:
+/// older help says `Use "" to disable all tools`; 2.1.332 describes the value
+/// set as `Built-in tools to make available: "" for none, ...`. Match those
+/// phrases only inside the `--tools` description, and fail closed when the
+/// installed CLI describes `--tools` with semantics this check does not know.
+fn tools_option_disables_all_tools(help: &str) -> bool {
+    const LEGACY_EMPTY_TOOLS_HELP: &str = "Use \"\" to disable all tools";
+    const MODERN_EMPTY_TOOLS_HELP: &str = "Built-in tools to make available: \"\" for none";
+
+    let Some(description) = help_option_description(help, "--tools") else {
+        return false;
+    };
+    description.contains(LEGACY_EMPTY_TOOLS_HELP) || description.contains(MODERN_EMPTY_TOOLS_HELP)
+}
+
+/// Return the whitespace-normalized `option` entry and its continuation lines
+/// from a CLI help listing. A help entry ends at the next line that starts a
+/// new option, so markers from unrelated options cannot satisfy a check.
+fn help_option_description(help: &str, option: &str) -> Option<String> {
+    let lines: Vec<_> = help.lines().collect();
+    let start = lines.iter().position(|line| {
+        line.trim_start()
+            .strip_prefix(option)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    })?;
+
+    let mut description = lines[start].to_owned();
+    for line in lines.iter().skip(start + 1) {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('-') {
+            break;
+        }
+        description.push(' ');
+        description.push_str(trimmed);
+    }
+    Some(description.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 impl Default for ClaudeCodeAdapter {
@@ -1296,6 +1331,20 @@ fn stop_hook_settings() -> serde_json::Value {
     })
 }
 
+/// A read-only Task invocation (formal review or an isolated coordination
+/// context) must not write into its worktree. Its CLI arguments already pass
+/// `disableAllHooks`, and a reviewed checkout can have every write bit
+/// removed, so the mutable-worktree stop hook is neither needed nor creatable.
+async fn install_stop_hook_for_execution(
+    ctx: &ExecutionContext,
+    config: &ClaudeCodeConfig,
+) -> Result<Option<PathBuf>, ExecutorError> {
+    if ctx.role == "project_copilot" || config.forge_task_read_only == Some(true) {
+        return Ok(None);
+    }
+    install_stop_hook(Path::new(&ctx.worktree_path)).await
+}
+
 async fn install_stop_hook(worktree_path: &Path) -> Result<Option<PathBuf>, ExecutorError> {
     let claude_dir = worktree_path.join(".claude");
     let settings_path = claude_dir.join("settings.local.json");
@@ -1498,8 +1547,60 @@ mod tests {
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert!(args.windows(2).any(|a| a == ["--tools", "Read,Glob,Grep"]));
+        assert!(
+            args.windows(2)
+                .any(|a| a == ["--settings", r#"{"disableAllHooks":true}"#])
+        );
         assert!(args.contains(&"--strict-mcp-config".to_owned()));
         assert!(!args.contains(&"--dangerously-skip-permissions".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn read_only_review_never_attempts_a_stop_hook_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let reviewed = dir.path().join("reviewed-checkout");
+        std::fs::write(&reviewed, "immutable\n").unwrap();
+
+        let mut context = crate::test_execution_context(
+            executors::HarnessInvocation::Start,
+            serde_json::json!({}),
+        );
+        context.role = "reviewer".to_owned();
+        context.task_role_capabilities = vec![executors::TaskRoleCapability::FormalReview];
+        context.worktree_path = reviewed.to_string_lossy().into_owned();
+        let config = ClaudeCodeAdapter::resolve_config(&context);
+        assert_eq!(config.forge_task_read_only, Some(true));
+
+        let hook = install_stop_hook_for_execution(&context, &config)
+            .await
+            .expect("a read-only review must not attempt a hook write");
+        assert!(hook.is_none());
+        assert_eq!(std::fs::read_to_string(&reviewed).unwrap(), "immutable\n");
+    }
+
+    #[tokio::test]
+    async fn writable_execution_still_installs_the_stop_hook() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut context = crate::test_execution_context(
+            executors::HarnessInvocation::Start,
+            serde_json::json!({}),
+        );
+        context.worktree_path = dir.path().to_string_lossy().into_owned();
+        let config = ClaudeCodeAdapter::resolve_config(&context);
+        assert!(config.forge_task_read_only.is_none());
+
+        let hook = install_stop_hook_for_execution(&context, &config)
+            .await
+            .expect("writable context installs the hook")
+            .expect("writable context returns the hook path");
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(&hook).expect("hook settings are written"),
+        )
+        .expect("hook settings are JSON");
+        assert!(settings["hooks"]["Stop"].is_array());
+
+        uninstall_stop_hook(Some(hook.clone())).await;
+        assert!(!hook.exists());
     }
 
     #[test]
@@ -1820,23 +1921,79 @@ mod tests {
         assert!(validate_project_copilot_config(&unsafe_args).is_err());
     }
 
+    fn mcp_only_help(tools_and_allowed: &str) -> String {
+        format!(
+            "--setting-sources <sources>\n\
+             --settings <file-or-json>\n\
+             --disable-slash-commands\n\
+             --strict-mcp-config\n\
+             {tools_and_allowed}\n\
+             dontAsk"
+        )
+    }
+
     #[test]
-    fn project_copilot_cli_help_must_advertise_mcp_only_controls() {
-        let help = [
+    fn claude_help_legacy_tools_wording_advertises_mcp_only_controls() {
+        let help = mcp_only_help(
+            "--tools <tools...>\n\
+             Specify the list of available tools from the built-in set. Use \"\" to disable all\n\
+             tools, \"default\" to use all tools, or specify tool names (e.g. \"Bash,Edit,Read\").\n\
+             --allowedTools <tools...>",
+        );
+        assert!(project_copilot_cli_supports_mcp_only(&help));
+    }
+
+    #[test]
+    fn claude_help_modern_tools_wording_advertises_mcp_only_controls() {
+        let help = mcp_only_help(
+            "--tools <tools...> Built-in tools to make available: \"\" for none,\n\
+             \"default\" for the default set, or tool names (e.g. \"Bash,Edit,Read\")\n\
+             --allowedTools <tools...>",
+        );
+        assert!(project_copilot_cli_supports_mcp_only(&help));
+    }
+
+    #[test]
+    fn claude_help_missing_tools_empty_semantics_fails_closed() {
+        // The option is advertised, but its description does not define what
+        // the empty value does.
+        let unknown_wording = mcp_only_help(
+            "--tools <tools...> Built-in tools to make available.\n\
+             --allowedTools <tools...>",
+        );
+        assert!(!project_copilot_cli_supports_mcp_only(&unknown_wording));
+
+        let no_tools_option = [
             "--setting-sources <sources>",
             "--settings <file-or-json>",
             "--disable-slash-commands",
             "--strict-mcp-config",
-            "--tools <tools...>",
-            "Use \"\" to disable all tools",
-            "--allowedTools",
+            "--allowedTools <tools...>",
             "dontAsk",
         ]
         .join("\n");
-        assert!(project_copilot_cli_supports_mcp_only(&help));
+        assert!(!project_copilot_cli_supports_mcp_only(&no_tools_option));
+
         assert!(!project_copilot_cli_supports_mcp_only(
             "--tools <tools...> --strict-mcp-config"
         ));
+    }
+
+    #[test]
+    fn claude_help_unrelated_tools_marker_does_not_satisfy_probe() {
+        for marker in [
+            "Use \"\" to disable all tools",
+            "Built-in tools to make available: \"\" for none",
+        ] {
+            let help = mcp_only_help(&format!(
+                "--tools <tools...> Built-in tools to make available.\n\
+                 --allowedTools <tools...> {marker}"
+            ));
+            assert!(
+                !project_copilot_cli_supports_mcp_only(&help),
+                "a marker outside the --tools description must not satisfy the probe"
+            );
+        }
     }
 
     #[tokio::test]
