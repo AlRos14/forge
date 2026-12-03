@@ -220,6 +220,26 @@ const empty = {
 }
 
 describe('guided journey projection', () => {
+  it('keeps a batch-owned plan on the Project batch controls', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({
+        latest_plan: pendingPlan(),
+        project_plan_batch_scope: {
+          batch_id: 'batch-1',
+          batch_state: 'running',
+          task_state: 'blocked',
+          blocker: null,
+        },
+      }),
+    })
+    const plan = journey.stages.find((stage) => stage.id === 'plan')
+    expect(plan?.summary).toMatch(/Project batch/)
+    expect(plan?.detail).toMatch(/Project batch controls/)
+    expect(journey.nextSummary).toMatch(/Project batch/)
+  })
+
   it('keeps a proposed plan current and asks the human to review it', () => {
     const journey = deriveJourney({
       ...empty,

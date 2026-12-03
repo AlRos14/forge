@@ -259,6 +259,11 @@ pub trait TaskCoordinationRepo: Send + Sync {
         &self,
         input: MaterializeTaskCoordinationPlanInput,
     ) -> Result<TaskCoordinationMaterialization>;
+    async fn get_task_coordination_plan_authorization_binding(
+        &self,
+        plan_artifact_id: &str,
+        authorization_version: i64,
+    ) -> Result<Option<TaskCoordinationPlanAuthorizationBinding>>;
     async fn get_task_coordination_materialization(
         &self,
         plan_artifact_id: &str,

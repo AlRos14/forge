@@ -599,6 +599,43 @@ pub async fn materialize_plan(
     }))
 }
 
+pub async fn execute_plan(
+    State(state): State<AppState>,
+    Path((task_id, artifact_id)): Path<(String, String)>,
+    user: AuthenticatedUser,
+    Json(request): Json<MaterializeTaskCoordinationPlanRequest>,
+) -> ApiResult<Json<MaterializeTaskCoordinationPlanResponse>> {
+    tasks::require_task_mutable(&state, &task_id, &user).await?;
+    let outcome: MaterializeOutcome = service(&state)
+        .execute_plan(
+            &task_id,
+            &artifact_id,
+            &user.user_id,
+            MaterializeInput {
+                expected_task_version: request.expected_task_version,
+                expected_coordination_version: request.expected_coordination_version,
+                expected_plan_digest: request.expected_plan_digest,
+                expected_plan_version: request.expected_plan_version,
+                expected_request_version: request.expected_request_version,
+                idempotency_key: request.idempotency_key,
+            },
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let (request, brief) = service(&state)
+        .get_request(&task_id, &outcome.request.id, &user.user_id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(MaterializeTaskCoordinationPlanResponse {
+        plan: plan_response(outcome.plan)?,
+        request: request_response(request, brief),
+        materialization: materialization_response(outcome.materialization)?,
+        replayed: outcome.replayed,
+        launch_intent_accepted: outcome.launch_intent_accepted,
+        launch_blockers: outcome.launch_blockers,
+    }))
+}
+
 fn quality_response(request: db::TaskQualityRequest) -> ApiResult<TaskQualityRequestResponse> {
     let findings =
         serde_json::from_str::<Vec<String>>(&request.findings_json).map_err(|error| {

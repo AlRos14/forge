@@ -98,6 +98,8 @@ use std::{
 // V187 admits a WorkUnit integration parent row from the exact persisted
 // repository result when the completed Execution has no scalar Workspace/SHA,
 // while preserving the historical scalar binding.
+// V188 records immutable Human authorization bindings when an existing plan
+// is explicitly executed after a compatible coordination authorization change.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

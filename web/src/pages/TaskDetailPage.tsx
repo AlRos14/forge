@@ -56,6 +56,11 @@ import {
   validationRepositoryLabel,
 } from '@/components/task-detail/task-verification'
 import { TaskJourneyPanel } from '@/components/task-detail/task-journey-panel'
+import {
+  derivePlanExecutionAction,
+  hasOpenAgentWorkUnit,
+  planExecutionGuideLabel,
+} from '@/components/task-detail/task-coordination-status'
 import type {
   GateEvaluationResponse,
   MergeAfterGateResponse,
@@ -130,7 +135,8 @@ const lifecycleLabels: Record<TaskLifecycleState, string> = {
 
 function launchBlockerMessage(code: string, message: string): string {
   const labels: Record<string, string> = {
-    no_work_units: 'No work items have been prepared for this Task yet.',
+    no_work_units:
+      'No current WorkUnit exists. Approve and execute the prepared plan, or prepare new work first.',
     work_unit_unassigned: 'A work item needs an eligible person or Agent assigned.',
     agent_unavailable: 'An assigned Agent or host is unavailable.',
     membership_inactive: 'An assigned Actor is no longer eligible for this role.',
@@ -192,6 +198,21 @@ export function TaskDetailPage({
       ? 'loading'
       : 'loaded'
   const dispatch = dispatchQuery.data
+  const coordination = coordinationQuery.data
+  const planExecutionAction = coordination
+    ? derivePlanExecutionAction(coordination, coordination.latest_plan, workUnits, workUnitsState)
+    : null
+  const onlyCancelledWorkUnitHistory =
+    workUnits.length > 0 && !workUnits.some((unit) => unit.status !== 'cancelled')
+  const batchScopedCoordination = Boolean(coordination?.project_plan_batch_scope)
+  const hasOpenAgentUnit = hasOpenAgentWorkUnit(workUnits, workUnitsState)
+  const showStartReadyWork = Boolean(
+    dispatch?.can_launch &&
+    !planExecutionAction &&
+    !onlyCancelledWorkUnitHistory &&
+    !batchScopedCoordination &&
+    hasOpenAgentUnit,
+  )
   const hasMergeReadinessGate =
     gatesQuery.data?.some((entry) => entry.gate.gate_kind === 'merge_readiness') ?? false
   const mergeGateReviewLine =
@@ -326,6 +347,16 @@ export function TaskDetailPage({
     }
   }
 
+  function openCoordinationPlan() {
+    setActiveTab('overview')
+    window.setTimeout(() => {
+      const target =
+        document.getElementById('coordination-plan-title') ??
+        document.getElementById('task-coordination-title')
+      target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 0)
+  }
+
   async function dispatchAction(action: 'launch' | 'pause' | 'resume' | 'cancel') {
     if (!task || !dispatch) return false
     const body: TaskDispatchActionRequest = {
@@ -431,13 +462,18 @@ export function TaskDetailPage({
           </div>
         </details>
         <div className="flex flex-wrap items-center gap-2">
-          {dispatch?.can_launch ? (
+          {showStartReadyWork ? (
             <Button
               size="sm"
               disabled={launchTask.isPending}
               onClick={() => void dispatchAction('launch')}
             >
               Start ready work
+            </Button>
+          ) : null}
+          {planExecutionAction ? (
+            <Button size="sm" onClick={openCoordinationPlan}>
+              {planExecutionGuideLabel(planExecutionAction)}
             </Button>
           ) : null}
           {dispatch?.can_pause ? (
@@ -475,6 +511,12 @@ export function TaskDetailPage({
           <p className="text-xs text-muted-foreground">
             Dispatch is paused. Work already running may continue; no new work starts until you
             resume.
+          </p>
+        ) : null}
+        {onlyCancelledWorkUnitHistory && !planExecutionAction ? (
+          <p className="text-xs text-muted-foreground">
+            Only cancelled WorkUnits remain in history. Start ready work is unavailable until you
+            prepare and execute a current plan or create new work in Advanced work.
           </p>
         ) : null}
         <CollapsibleSection title="Advanced Task controls" className="border-t pt-3">
@@ -814,7 +856,8 @@ export function TaskDetailPage({
                 <h3 className="text-sm font-medium">No work items prepared</h3>
                 <p className="mt-1 text-sm text-muted-foreground">
                   This is a valid empty Task. Describe the objective in Plan and next step to
-                  prepare a proposal, or use Advanced work for manual roles and WorkUnits.
+                  prepare a plan, then approve and execute it; or use Advanced work for manual roles
+                  and WorkUnits.
                 </p>
               </div>
             ) : (

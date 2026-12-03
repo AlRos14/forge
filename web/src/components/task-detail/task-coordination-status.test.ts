@@ -3,12 +3,16 @@ import type {
   TaskCoordinationOverviewResponse,
   TaskCoordinationPlanResponse,
   TaskCoordinationRequestResponse,
+  WorkUnitResponse,
 } from '@/types/generated'
 import {
   canEditTaskCoordinationAuthorization,
   deriveCoordinationNextAction,
+  derivePlanExecutionAction,
+  hasOpenAgentWorkUnit,
   isQualityBudgetExhausted,
   isTurnBudgetExhausted,
+  planExecutionActionLabel,
   readableCoordinationCode,
 } from './task-coordination-status'
 
@@ -145,6 +149,53 @@ function plan(overrides: Partial<TaskCoordinationPlanResponse> = {}): TaskCoordi
     created_at: '',
     updated_at: '',
     ...overrides,
+  }
+}
+
+function workUnit(overrides: Partial<WorkUnitResponse> = {}): WorkUnitResponse {
+  return {
+    id: 'unit-1',
+    task_id: 'task-1',
+    repository_ids: [],
+    integrations: [],
+    parent_work_unit_id: null,
+    title: 'Implement',
+    scope: 'Scope',
+    execution_instructions: null,
+    status: 'open',
+    role: 'implementer',
+    assigned_actor: { kind: 'agent', id: 'agent-1' },
+    requires_integration: false,
+    provenance: null,
+    review_approval_gate_id: null,
+    review_approval_line_id: null,
+    created_by: { kind: 'human', id: 'user-1' },
+    version: 1,
+    created_at: '',
+    updated_at: '',
+    review_subject: null,
+    readiness: {
+      runnable: false,
+      ready_for_allocation: false,
+      active_execution_ids: [],
+      unsatisfied_dependency_ids: [],
+      awaiting_integration: false,
+      awaiting_acceptance: false,
+      awaiting_review_approval: false,
+    },
+    ...overrides,
+  }
+}
+
+function materialization(): NonNullable<TaskCoordinationPlanResponse['materialization']> {
+  return {
+    id: 'mat-1',
+    plan_artifact_id: 'artifact-1',
+    plan_digest: 'e'.repeat(64),
+    work_unit_ids: ['unit-1'],
+    receipt_digest: 'f'.repeat(64),
+    created_by: 'user-1',
+    created_at: '',
   }
 }
 
@@ -471,8 +522,260 @@ describe('coordination next action', () => {
     expect(next.detail).toMatch(/will not repeat/i)
   })
 
+  it('keeps approval and execution as the proposed-plan next action', () => {
+    const value = plan()
+    expect(derivePlanExecutionAction(overview(), value)).toBe('approve')
+    expect(planExecutionActionLabel('approve')).toBe('Approve and execute')
+    const next = deriveCoordinationNextAction(overview(), request({ state: 'plan_ready' }), value)
+    expect(next.kind).toBe('approve')
+    expect(next.detail).toMatch(/approve and execute/i)
+    expect(next.detail).toMatch(/Human-assigned work stays pending/i)
+  })
+
+  it('executes an approved plan without asking for a separate materialization step', () => {
+    const value = plan({ state: 'approved' })
+    expect(derivePlanExecutionAction(overview(), value)).toBe('execute')
+    expect(planExecutionActionLabel('execute')).toBe('Execute approved plan')
+    const next = deriveCoordinationNextAction(overview(), request({ state: 'plan_ready' }), value)
+    expect(next.kind).toBe('materialize')
+    expect(next.summary).toMatch(/approved plan is ready to execute/i)
+    expect(next.detail).toMatch(/normal Task dispatch/i)
+  })
+
+  it('reuses the exact proposed plan when only the authorization mode changed', () => {
+    const value = plan({ authorization_version: 1 })
+    const currentAuthorization = overview({
+      mode: 'prepare_and_execute',
+      authorization_version: 2,
+    })
+    expect(derivePlanExecutionAction(currentAuthorization, value)).toBe('approve')
+    expect(
+      deriveCoordinationNextAction(
+        currentAuthorization,
+        request({ state: 'plan_ready', authorization_version: 1 }),
+        value,
+      ).kind,
+    ).toBe('approve')
+  })
+
+  it('offers a retry for a materialized plan whose normal launch did not start', () => {
+    const value = plan({ state: 'materialized', materialization: materialization() })
+    const units = [workUnit()]
+    expect(derivePlanExecutionAction(overview(), value, units, 'loaded')).toBe('retry')
+    expect(planExecutionActionLabel('retry')).toBe('Retry execution preparation')
+    const next = deriveCoordinationNextAction(
+      overview(),
+      request({ state: 'materialized' }),
+      value,
+      {
+        workUnits: units,
+        workUnitsState: 'loaded',
+      },
+    )
+    expect(next.kind).toBe('materialize')
+    expect(next.summary).toMatch(/did not start the dispatcher/i)
+    expect(next.detail).toMatch(/reuses its WorkUnits/i)
+  })
+
+  it.each([
+    ['completed Agent work', [workUnit({ status: 'completed' })], 'loaded'],
+    ['open Human work', [workUnit({ assigned_actor: { kind: 'human', id: 'user-1' } })], 'loaded'],
+    ['open unassigned work', [workUnit({ assigned_actor: null })], 'loaded'],
+    ['cancelled work', [workUnit({ status: 'cancelled' })], 'loaded'],
+    ['missing receipt units', [], 'loaded'],
+    ['loading unit data', [workUnit()], 'loading'],
+    ['errored unit data', [workUnit()], 'error'],
+  ] as const)(
+    'suppresses retry without a resolved open Agent WorkUnit: %s',
+    (_label, units, workUnitsState) => {
+      const value = plan({ state: 'materialized', materialization: materialization() })
+      expect(derivePlanExecutionAction(overview(), value, [...units], workUnitsState)).toBeNull()
+      const next = deriveCoordinationNextAction(
+        overview(),
+        request({ state: 'materialized' }),
+        value,
+        { workUnits: [...units], workUnitsState },
+      )
+      expect(next.kind).not.toBe('materialize')
+      expect(next.summary).not.toMatch(/did not start the dispatcher/i)
+    },
+  )
+
+  it('requires an open Agent WorkUnit for direct Start availability', () => {
+    expect(hasOpenAgentWorkUnit([workUnit()], 'loaded')).toBe(true)
+    expect(hasOpenAgentWorkUnit([workUnit({ status: 'completed' })], 'loaded')).toBe(false)
+    expect(
+      hasOpenAgentWorkUnit(
+        [workUnit({ assigned_actor: { kind: 'human', id: 'user-1' } })],
+        'loaded',
+      ),
+    ).toBe(false)
+    expect(hasOpenAgentWorkUnit([workUnit({ assigned_actor: null })], 'loaded')).toBe(false)
+    expect(hasOpenAgentWorkUnit([workUnit()], 'loading')).toBe(false)
+    expect(hasOpenAgentWorkUnit([workUnit()], 'error')).toBe(false)
+  })
+
+  it.each(['running', 'paused', 'revoked', 'completed'] as const)(
+    'never exposes generic plan execution for a batch-owned authorization: %s',
+    (batchState) => {
+      const batchOverview = overview({
+        project_plan_batch_scope: {
+          batch_id: 'batch-1',
+          batch_state: batchState,
+          task_state: 'blocked',
+          blocker: null,
+        },
+      })
+      const proposed = plan()
+      const approved = plan({ state: 'approved' })
+      const materialized = plan({
+        state: 'materialized',
+        materialization: materialization(),
+      })
+      const units = [workUnit()]
+
+      expect(derivePlanExecutionAction(batchOverview, proposed)).toBeNull()
+      expect(derivePlanExecutionAction(batchOverview, approved)).toBeNull()
+      expect(derivePlanExecutionAction(batchOverview, materialized, units, 'loaded')).toBeNull()
+
+      const proposedNext = deriveCoordinationNextAction(
+        batchOverview,
+        request({ state: 'plan_ready' }),
+        proposed,
+      )
+      expect(proposedNext.kind).not.toBe('approve')
+      expect(proposedNext.summary + proposedNext.detail).toMatch(/Project batch/i)
+
+      const materializedNext = deriveCoordinationNextAction(
+        batchOverview,
+        request({ state: 'materialized' }),
+        materialized,
+        { workUnits: units, workUnitsState: 'loaded' },
+      )
+      expect(materializedNext.kind).not.toBe('materialize')
+      expect(materializedNext.summary + materializedNext.detail).toMatch(/Project batch/i)
+    },
+  )
+
+  it('keeps a stale batch-owned plan on the exact authorization repair path', () => {
+    const value = overview({
+      project_plan_batch_scope: {
+        batch_id: 'batch-1',
+        batch_state: 'running',
+        task_state: 'blocked',
+        blocker: null,
+      },
+      blockers: [
+        {
+          code: 'coordination.authorization_stale',
+          message: 'the Task team changed',
+          task_role_id: null,
+          actor_ref: null,
+        },
+      ],
+    })
+    expect(derivePlanExecutionAction(value, plan())).toBeNull()
+    const next = deriveCoordinationNextAction(value, request({ state: 'plan_ready' }), plan())
+    expect(next.kind).toBe('authorize')
+    expect(next.kind).not.toBe('approve')
+  })
+
+  it('keeps cancelled history from looking complete before or after materialization', () => {
+    const cancelledUnits = [workUnit({ id: 'cancelled-1', status: 'cancelled' })]
+    const approved = plan({ state: 'approved' })
+    expect(derivePlanExecutionAction(overview(), approved, cancelledUnits, 'loaded')).toBe(
+      'execute',
+    )
+    expect(
+      deriveCoordinationNextAction(overview(), request({ state: 'plan_ready' }), approved, {
+        workUnits: cancelledUnits,
+        workUnitsState: 'loaded',
+      }).kind,
+    ).toBe('materialize')
+
+    const materialized = plan({
+      state: 'materialized',
+      materialization: { ...materialization(), work_unit_ids: ['cancelled-1'] },
+    })
+    expect(derivePlanExecutionAction(overview(), materialized, cancelledUnits, 'loaded')).toBeNull()
+    const next = deriveCoordinationNextAction(
+      overview({ can_request: true }),
+      request({ state: 'materialized' }),
+      materialized,
+      { workUnits: cancelledUnits, workUnitsState: 'loaded' },
+    )
+    expect(next.kind).toBe('request')
+    expect(next.summary).toMatch(/no current WorkUnit/i)
+    expect(next.detail).toMatch(/cancelled/i)
+  })
+
+  it('requires resume before approving a proposed plan while paused', () => {
+    const next = deriveCoordinationNextAction(
+      overview({
+        dispatch: {
+          task_id: 'task-1',
+          state: 'paused',
+          version: 2,
+          requested_by: null,
+          reason: null,
+          created_at: '',
+          updated_at: '',
+        },
+      }),
+      request({ state: 'plan_ready' }),
+      plan(),
+    )
+    expect(next.kind).toBe('resume')
+    expect(next.detail).toMatch(/Resume the Task before approving and executing/i)
+    expect(
+      derivePlanExecutionAction(
+        overview({
+          dispatch: {
+            task_id: 'task-1',
+            state: 'paused',
+            version: 2,
+            requested_by: null,
+            reason: null,
+            created_at: '',
+            updated_at: '',
+          },
+        }),
+        plan(),
+      ),
+    ).toBeNull()
+  })
+
+  it('keeps Human-assigned materialized work pending instead of retrying a launch', () => {
+    const value = plan({ state: 'materialized', materialization: materialization() })
+    const units = [workUnit({ assigned_actor: { kind: 'human', id: 'user-1' } })]
+    expect(derivePlanExecutionAction(overview(), value, units, 'loaded')).toBeNull()
+    const next = deriveCoordinationNextAction(
+      overview(),
+      request({ state: 'materialized' }),
+      value,
+      {
+        workUnits: units,
+        workUnitsState: 'loaded',
+      },
+    )
+    expect(next.kind).toBe('wait')
+    expect(next.summary).toMatch(/Human work is waiting/i)
+  })
+
   it('renders readable codes and quality budget state', () => {
     expect(readableCoordinationCode('coordination.paused')).toMatch(/paused/i)
     expect(isQualityBudgetExhausted(overview({ quality_request_count: 8 }))).toBe(true)
+  })
+
+  it('keeps a plan without a generic Proposal on its exact Human decision path', () => {
+    const value = plan({ proposal_id: null })
+    expect(derivePlanExecutionAction(overview(), value)).toBeNull()
+    const next = deriveCoordinationNextAction(
+      overview(),
+      request({ state: 'awaiting_approval' }),
+      value,
+    )
+    expect(next.kind).toBe('blocked')
+    expect(next.detail).toMatch(/linked Human decision/)
   })
 })

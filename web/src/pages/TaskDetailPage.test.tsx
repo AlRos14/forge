@@ -11,6 +11,14 @@ const pageMocks = vi.hoisted(() => ({
   gateTask: 'task-1',
   gatePolicyRevision: 2,
   lifecycleState: 'blocked',
+  coordination: null as unknown,
+  workUnits: [] as Array<{
+    id: string
+    status: string
+    assigned_actor?: { kind: 'agent' | 'human'; id: string } | null
+  }>,
+  workUnitsState: 'loaded' as 'loaded' | 'loading' | 'error',
+  initialDispatchReady: false,
 }))
 
 vi.mock('@/api/hooks', async () => {
@@ -62,7 +70,7 @@ vi.mock('@/api/hooks', async () => {
     useMembersQuery: () => ({ data: [], isLoading: false, isError: false }),
     useAgentsInfiniteQuery: () => ({ data: { pages: [] }, isLoading: false, isError: false }),
     useDaemonsQuery: () => ({ data: { items: [] }, isLoading: false, isError: false }),
-    useTaskCoordinationQuery: () => ({ data: undefined, isError: false }),
+    useTaskCoordinationQuery: () => ({ data: pageMocks.coordination, isError: false }),
     useTaskFallbackReceiptsQuery: emptyInfiniteQuery,
     useTaskMicroFixesQuery: emptyInfiniteQuery,
     useTaskCoordinatorReplansQuery: emptyInfiniteQuery,
@@ -99,9 +107,13 @@ vi.mock('@/api/hooks', async () => {
         : [],
       isLoading: false,
     }),
-    useTaskWorkUnitsQuery: () => ({ data: [], refetch: vi.fn() }),
+    useTaskWorkUnitsQuery: () => ({
+      data: pageMocks.workUnitsState === 'loading' ? undefined : pageMocks.workUnits,
+      isError: pageMocks.workUnitsState === 'error',
+      refetch: vi.fn(),
+    }),
     useTaskDispatchQuery: () => {
-      const [isReady, setIsReady] = React.useState(false)
+      const [isReady, setIsReady] = React.useState(pageMocks.initialDispatchReady)
       return {
         data: isReady ? readyDispatch : staleDispatch,
         refetch: async () => {
@@ -153,6 +165,13 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 import { TaskDetailPage, ReviewExecutionCard } from './TaskDetailPage'
+
+afterEach(() => {
+  pageMocks.coordination = null
+  pageMocks.workUnits = []
+  pageMocks.workUnitsState = 'loaded'
+  pageMocks.initialDispatchReady = false
+})
 
 function makeReview(
   actor_ref: ReviewExecutionResponse['execution']['actor_ref'],
@@ -255,8 +274,113 @@ describe('ReviewExecutionCard authorization', () => {
 })
 
 describe('Task WorkUnit preparation and launch', () => {
+  it('guides to plan execution instead of Start when the plan is not executed yet', async () => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.workUnits = [
+      {
+        id: 'unit-1',
+        status: 'open',
+        assigned_actor: { kind: 'agent', id: 'agent-1' },
+      },
+    ]
+    pageMocks.coordination = {
+      task_version: 3,
+      lifecycle: { state: 'active' },
+      dispatch: { state: 'idle' },
+      authorization_version: 2,
+      revoked_at: null,
+      blockers: [],
+      can_request: true,
+      project_plan_batch_scope: null,
+      latest_plan: { state: 'proposed', proposal_id: 'proposal-1', materialization: null },
+    }
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    await screen.findByRole('button', { name: 'Review plan to approve and execute' })
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it('does not offer Start when only cancelled WorkUnits remain in history', () => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.workUnits = [{ id: 'cancelled-1', status: 'cancelled' }]
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    expect(screen.getByText(/Only cancelled WorkUnits remain in history/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it.each([
+    [
+      'open Human work',
+      [{ id: 'unit-1', status: 'open', assigned_actor: { kind: 'human' as const, id: 'user-1' } }],
+      'loaded' as const,
+    ],
+    [
+      'completed Agent work',
+      [
+        {
+          id: 'unit-1',
+          status: 'completed',
+          assigned_actor: { kind: 'agent' as const, id: 'agent-1' },
+        },
+      ],
+      'loaded' as const,
+    ],
+    [
+      'open unassigned work',
+      [{ id: 'unit-1', status: 'open', assigned_actor: null }],
+      'loaded' as const,
+    ],
+    ['unresolved loading data', [], 'loading' as const],
+    ['unresolved errored data', [], 'error' as const],
+  ] as const)('does not offer Start for %s', (_label, units, workUnitsState) => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.workUnits = [...units]
+    pageMocks.workUnitsState = workUnitsState
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it('does not offer Start for a batch-owned coordination authorization', () => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.workUnits = [
+      {
+        id: 'unit-1',
+        status: 'open',
+        assigned_actor: { kind: 'agent', id: 'agent-1' },
+      },
+    ]
+    pageMocks.coordination = {
+      task_version: 3,
+      lifecycle: { state: 'active' },
+      dispatch: { state: 'idle' },
+      authorization_version: 2,
+      revoked_at: null,
+      blockers: [],
+      can_request: false,
+      project_plan_batch_scope: {
+        batch_id: 'batch-1',
+        batch_state: 'running',
+        task_state: 'blocked',
+        blocker: null,
+      },
+      latest_plan: null,
+    }
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
   it('refreshes dispatch after WorkUnit setup so ready work can be started', async () => {
     pageMocks.launch.mockClear()
+    pageMocks.workUnits = [
+      {
+        id: 'unit-1',
+        status: 'open',
+        assigned_actor: { kind: 'agent', id: 'agent-1' },
+      },
+    ]
     render(<TaskDetailPage taskId="task-1" initialTab="work" />)
 
     expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()

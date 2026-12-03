@@ -146,6 +146,20 @@ are not automatically prepared. A materialization replay reuses its receipt and
 can retry preparation and launch; it never duplicates WorkUnits. Workspace
 preparation does not itself grant an Execution or provider Start.
 
+The explicit plan execute action is the only route that may reuse an approved
+plan after its original authorization version changed. A compatible non-manual
+authorization change records a durable Human binding of
+the exact original plan digest to the current authorization under the same
+`BEGIN IMMEDIATE` transaction that materializes WorkUnits. The binding proves
+the same Task version, team, envelope, coordinator TaskRole/Actor (derived from
+the plan request's coordinator Execution authority), and review policy. The
+source Artifact, original plan authorization version, request identity,
+instructions, and digest stay immutable; materialization and launch use the
+current authorization with that proof. Revoked, stale, manual,
+team/envelope/Task/coordinator/review-policy changes, and newer authorization
+races fail closed. Approval alone never rebinds or executes the plan; the
+separate materialize route still requires its original authorization.
+
 Materialization also creates a durable review line and a WorkUnit-scoped
 `review_approval` Gate for each formal review subject. Any materialized WorkUnit
 that directly depends on the review consumes that Gate and line, so it cannot
@@ -235,7 +249,7 @@ A Gate is a deterministic policy over exact durable records. Its immutable GateE
 
 ## Persistence and history
 
-SQLite is the current persistence layer. Numbered migrations V001–V187 and their receipts remain in migration order; do not edit historical migration files (V176 is unused because V177–V179 already exist). V181 adds ordered Task repository scopes, mirrors the primary repository to `task.repo_id`, and stores explicit WorkUnit repository selections. PR13 preserved exact legacy provenance in dedicated history tables and removed retired runtime schemas after history cutovers. V135 repairs the canonical Project owner membership representation without inventing owners for ownerless Projects. V149–V156 add versioned TaskRole capability configuration and admission snapshots, durable automatic rework intents, Project defaults, review lines, exact approval inputs, immutable Artifact input/manifests, and audited reconciliation with an exact manual rework receipt. V157 advances a review line from its exact reviewed result across reports. V158–V160 add Task coordination, plans, materialization, quality requests, interventions, and resolution records; V161 adds durable quality-route counters and Human-escalation evidence. V167 adds optional Project plans and batch authorization. V171–V172 add the validation catalog, request kinds, and coordinator-replan ledger; V173–V175 add SCM credential references, PR feedback, Human decisions, and same-PR rework records. V180 adds immutable fallback and micro-fix receipts. V184–V185 add the review-range model and its authority; V186 narrows the PR6 orchestrator action effect guard to effect-creation events. V187 admits the WorkUnit integration parent row from the exact persisted repository result when a completed Execution has no scalar Workspace/SHA, while preserving the historical scalar binding.
+SQLite is the current persistence layer. Numbered migrations V001–V188 and their receipts remain in migration order; do not edit historical migration files (V176 is unused because V177–V179 already exist). V181 adds ordered Task repository scopes, mirrors the primary repository to `task.repo_id`, and stores explicit WorkUnit repository selections. PR13 preserved exact legacy provenance in dedicated history tables and removed retired runtime schemas after history cutovers. V135 repairs the canonical Project owner membership representation without inventing owners for ownerless Projects. V149–V156 add versioned TaskRole capability configuration and admission snapshots, durable automatic rework intents, Project defaults, review lines, exact approval inputs, immutable Artifact input/manifests, and audited reconciliation with an exact manual rework receipt. V157 advances a review line from its exact reviewed result across reports. V158–V160 add Task coordination, plans, materialization, quality requests, interventions, and resolution records; V161 adds durable quality-route counters and Human-escalation evidence. V167 adds optional Project plans and batch authorization. V171–V172 add the validation catalog, request kinds, and coordinator-replan ledger; V173–V175 add SCM credential references, PR feedback, Human decisions, and same-PR rework records. V180 adds immutable fallback and micro-fix receipts. V184–V185 add the review-range model and its authority; V186 narrows the PR6 orchestrator action effect guard to effect-creation events. V187 admits the WorkUnit integration parent row from the exact persisted repository result when a completed Execution has no scalar Workspace/SHA, while preserving the historical scalar binding. V188 adds immutable binding receipts for explicit execution of an approved coordination plan after a compatible authorization change.
 
 Historical `agent_session_history`, immutable Execution records, ProjectRelease snapshots, Artifact and Evidence references, HarnessSession identities, cross-record IDs, migration decisions, ADRs, and upstream license attribution remain readable history. History does not regain runtime authority. ProjectRelease is a read-only historical snapshot and does not create a current Charter, milestone, readiness workflow, or release operation.
 

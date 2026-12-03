@@ -2,9 +2,10 @@
 
 Decisión de producto aceptada por el propietario: 2026-11-07.
 Estado: contrato objetivo aprobado; PR1–PR4 implementados y el circuito de
-intervención de PR5 disponible; la integración/aceptación conjunta con la UI
-sigue pendiente. No autoriza operaciones sobre la Task
-FirePOS real ni sustituye la validación de runtime diferida.
+intervención de PR5 disponible; el flujo guiado de preparar plan y aprobar y
+ejecutar está integrado, a la espera de la aceptación de runtime. No autoriza
+operaciones sobre la Task FirePOS real ni sustituye la validación de runtime
+diferida.
 Baseline de análisis: `fd599647`. El contrato de runtime actual sigue en
 [Architecture](../architecture.md). La transición se detalla en el
 [plan de implementación](../plans/task-coordination-and-guided-experience.md).
@@ -72,13 +73,22 @@ Entrada principal:
    externas permitidas. La planificación de FirePOS puede ser solo lectura y
    producir Artifacts, sin permitir cambios Git.
 3. Equipo del proyecto, con el coordinador y especialistas visibles por nombre.
-4. Modo: **Preparar propuesta** o **Preparar y ejecutar** dentro de los límites.
+4. Modo: **Preparar plan** o **Preparar y ejecutar** dentro de los límites.
 
-Preparar propuesta permite coordinación y lectura autorizadas; no inicia trabajo
+Preparar plan permite coordinación y lectura autorizadas; no inicia trabajo
 ordinario, escritura de repositorio, integración, merge ni operaciones externas.
-El humano ve el desglose y puede aprobarlo, ajustarlo o pedir cambios.
+El humano ve el desglose con sus WorkUnits propuestas y puede aprobarlo y
+ejecutarlo, ajustarlo o pedir cambios. Aprobar y ejecutar es una acción humana
+explícita que crea las WorkUnits del plan exacto y solicita el dispatch normal;
+no exige guardar antes un modo distinto ni ejecuta trabajo al cargar la página.
 Preparar y ejecutar delega el desglose y el avance permitido; no elimina las
 aprobaciones reservadas ni amplía el alcance si el plan encuentra trabajo nuevo.
+
+La aprobación y ejecución reutiliza el plan inspeccionado con las versiones
+vigentes de Task y autorización. Un cambio solo de modo puede reutilizar el
+mismo plan mediante esa acción humana explícita; un cambio incompatible de
+equipo, alcance, envelope o versiones devuelve un error concreto y no
+materializa el plan.
 
 No exigir información innecesaria para el tipo de tarea. Un repo no es requisito
 universal para investigación o entregables en Artifacts. Si falta acceso,
@@ -96,9 +106,9 @@ context.
 Después de una Execution, el cambio de repositorios sigue el replan del
 coordinador. Forge compara la revisión y el digest originales con el conjunto
 actual; si cambia el alcance o la autoridad, solo la decisión Human exacta de
-ese plan permite materializarlo. La integración parcial y el estado de PR por
-repositorio siguen visibles mientras TaskLifecycle espera todos los resultados
-requeridos.
+ese plan permite aprobarlo y ejecutarlo. La integración parcial y el estado de
+PR por repositorio siguen visibles mientras TaskLifecycle espera todos los
+resultados requeridos.
 
 ## Arranque y coordinación
 
@@ -195,12 +205,34 @@ segunda cola de órdenes independiente del Orquestador.
   visible en la cabecera y plantillas explicadas. Configuración avanzada plegable.
 - Cada Actor se muestra por nombre, harness y host relevante; ID solo en detalles
   o al copiar referencia. Nombres iguales deben desambiguarse sin exponer secretos.
-- En Task vacía, ofrecer preparar o preparar y ejecutar; no bloquear primero con
-  «no WorkUnits». Si falta coordinador/equipo, guiar su selección concreta.
+- En Task vacía, ofrecer preparar un plan o preparar y ejecutar; no bloquear
+  primero con «no WorkUnits». El plan ya contiene las WorkUnits propuestas. Si
+  falta coordinador/equipo, guiar su selección concreta.
 - Vista principal: objetivo, equipo, plan/avance, resultado y próxima acción.
   Roles técnicos, raw IDs, Executions y leases permanecen accesibles en detalles.
-- Una acción principal acorde al estado: preparar, aprobar propuesta, continuar,
+- El flujo principal tiene dos pasos visibles: **Preparar plan** y **Aprobar y
+  ejecutar**. No se pide al humano crear/materializar WorkUnits y después pulsar
+  Start. La aprobación ejecuta mediante el dispatcher normal; el trabajo Humano
+  permanece pendiente para su persona. Rechazar la propuesta sigue disponible.
+  La nota opcional es solo de rechazo; no se envía como rationale al ejecutar.
+- Una acción principal acorde al estado: preparar plan, aprobar y ejecutar,
+  ejecutar plan aprobado, reintentar preparación de ejecución, reanudar,
   resolver bloqueo o revisar entrega. Pausar/cancelar tienen efectos explicados.
+  Una autorización ligada a un Project batch no expone ejecución genérica de
+  plan, ni siquiera con el batch revocado o completado: se usan sus controles.
+  Un replan de alcance o autoridad sin Proposal genérico se resuelve con su
+  decisión Human exacta en los registros de replan, no con la ejecución genérica.
+- La UI no ejecuta un plan al cargar la página ni al guardar autorización. Usa
+  las versiones exactas y la autoridad actual. Si la Task está pausada, primero
+  se reanuda; si el plan materializado no logró preparar el launch y conserva al
+  menos una WorkUnit abierta asignada a un Agent, se ofrece **Reintentar
+  preparación de ejecución** sin duplicar WorkUnits. Trabajo completado, Humano,
+  sin asignar, cancelado o con datos sin resolver no ofrece ese reintento.
+- «Start ready work» requiere datos de WorkUnits resueltos y al menos una
+  WorkUnit abierta asignada a un Agent. No es la acción principal cuando el plan
+  aún no se ejecutó, solo quedan WorkUnits canceladas/completadas/Humanas o la
+  autorización pertenece a un Project batch. La guía apunta a ejecutar el plan,
+  usar los controles del batch o preparar uno nuevo.
 - Estado comprensible: quién trabaja, sobre qué entrega, qué espera y por qué.
   No inferir avance del número de Executions ni reemplazar TaskLifecycle.
 - El usuario puede inspeccionar/editar manualmente el plan dentro de su autoridad.
@@ -231,10 +263,12 @@ documentan en CHANGELOG. No renombrar Forge ni reintroducir Execution purpose.
 Project Workers exposes a recommended workflow with an explicit primary Agent
 coordinator, correction destination and reviewer. Saving configures the existing
 role capabilities and automatic rework routes. New Tasks copy the coordinator as a
-preference, with manual coordination and no provider authority until Start. Start
-authorizes preparation/execution and requests the first coordinator plan in one
-action; the plan still passes deterministic allocation and authority checks.
-Editing a Project template does not rewrite existing Tasks.
+preference, with manual coordination and no provider authority until preparation.
+Preparing the first plan authorizes preparation/execution and requests the first
+coordinator plan; the plan still passes deterministic allocation and authority
+checks. In prepare-and-execute mode Forge may execute it within the saved limits;
+otherwise the Human approves and executes the exact plan. Editing a Project
+template does not rewrite existing Tasks.
 
 New Task defaults allow 32 coordinator turns (preparation and automatic wakes), 64
 quality requests, 16 correction/reassessment rounds, 16 requests per route, and

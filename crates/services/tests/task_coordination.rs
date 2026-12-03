@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use db::{
     create_sqlite_pool, new_uuid_v4, now_rfc3339, run_migrations, ActorKind, AgentProfileRepo,
-    AgentRepo, AgentStatus, CoordinationMode, CreateAgentIdentity, CreateAgentProfile,
-    CreateDomainEvent, CreateOrchestratorWake, CreateProjectMember, CreateRoleMembership,
-    CreateTask, CreateTaskRole, CreateWorkUnit, DomainEventRepo, OrchestratorWakeRepo,
-    ProjectMemberRepo, ProjectRepo, ProjectTaskRoleDefault, ProjectTaskRoleDefaultsRepo,
-    RoleMembershipRepo, SelectAgentProfile, SqliteDb, TaskCoordinationMode, TaskRepo, TaskRoleRepo,
-    UserRepo, WorkUnitProvenance, WorkUnitRepo, WorkUnitStatus,
+    AgentRepo, AgentStatus, ClaimOrchestratorWake, CoordinationMode, CreateAgentIdentity,
+    CreateAgentProfile, CreateDomainEvent, CreateOrchestratorWake, CreateProjectMember,
+    CreateRoleMembership, CreateTask, CreateTaskRole, CreateWorkUnit, DomainEventRepo,
+    OrchestratorWakeRepo, ProjectMemberRepo, ProjectRepo, ProjectTaskRoleDefault,
+    ProjectTaskRoleDefaultsRepo, ReserveOrchestratorWakeExecution, RoleMembershipRepo,
+    SelectAgentProfile, SqliteDb, TaskCoordinationMode, TaskRepo, TaskRoleRepo, UserRepo,
+    WorkUnitProvenance, WorkUnitRepo, WorkUnitStatus,
 };
 use events::EventBus;
 use services::{
@@ -2329,4 +2330,1340 @@ async fn range_review_preflight_reports_missing_reviewer_before_planning() {
         .blockers
         .iter()
         .any(|b| b.code == "coordination.authorization_stale"));
+}
+
+async fn admit_coordinator_execution(
+    db: &SqliteDb,
+    task_id: &str,
+    task_role_id: &str,
+    actor_kind: ActorKind,
+    actor_id: &str,
+    execution_id: &str,
+    now: &str,
+) {
+    let role = TaskRoleRepo::get_by_id(db, task_role_id)
+        .await
+        .expect("coordinator TaskRole loads")
+        .expect("coordinator TaskRole exists");
+    let event = DomainEventRepo::append_event(
+        db,
+        CreateDomainEvent {
+            id: new_uuid_v4(),
+            event_type: "task.created".to_owned(),
+            entity_type: "task".to_owned(),
+            entity_id: task_id.to_owned(),
+            actor_type: "human".to_owned(),
+            actor_id: Some(actor_id.to_owned()),
+            scope_type: "task".to_owned(),
+            scope_id: task_id.to_owned(),
+            correlation_id: new_uuid_v4(),
+            causation_id: None,
+            causation_depth: 0,
+            dedupe_key: None,
+            payload_json: serde_json::json!({"task_id": task_id}).to_string(),
+            created_at: now.to_owned(),
+        },
+    )
+    .await
+    .expect("coordinator source event appends");
+    let wake_id = new_uuid_v4();
+    let lease_owner = format!("coordinator-lease-{execution_id}");
+    OrchestratorWakeRepo::admit_orchestrator_wake(
+        db,
+        CreateOrchestratorWake {
+            id: wake_id.clone(),
+            event_id: event.id,
+            event_sequence: event.sequence,
+            task_id: task_id.to_owned(),
+            task_role_id: role.id,
+            coordination_mode: role.coordination_mode,
+            actor_kind,
+            actor_id: actor_id.to_owned(),
+            work_unit_id: None,
+            correlation_id: event.correlation_id,
+            causation_id: None,
+            causation_depth: 0,
+            policy_ref: "forge.orchestrator.wake-policy".to_owned(),
+            policy_version: 1,
+            policy_digest: "digest-v1".to_owned(),
+            task_role_version: role.version,
+            task_role_policy_json: role.policy_json,
+            coordination_request_id: None,
+            available_at: now.to_owned(),
+            created_at: now.to_owned(),
+            updated_at: now.to_owned(),
+        },
+    )
+    .await
+    .expect("coordinator wake admits");
+    OrchestratorWakeRepo::claim_orchestrator_wake(
+        db,
+        ClaimOrchestratorWake {
+            lease_owner: lease_owner.clone(),
+            now: now.to_owned(),
+            leased_until: "2099-01-01T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("coordinator wake claim succeeds")
+    .expect("coordinator wake is leased");
+    OrchestratorWakeRepo::reserve_orchestrator_wake_execution(
+        db,
+        ReserveOrchestratorWakeExecution {
+            wake_id,
+            lease_owner,
+            execution_id: execution_id.to_owned(),
+            now: now.to_owned(),
+        },
+    )
+    .await
+    .expect("coordinator attempt reserves");
+}
+
+struct SeededCoordinationPlan {
+    artifact_id: String,
+    request_id: String,
+    execution_id: String,
+    digest: String,
+    content: String,
+    plan_version: i64,
+    request_version: i64,
+}
+
+async fn seed_coordination_plan(
+    fixture: &Fixture,
+    suffix: &str,
+    plan_state: db::TaskCoordinationPlanState,
+    plan_authorization_version: i64,
+) -> SeededCoordinationPlan {
+    seed_coordination_plan_with_context(
+        fixture,
+        suffix,
+        plan_state,
+        plan_authorization_version,
+        None,
+    )
+    .await
+}
+
+async fn seed_coordination_plan_with_context(
+    fixture: &Fixture,
+    suffix: &str,
+    plan_state: db::TaskCoordinationPlanState,
+    plan_authorization_version: i64,
+    context: Option<String>,
+) -> SeededCoordinationPlan {
+    use sha2::{Digest, Sha256};
+
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .expect("overview");
+    let now = now_rfc3339();
+    let membership: (String, String, i64, String) = sqlx::query_as(
+        "SELECT membership.id, membership.actor_id, role.version,
+                configuration.configuration_json
+         FROM role_membership membership
+         JOIN task_role role ON role.id = membership.task_role_id
+         JOIN task_role_capability_configuration configuration
+           ON configuration.task_role_id = role.id
+         WHERE membership.task_role_id = ? AND membership.actor_kind = 'agent'
+           AND membership.status = 'active'
+         LIMIT 1",
+    )
+    .bind(&fixture.role_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("coordinator membership");
+    let execution_id = format!("coordinator-execution-{suffix}");
+    admit_coordinator_execution(
+        &fixture.db,
+        &fixture.task_id,
+        &fixture.role_id,
+        ActorKind::Agent,
+        &membership.1,
+        &execution_id,
+        &now,
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO execution (
+             id, task_id, agent_id, role, status, summary, created_at, updated_at,
+             actor_kind, actor_id
+         ) VALUES (?, ?, ?, 'planner', 'completed', '{}', ?, ?, 'agent', ?)",
+    )
+    .bind(&execution_id)
+    .bind(&fixture.task_id)
+    .bind(&membership.1)
+    .bind(&now)
+    .bind(&now)
+    .bind(&membership.1)
+    .execute(fixture.db.pool())
+    .await
+    .expect("coordinator execution");
+    // The Execution insert captures its authority snapshot automatically.
+
+    let request_id = format!("coordination-request-{suffix}");
+    let artifact_id = format!("coordination-plan-{suffix}");
+    let brief_json = serde_json::json!({
+        "objective": "Execute the exact prepared plan",
+        "constraints": null,
+        "acceptance_criteria": [],
+        "context": context
+    })
+    .to_string();
+    let objective_digest = hex::encode(Sha256::digest(brief_json.as_bytes()));
+    let plan_content = serde_json::json!({
+        "schema_version": 1,
+        "request_id": request_id,
+        "task_id": fixture.task_id,
+        "task_version": overview.task.version,
+        "authorization_version": plan_authorization_version,
+        "team_digest": overview.coordination.team_digest,
+        "envelope_digest": overview.coordination.envelope_digest,
+        "objective_digest": objective_digest,
+        "work_units": [{
+            "key": "work",
+            "title": "Execute the prepared work",
+            "scope": "Keep the original plan instructions exact",
+            "role": "planner",
+            "assigned_actor": null,
+            "parent_key": null,
+            "depends_on": [],
+            "requires_integration": false,
+            "execution_instructions": "Original immutable instructions",
+            "review_subject_key": null,
+            "acceptance": ["The exact result is delivered"],
+            "artifact_inputs": []
+        }]
+    })
+    .to_string();
+    let plan_digest = hex::encode(Sha256::digest(plan_content.as_bytes()));
+    let mut artifact_tx = fixture
+        .db
+        .pool()
+        .begin()
+        .await
+        .expect("artifact transaction");
+    sqlx::query(
+        "INSERT INTO artifact_execution_producer (artifact_id, execution_id, task_id)
+         VALUES (?, ?, ?)",
+    )
+    .bind(&artifact_id)
+    .bind(&execution_id)
+    .bind(&fixture.task_id)
+    .execute(&mut *artifact_tx)
+    .await
+    .expect("plan producer");
+    sqlx::query(
+        "INSERT INTO artifact (
+             id, task_id, kind, storage_kind, content, content_ref,
+             metadata_json, digest, created_at
+         ) VALUES (?, ?, 'work_unit_plan', 'inline', ?, NULL, '{}', ?, ?)",
+    )
+    .bind(&artifact_id)
+    .bind(&fixture.task_id)
+    .bind(&plan_content)
+    .bind(&plan_digest)
+    .bind(&now)
+    .execute(&mut *artifact_tx)
+    .await
+    .expect("plan artifact");
+    artifact_tx.commit().await.expect("artifact commit");
+    sqlx::query(
+        "INSERT INTO execution_artifact_output (
+             execution_id, artifact_id, task_id, kind, digest, created_at
+         ) VALUES (?, ?, ?, 'work_unit_plan', ?, ?)",
+    )
+    .bind(&execution_id)
+    .bind(&artifact_id)
+    .bind(&fixture.task_id)
+    .bind(&plan_digest)
+    .bind(&now)
+    .execute(fixture.db.pool())
+    .await
+    .expect("plan output");
+    let request_state = if plan_state == db::TaskCoordinationPlanState::Proposed {
+        "awaiting_approval"
+    } else {
+        "plan_ready"
+    };
+    sqlx::query(
+        "INSERT INTO task_coordination_request (
+             id, task_id, authorization_version, mode, brief_json, objective_digest,
+             request_digest, idempotency_key, state, execution_id, plan_artifact_id,
+             version, created_at, updated_at
+         ) VALUES (?, ?, ?, 'proposal', ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(&request_id)
+    .bind(&fixture.task_id)
+    .bind(plan_authorization_version)
+    .bind(&brief_json)
+    .bind(&objective_digest)
+    .bind(hex::encode(Sha256::digest(
+        format!("request-{suffix}").as_bytes(),
+    )))
+    .bind(format!("plan-request-key-{suffix}"))
+    .bind(request_state)
+    .bind(&execution_id)
+    .bind(&artifact_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(fixture.db.pool())
+    .await
+    .expect("coordination request");
+    sqlx::query(
+        "INSERT INTO task_coordination_plan (
+             artifact_id, task_id, request_id, authorization_version, plan_digest,
+             state, version, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+    )
+    .bind(&artifact_id)
+    .bind(&fixture.task_id)
+    .bind(&request_id)
+    .bind(plan_authorization_version)
+    .bind(&plan_digest)
+    .bind(plan_state.to_string())
+    .bind(&now)
+    .bind(&now)
+    .execute(fixture.db.pool())
+    .await
+    .expect("plan row");
+    SeededCoordinationPlan {
+        artifact_id,
+        request_id,
+        execution_id,
+        digest: plan_digest,
+        content: plan_content,
+        plan_version: 1,
+        request_version: 1,
+    }
+}
+
+async fn switch_to_prepare_and_execute(fixture: &Fixture, key: &str) -> (i64, i64) {
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .expect("overview before mode change");
+    let agent_id: String = sqlx::query_scalar(
+        "SELECT actor_id FROM role_membership
+         WHERE task_role_id = ? AND actor_kind = 'agent' AND status = 'active'
+         LIMIT 1",
+    )
+    .bind(&fixture.role_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("coordinator Agent");
+    let authorized = fixture
+        .service
+        .authorize(
+            &fixture.task_id,
+            &fixture.user_id,
+            services::AuthorizationInput {
+                expected_task_version: overview.task.version,
+                expected_coordination_version: overview.coordination.authorization_version,
+                mode: TaskCoordinationMode::PrepareAndExecute,
+                coordinator_task_role_id: Some(fixture.role_id.clone()),
+                coordinator_actor: Some(db::ActorRef::Agent(agent_id)),
+                envelope: None,
+                idempotency_key: key.to_owned(),
+            },
+        )
+        .await
+        .expect("mode-only authorization change");
+    (
+        authorized.task.version,
+        authorized.coordination.authorization_version,
+    )
+}
+
+#[tokio::test]
+async fn execute_plan_approves_and_materializes_the_exact_plan_without_a_planner_execution() {
+    let fixture = fixture("execute-proposal").await;
+    let seeded = seed_coordination_plan(
+        &fixture,
+        "execute-proposal",
+        db::TaskCoordinationPlanState::Proposed,
+        2,
+    )
+    .await;
+    let executions_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution WHERE task_id = ?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    let (task_version, coordination_version) =
+        switch_to_prepare_and_execute(&fixture, "execute-proposal-mode").await;
+    let input = services::MaterializeInput {
+        expected_task_version: task_version,
+        expected_coordination_version: coordination_version,
+        expected_plan_digest: seeded.digest.clone(),
+        expected_plan_version: seeded.plan_version,
+        expected_request_version: seeded.request_version,
+        idempotency_key: "execute-proposal".to_owned(),
+    };
+    let first = fixture
+        .service
+        .execute_plan(
+            &fixture.task_id,
+            &seeded.artifact_id,
+            &fixture.user_id,
+            input.clone(),
+        )
+        .await
+        .expect("explicit execute approves and materializes");
+    assert!(!first.replayed);
+    assert_eq!(first.plan.plan.authorization_version, 2);
+    assert_eq!(
+        first.plan.plan.state,
+        db::TaskCoordinationPlanState::Materialized
+    );
+    assert_eq!(
+        first.materialization.authorization_version,
+        coordination_version
+    );
+    assert_eq!(
+        fixture
+            .service
+            .get_plan(&fixture.task_id, &seeded.artifact_id, &fixture.user_id)
+            .await
+            .unwrap()
+            .parsed
+            .work_units[0]
+            .execution_instructions
+            .as_deref(),
+        Some("Original immutable instructions")
+    );
+    let plan_row: (i64, String, i64, String) = sqlx::query_as(
+        "SELECT authorization_version, state, version, plan_digest
+         FROM task_coordination_plan WHERE artifact_id = ?",
+    )
+    .bind(&seeded.artifact_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        plan_row.0, 2,
+        "the source plan keeps its original authorization"
+    );
+    assert_eq!(plan_row.1, "materialized");
+    assert_eq!(plan_row.3, seeded.digest);
+    let artifact_content: String = sqlx::query_scalar("SELECT content FROM artifact WHERE id = ?")
+        .bind(&seeded.artifact_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(artifact_content, seeded.content);
+    let request_row: (i64, String, i64) = sqlx::query_as(
+        "SELECT authorization_version, state, version
+         FROM task_coordination_request WHERE id = ?",
+    )
+    .bind(&seeded.request_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        request_row.0, 2,
+        "the source request keeps its original authorization"
+    );
+    assert_eq!(request_row.1, "materialized");
+    let binding = db::TaskCoordinationRepo::get_task_coordination_plan_authorization_binding(
+        &*fixture.db,
+        &seeded.artifact_id,
+        coordination_version,
+    )
+    .await
+    .unwrap()
+    .expect("explicit Human binding");
+    assert_eq!(binding.plan_authorization_version, 2);
+    assert_eq!(binding.plan_digest, seeded.digest);
+    assert_eq!(binding.request_execution_id, seeded.execution_id);
+    assert_eq!(binding.bound_by, fixture.user_id);
+    let work_unit_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM work_unit WHERE task_id = ?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(work_unit_count, 1);
+    let executions_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM execution WHERE task_id = ?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        executions_after, executions_before,
+        "execution must not rerun a harness planner"
+    );
+
+    let replay = fixture
+        .service
+        .execute_plan(
+            &fixture.task_id,
+            &seeded.artifact_id,
+            &fixture.user_id,
+            input,
+        )
+        .await
+        .expect("replay returns the exact receipt");
+    assert!(replay.replayed);
+    assert_eq!(replay.materialization.id, first.materialization.id);
+    assert_eq!(
+        replay.materialization.work_unit_ids_json,
+        first.materialization.work_unit_ids_json
+    );
+    let work_unit_count_after_replay: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM work_unit WHERE task_id = ?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(work_unit_count_after_replay, 1);
+    let binding_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_coordination_plan_authorization_binding
+         WHERE plan_artifact_id = ?",
+    )
+    .bind(&seeded.artifact_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(binding_count, 1);
+}
+
+#[tokio::test]
+async fn execute_plan_reuses_an_approved_plan_but_materialize_never_rebinds_silently() {
+    let fixture = fixture("execute-approved").await;
+    let seeded = seed_coordination_plan(
+        &fixture,
+        "execute-approved",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    let before_artifact: String = sqlx::query_scalar("SELECT content FROM artifact WHERE id = ?")
+        .bind(&seeded.artifact_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    let (task_version, coordination_version) =
+        switch_to_prepare_and_execute(&fixture, "execute-approved-mode").await;
+    let legacy_error = fixture
+        .service
+        .materialize(
+            &fixture.task_id,
+            &seeded.artifact_id,
+            &fixture.user_id,
+            services::MaterializeInput {
+                expected_task_version: task_version,
+                expected_coordination_version: coordination_version,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "legacy-materialize".to_owned(),
+            },
+        )
+        .await
+        .expect_err("legacy materialize must not rebind a changed authorization");
+    assert!(legacy_error
+        .to_string()
+        .contains("coordination.version_conflict"));
+    let no_units: i64 = sqlx::query_scalar("SELECT count(*) FROM work_unit WHERE task_id = ?")
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(no_units, 0);
+    let executed = fixture
+        .service
+        .execute_plan(
+            &fixture.task_id,
+            &seeded.artifact_id,
+            &fixture.user_id,
+            services::MaterializeInput {
+                expected_task_version: task_version,
+                expected_coordination_version: coordination_version,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-approved".to_owned(),
+            },
+        )
+        .await
+        .expect("execute rebinds the exact approved plan");
+    assert_eq!(executed.plan.plan.authorization_version, 2);
+    assert_eq!(
+        executed.materialization.authorization_version,
+        coordination_version
+    );
+    let after_artifact: String = sqlx::query_scalar("SELECT content FROM artifact WHERE id = ?")
+        .bind(&seeded.artifact_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(after_artifact, before_artifact);
+    let instruction: Option<String> =
+        sqlx::query_scalar("SELECT execution_instructions FROM work_unit WHERE task_id = ?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        instruction.as_deref(),
+        Some("Original immutable instructions")
+    );
+}
+
+#[tokio::test]
+async fn execute_plan_reuses_compatible_reauthorization_and_rejects_revoked_or_manual_authority() {
+    let same_mode = fixture("execute-same-mode").await;
+    let seeded = seed_coordination_plan(
+        &same_mode,
+        "execute-same-mode",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    let (_, coordination_version) =
+        switch_to_prepare_and_execute(&same_mode, "execute-same-mode-prepare").await;
+    let overview = same_mode
+        .service
+        .overview(&same_mode.task_id, &same_mode.user_id)
+        .await
+        .unwrap();
+    same_mode
+        .service
+        .authorize(
+            &same_mode.task_id,
+            &same_mode.user_id,
+            services::AuthorizationInput {
+                expected_task_version: overview.task.version,
+                expected_coordination_version: coordination_version,
+                mode: TaskCoordinationMode::Proposal,
+                coordinator_task_role_id: Some(same_mode.role_id.clone()),
+                coordinator_actor: Some(db::ActorRef::Agent(
+                    sqlx::query_scalar(
+                        "SELECT actor_id FROM role_membership
+                         WHERE task_role_id = ? AND actor_kind = 'agent'
+                           AND status = 'active' LIMIT 1",
+                    )
+                    .bind(&same_mode.role_id)
+                    .fetch_one(same_mode.db.pool())
+                    .await
+                    .unwrap(),
+                )),
+                envelope: None,
+                idempotency_key: "execute-same-mode-proposal".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let reused = same_mode
+        .service
+        .execute_plan(
+            &same_mode.task_id,
+            &seeded.artifact_id,
+            &same_mode.user_id,
+            services::MaterializeInput {
+                expected_task_version: overview.task.version,
+                expected_coordination_version: coordination_version + 1,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-same-mode".to_owned(),
+            },
+        )
+        .await
+        .expect("an unchanged non-manual authorization can reuse the same plan");
+    assert_eq!(reused.plan.plan.plan_digest, seeded.digest);
+    assert_eq!(reused.plan.plan.authorization_version, 2);
+    assert_eq!(
+        reused.materialization.authorization_version,
+        coordination_version + 1
+    );
+
+    let revoked = fixture("execute-revoked").await;
+    let seeded = seed_coordination_plan(
+        &revoked,
+        "execute-revoked",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    let (task_version, coordination_version) =
+        switch_to_prepare_and_execute(&revoked, "execute-revoked-prepare").await;
+    revoked
+        .service
+        .revoke(
+            &revoked.task_id,
+            &revoked.user_id,
+            task_version,
+            coordination_version,
+            Some("explicit test revocation".to_owned()),
+            "execute-revoked-revoke",
+        )
+        .await
+        .unwrap();
+    let error = revoked
+        .service
+        .execute_plan(
+            &revoked.task_id,
+            &seeded.artifact_id,
+            &revoked.user_id,
+            services::MaterializeInput {
+                expected_task_version: task_version,
+                expected_coordination_version: coordination_version + 1,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-revoked".to_owned(),
+            },
+        )
+        .await
+        .expect_err("revoked authority cannot execute");
+    assert!(error
+        .to_string()
+        .contains("coordination.authorization_revoked"));
+
+    let manual = fixture("execute-manual").await;
+    let seeded = seed_coordination_plan(
+        &manual,
+        "execute-manual",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    let overview = manual
+        .service
+        .overview(&manual.task_id, &manual.user_id)
+        .await
+        .unwrap();
+    manual
+        .service
+        .authorize(
+            &manual.task_id,
+            &manual.user_id,
+            services::AuthorizationInput {
+                expected_task_version: overview.task.version,
+                expected_coordination_version: overview.coordination.authorization_version,
+                mode: TaskCoordinationMode::Manual,
+                coordinator_task_role_id: None,
+                coordinator_actor: None,
+                envelope: None,
+                idempotency_key: "execute-manual-mode".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let error = manual
+        .service
+        .execute_plan(
+            &manual.task_id,
+            &seeded.artifact_id,
+            &manual.user_id,
+            services::MaterializeInput {
+                expected_task_version: overview.task.version,
+                expected_coordination_version: overview.coordination.authorization_version + 1,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-manual".to_owned(),
+            },
+        )
+        .await
+        .expect_err("manual authority cannot execute a plan");
+    assert!(error
+        .to_string()
+        .contains("coordination.authorization_revoked"));
+}
+
+#[tokio::test]
+async fn execute_plan_rejects_changed_envelope_team_task_or_review_policy() {
+    let envelope_fixture = fixture("execute-envelope").await;
+    let seeded = seed_coordination_plan(
+        &envelope_fixture,
+        "execute-envelope",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    let overview = envelope_fixture
+        .service
+        .overview(&envelope_fixture.task_id, &envelope_fixture.user_id)
+        .await
+        .unwrap();
+    let agent_id: String = sqlx::query_scalar(
+        "SELECT actor_id FROM role_membership
+         WHERE task_role_id = ? AND actor_kind = 'agent' AND status = 'active' LIMIT 1",
+    )
+    .bind(&envelope_fixture.role_id)
+    .fetch_one(envelope_fixture.db.pool())
+    .await
+    .unwrap();
+    envelope_fixture
+        .service
+        .authorize(
+            &envelope_fixture.task_id,
+            &envelope_fixture.user_id,
+            services::AuthorizationInput {
+                expected_task_version: overview.task.version,
+                expected_coordination_version: overview.coordination.authorization_version,
+                mode: TaskCoordinationMode::PrepareAndExecute,
+                coordinator_task_role_id: Some(envelope_fixture.role_id.clone()),
+                coordinator_actor: Some(db::ActorRef::Agent(agent_id)),
+                envelope: Some(serde_json::json!({"max_work_units": 8})),
+                idempotency_key: "execute-envelope-mode".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    let error = envelope_fixture
+        .service
+        .execute_plan(
+            &envelope_fixture.task_id,
+            &seeded.artifact_id,
+            &envelope_fixture.user_id,
+            services::MaterializeInput {
+                expected_task_version: overview.task.version,
+                expected_coordination_version: overview.coordination.authorization_version + 1,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-envelope".to_owned(),
+            },
+        )
+        .await
+        .expect_err("changed envelope cannot reuse a plan");
+    assert!(
+        error
+            .to_string()
+            .contains("coordination.plan_authorization_incompatible"),
+        "{error}"
+    );
+
+    let team_fixture = fixture("execute-team").await;
+    let seeded = seed_coordination_plan(
+        &team_fixture,
+        "execute-team",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    let (task_version, coordination_version) =
+        switch_to_prepare_and_execute(&team_fixture, "execute-team-mode").await;
+    TaskRoleRepo::create_with_configuration(
+        &*team_fixture.db,
+        CreateTaskRole {
+            id: "execute-team-new-role".to_owned(),
+            task_id: team_fixture.task_id.clone(),
+            role: "observer".to_owned(),
+            coordination_mode: Some(CoordinationMode::Independent),
+            policy_json: "{}".to_owned(),
+            created_at: now_rfc3339(),
+            updated_at: now_rfc3339(),
+        },
+        r#"{"schema_version":1,"display_label":null,"capabilities":[],"rework":null}"#,
+    )
+    .await
+    .unwrap();
+    let error = team_fixture
+        .service
+        .execute_plan(
+            &team_fixture.task_id,
+            &seeded.artifact_id,
+            &team_fixture.user_id,
+            services::MaterializeInput {
+                expected_task_version: task_version,
+                expected_coordination_version: coordination_version,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-team".to_owned(),
+            },
+        )
+        .await
+        .expect_err("changed team cannot reuse a plan");
+    assert!(error
+        .to_string()
+        .contains("coordination.authorization_revoked"));
+
+    let task_fixture = fixture("execute-task-version").await;
+    let seeded = seed_coordination_plan(
+        &task_fixture,
+        "execute-task-version",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    let (_, coordination_version) =
+        switch_to_prepare_and_execute(&task_fixture, "execute-task-version-mode").await;
+    sqlx::query("UPDATE task SET version = version + 1, updated_at = ? WHERE id = ?")
+        .bind(now_rfc3339())
+        .bind(&task_fixture.task_id)
+        .execute(task_fixture.db.pool())
+        .await
+        .unwrap();
+    let current_task_version: i64 = sqlx::query_scalar("SELECT version FROM task WHERE id = ?")
+        .bind(&task_fixture.task_id)
+        .fetch_one(task_fixture.db.pool())
+        .await
+        .unwrap();
+    let error = task_fixture
+        .service
+        .execute_plan(
+            &task_fixture.task_id,
+            &seeded.artifact_id,
+            &task_fixture.user_id,
+            services::MaterializeInput {
+                expected_task_version: current_task_version,
+                expected_coordination_version: coordination_version,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-task-version".to_owned(),
+            },
+        )
+        .await
+        .expect_err("changed Task version cannot reuse a plan");
+    assert!(error
+        .to_string()
+        .contains("coordination.authorization_stale"));
+
+    let policy_fixture = fixture("execute-policy").await;
+    let seeded = seed_coordination_plan(
+        &policy_fixture,
+        "execute-policy",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    services::review_range::ReviewPolicyService::new(
+        Arc::clone(&policy_fixture.db),
+        std::path::PathBuf::from("/tmp"),
+    )
+    .set(
+        &policy_fixture.user_id,
+        &policy_fixture.task_id,
+        None,
+        db::ReviewPolicyDocument {
+            schema_version: 1,
+            risk_class: db::ReviewRiskClass::R0,
+            coverage_required: false,
+            trigger_mode: db::ReviewTriggerMode::Manual,
+            reviewer_role: "reviewer".to_owned(),
+            required_reviewers: 1,
+            require_human: false,
+            size_threshold: db::ReviewSizeThreshold {
+                changed_lines: 800,
+                changed_files: 25,
+            },
+            coordinator_may_request: false,
+            max_checkpoints_per_repo: 12,
+        },
+    )
+    .await
+    .expect("record a new current review policy without changing the historical plan");
+    let (task_version, coordination_version) =
+        switch_to_prepare_and_execute(&policy_fixture, "execute-policy-mode").await;
+    let error = policy_fixture
+        .service
+        .execute_plan(
+            &policy_fixture.task_id,
+            &seeded.artifact_id,
+            &policy_fixture.user_id,
+            services::MaterializeInput {
+                expected_task_version: task_version,
+                expected_coordination_version: coordination_version,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-policy".to_owned(),
+            },
+        )
+        .await
+        .expect_err("changed review policy cannot reuse a plan");
+    assert!(
+        error
+            .to_string()
+            .contains("coordination.plan_authorization_incompatible"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn execute_plan_rejects_pending_scope_replan_decision_before_approval() {
+    let fixture = fixture("execute-scope-replan").await;
+    let now = now_rfc3339();
+    let replan_id = new_uuid_v4();
+    let context = serde_json::json!({
+        "coordinator_replan_id": replan_id,
+        "replan_original_scope": {
+            "objective_digest": "a".repeat(64),
+            "current_objective_digest": "a".repeat(64),
+            "original_envelope": {},
+            "team_roles": [],
+            "team_actors": [],
+            "existing_work_units": 0,
+            "original_work_unit_scopes": [],
+            "repository_set_revision": 0,
+            "repository_set_digest": null,
+            "current_repository_set_revision": 0,
+            "current_repository_set_digest": null,
+            "repo_id": null,
+            "current_repo_id": null
+        }
+    })
+    .to_string();
+    let seeded = seed_coordination_plan_with_context(
+        &fixture,
+        "execute-scope-replan",
+        db::TaskCoordinationPlanState::Proposed,
+        2,
+        Some(context),
+    )
+    .await;
+    db::TaskCoordinatorReplanRepo::create_coordinator_replan(
+        &*fixture.db,
+        db::CreateCoordinatorReplan {
+            id: replan_id.clone(),
+            task_id: fixture.task_id.clone(),
+            authorization_version: 2,
+            source_request_id: seeded.request_id.clone(),
+            producer_execution_id: seeded.execution_id.clone(),
+            reason: "scope change requires exact Human approval".to_owned(),
+            evidence_links_json: "[]".to_owned(),
+            created_at: now.clone(),
+        },
+    )
+    .await
+    .expect("scope replan creates");
+    db::TaskCoordinatorReplanRepo::transition_coordinator_replan(
+        &*fixture.db,
+        db::TransitionCoordinatorReplan {
+            id: replan_id.clone(),
+            expected_version: 1,
+            to_state: db::CoordinatorReplanState::Planning,
+            plan_request_id: None,
+            classification: None,
+            classification_facts_json: None,
+            human_decision_id: None,
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("replan enters planning");
+    let decision_id = new_uuid_v4();
+    let resume_binding = serde_json::json!({
+        "request_id": seeded.request_id,
+        "request_kind": "work_unit_plan",
+        "authorization_version": 2,
+        "source_subject": {
+            "coordinator_replan_id": replan_id,
+            "plan_request_id": seeded.request_id,
+            "plan_artifact_id": seeded.artifact_id,
+            "plan_digest": seeded.digest,
+        }
+    });
+    db::HumanDecisionRepo::create_human_decision_request(
+        &*fixture.db,
+        db::CreateHumanDecisionRequest {
+            id: decision_id.clone(),
+            task_id: fixture.task_id.clone(),
+            source_kind: db::HumanDecisionSourceKind::CoordinatorReplan,
+            source_id: replan_id.clone(),
+            raised_by_execution_id: Some(seeded.execution_id.clone()),
+            authorization_version: Some(2),
+            question: "Approve the exact scope/authority replan?".to_owned(),
+            options_json: serde_json::json!([
+                {"id":"approve_replan","label":"Approve","description":"Approve exact plan","consequence":"Materialize exact plan","authority_effect":"scope"},
+                {"id":"reject","label":"Reject","description":"Reject plan","consequence":"Do not materialize plan","authority_effect":"none"}
+            ])
+            .to_string(),
+            recommended_option_id: None,
+            recommendation_rationale: None,
+            evidence_links_json: serde_json::json!([
+                {"kind":"artifact","id":seeded.artifact_id,"digest":seeded.digest}
+            ])
+            .to_string(),
+            max_authority_effect: db::AuthorityEffect::Scope,
+            resume_binding_json: resume_binding.to_string(),
+            created_at: now.clone(),
+        },
+        None,
+    )
+    .await
+    .expect("pending exact Human decision opens");
+    db::TaskCoordinatorReplanRepo::transition_coordinator_replan(
+        &*fixture.db,
+        db::TransitionCoordinatorReplan {
+            id: replan_id.clone(),
+            expected_version: 2,
+            to_state: db::CoordinatorReplanState::AwaitingHuman,
+            plan_request_id: Some(seeded.request_id.clone()),
+            classification: Some(db::CoordinatorReplanClassification::ScopeOrAuthorityChange),
+            classification_facts_json: Some(r#"{"scope_changed":true}"#.to_owned()),
+            human_decision_id: Some(decision_id.clone()),
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("replan waits on its exact Human decision");
+    let (task_version, coordination_version) =
+        switch_to_prepare_and_execute(&fixture, "execute-scope-replan-mode").await;
+    let error = fixture
+        .service
+        .execute_plan(
+            &fixture.task_id,
+            &seeded.artifact_id,
+            &fixture.user_id,
+            services::MaterializeInput {
+                expected_task_version: task_version,
+                expected_coordination_version: coordination_version,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-scope-replan".to_owned(),
+            },
+        )
+        .await
+        .expect_err("generic execute must not decide a pending scope replan");
+    assert!(
+        !error.to_string().is_empty(),
+        "rejection must be typed and inspectable"
+    );
+    let plan: (String, i64) =
+        sqlx::query_as("SELECT state, version FROM task_coordination_plan WHERE artifact_id = ?")
+            .bind(&seeded.artifact_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(plan, ("proposed".to_owned(), 1));
+    let request_state: String =
+        sqlx::query_scalar("SELECT state FROM task_coordination_request WHERE id = ?")
+            .bind(&seeded.request_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(request_state, "awaiting_approval");
+    let replan: (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT state, human_decision_id, version FROM task_coordinator_replan WHERE id = ?",
+    )
+    .bind(&replan_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        replan,
+        ("awaiting_human".to_owned(), Some(decision_id.clone()), 3)
+    );
+    let decision_state: String =
+        sqlx::query_scalar("SELECT state FROM human_decision_request WHERE id = ?")
+            .bind(&decision_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(decision_state, "open");
+    let work_units: i64 = sqlx::query_scalar("SELECT count(*) FROM work_unit WHERE task_id = ?")
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(work_units, 0);
+    let materializations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_coordination_materialization WHERE task_id = ?",
+    )
+    .bind(&fixture.task_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(materializations, 0);
+}
+
+async fn set_task_ready_to_merge(db: &db::SqliteDb, task_id: &str) {
+    let now = now_rfc3339();
+    let task = db::TaskRepo::get_by_id(db, task_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let lifecycle = db::TaskLifecycleRepo::get_task_lifecycle(db, task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let event = |event_type: &str| db::CreateDomainEvent {
+        id: new_uuid_v4(),
+        event_type: event_type.to_owned(),
+        entity_type: "task".to_owned(),
+        entity_id: task_id.to_owned(),
+        actor_type: "system".to_owned(),
+        actor_id: None,
+        scope_type: "task".to_owned(),
+        scope_id: task_id.to_owned(),
+        correlation_id: new_uuid_v4(),
+        causation_id: None,
+        causation_depth: 0,
+        dedupe_key: None,
+        payload_json: "{}".to_owned(),
+        created_at: now.clone(),
+    };
+    let active = db::TaskLifecycleRepo::transition_task_lifecycle(
+        db,
+        db::TransitionTaskLifecycle {
+            id: new_uuid_v4(),
+            task_id: task_id.to_owned(),
+            expected_task_version: task.version,
+            expected_lifecycle_version: lifecycle.version,
+            expected_state: lifecycle.state,
+            to_state: db::TaskLifecycleState::Active,
+            cause_kind: "system".to_owned(),
+            cause_ref: Some("ready-to-merge-fixture".to_owned()),
+            reason_kind: None,
+            reason_ref: None,
+            gate_evaluation_id: None,
+            idempotency_key: "execute-ready-to-merge-active".to_owned(),
+            updated_at: now.clone(),
+            event: event("task.lifecycle_transitioned"),
+        },
+    )
+    .await
+    .expect("fixture Task becomes active");
+    let gate_id = new_uuid_v4();
+    sqlx::query(
+        "INSERT INTO gate (
+            id, task_id, gate_kind, scope_kind, scope_id,
+            active_policy_revision, created_at
+         ) VALUES (?, ?, 'merge_readiness', 'task', ?, NULL, ?)",
+    )
+    .bind(&gate_id)
+    .bind(task_id)
+    .bind(task_id)
+    .bind(&now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO gate_policy_revision (
+            gate_id, revision, schema_version, policy_json, policy_digest, created_at
+         ) VALUES (?, 1, 1, '{}', ?, ?)",
+    )
+    .bind(&gate_id)
+    .bind("d".repeat(64))
+    .bind(&now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE gate SET active_policy_revision = 1 WHERE id = ?")
+        .bind(&gate_id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let evaluation_id = new_uuid_v4();
+    sqlx::query(
+        "INSERT INTO gate_evaluation (
+            id, gate_id, task_id, policy_revision, outcome, input_digest,
+            result_json, evaluated_at
+         ) VALUES (?, ?, ?, 1, 'satisfied', ?, '{}', ?)",
+    )
+    .bind(&evaluation_id)
+    .bind(&gate_id)
+    .bind(task_id)
+    .bind("e".repeat(64))
+    .bind(&now)
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let task = db::TaskRepo::get_by_id(db, task_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    db::TaskLifecycleRepo::transition_task_lifecycle(
+        db,
+        db::TransitionTaskLifecycle {
+            id: new_uuid_v4(),
+            task_id: task_id.to_owned(),
+            expected_task_version: task.version,
+            expected_lifecycle_version: active.lifecycle.version,
+            expected_state: db::TaskLifecycleState::Active,
+            to_state: db::TaskLifecycleState::ReadyToMerge,
+            cause_kind: "gate_evaluation".to_owned(),
+            cause_ref: Some(evaluation_id.clone()),
+            reason_kind: Some("merge_readiness".to_owned()),
+            reason_ref: Some(evaluation_id.clone()),
+            gate_evaluation_id: Some(evaluation_id),
+            idempotency_key: "execute-ready-to-merge-ready".to_owned(),
+            updated_at: now.clone(),
+            event: event("task.lifecycle_transitioned"),
+        },
+    )
+    .await
+    .expect("fixture Task reaches ready_to_merge");
+}
+
+#[tokio::test]
+async fn execute_plan_rejects_ready_to_merge_before_approval_or_materialization() {
+    let fixture = fixture("execute-ready-to-merge").await;
+    let seeded = seed_coordination_plan(
+        &fixture,
+        "execute-ready-to-merge",
+        db::TaskCoordinationPlanState::Approved,
+        2,
+    )
+    .await;
+    let (_, coordination_version) =
+        switch_to_prepare_and_execute(&fixture, "execute-ready-to-merge-mode").await;
+    set_task_ready_to_merge(&fixture.db, &fixture.task_id).await;
+    let task = db::TaskRepo::get_by_id(&*fixture.db, &fixture.task_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = fixture
+        .service
+        .execute_plan(
+            &fixture.task_id,
+            &seeded.artifact_id,
+            &fixture.user_id,
+            services::MaterializeInput {
+                expected_task_version: task.version,
+                expected_coordination_version: coordination_version,
+                expected_plan_digest: seeded.digest.clone(),
+                expected_plan_version: seeded.plan_version,
+                expected_request_version: seeded.request_version,
+                idempotency_key: "execute-ready-to-merge".to_owned(),
+            },
+        )
+        .await
+        .expect_err("ready_to_merge is terminal for new plan execution");
+    assert!(!error.to_string().is_empty());
+    let plan: (String, i64) =
+        sqlx::query_as("SELECT state, version FROM task_coordination_plan WHERE artifact_id = ?")
+            .bind(&seeded.artifact_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(plan, ("approved".to_owned(), 1));
+    let work_units: i64 = sqlx::query_scalar("SELECT count(*) FROM work_unit WHERE task_id = ?")
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(work_units, 0);
+    let materializations: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_coordination_materialization WHERE task_id = ?",
+    )
+    .bind(&fixture.task_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(materializations, 0);
+    let bindings: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_coordination_plan_authorization_binding
+         WHERE task_id = ?",
+    )
+    .bind(&fixture.task_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(bindings, 0);
 }

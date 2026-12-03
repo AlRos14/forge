@@ -1,4 +1,5 @@
 use super::*;
+use crate::TaskCoordinationPlanAuthorizationBinding;
 use crate::{
     CoordinatorReplanClassification, CoordinatorReplanState, CreateCoordinatorReplan,
     ExternalFeedbackSetEntry, MaterializedWorkUnit, TaskCoordinationMode, TaskCoordinatorReplan,
@@ -1401,6 +1402,42 @@ fn map_task_coordination_materialization(
     })
 }
 
+fn map_task_coordination_plan_authorization_binding(
+    row: SqliteRow,
+) -> Result<TaskCoordinationPlanAuthorizationBinding> {
+    let actor_kind: String = row.try_get("coordinator_actor_kind")?;
+    let actor_id: String = row.try_get("coordinator_actor_id")?;
+    let coordinator_actor = match actor_kind.as_str() {
+        "human" => ActorRef::Human(actor_id),
+        "agent" => ActorRef::Agent(actor_id),
+        _ => {
+            return Err(DbError::Check(
+                "plan authorization binding coordinator kind is invalid".to_owned(),
+            ))
+        }
+    };
+    Ok(TaskCoordinationPlanAuthorizationBinding {
+        id: row.try_get("id")?,
+        task_id: row.try_get("task_id")?,
+        plan_artifact_id: row.try_get("plan_artifact_id")?,
+        plan_request_id: row.try_get("plan_request_id")?,
+        plan_digest: row.try_get("plan_digest")?,
+        plan_authorization_version: row.try_get("plan_authorization_version")?,
+        plan_version: row.try_get("plan_version")?,
+        task_version: row.try_get("task_version")?,
+        authorization_version: row.try_get("authorization_version")?,
+        team_digest: row.try_get("team_digest")?,
+        envelope_digest: row.try_get("envelope_digest")?,
+        coordinator_task_role_id: row.try_get("coordinator_task_role_id")?,
+        coordinator_actor,
+        request_execution_id: row.try_get("request_execution_id")?,
+        bound_by: row.try_get("bound_by")?,
+        idempotency_key: row.try_get("idempotency_key")?,
+        request_digest: row.try_get("request_digest")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
 fn map_quality_request(row: SqliteRow) -> Result<TaskQualityRequest> {
     let actor_kind: Option<String> = row.try_get("target_actor_kind")?;
     let actor_id: Option<String> = row.try_get("target_actor_id")?;
@@ -2447,10 +2484,15 @@ impl TaskCoordinationRepo for SqliteDb {
             .map(map_task_coordination_plan)
             .transpose()?
             .ok_or(DbError::NotFound)?;
+        let plan_authorization_bound =
+            input.authorization_binding.as_ref().is_some_and(|binding| {
+                binding.plan_authorization_version == plan.authorization_version
+            });
         if plan.task_id != input.task_id
             || plan.request_id != input.request_id
             || plan.plan_digest != input.plan_digest
-            || plan.authorization_version != input.authorization_version
+            || (plan.authorization_version != input.authorization_version
+                && !plan_authorization_bound)
             || plan.version != input.expected_plan_version
             || plan.state != TaskCoordinationPlanState::Approved
         {
@@ -2465,7 +2507,7 @@ impl TaskCoordinationRepo for SqliteDb {
             .ok_or(DbError::NotFound)?;
         if request.task_id != input.task_id
             || request.version != input.expected_request_version
-            || request.authorization_version != input.authorization_version
+            || request.authorization_version != plan.authorization_version
             || request.plan_artifact_id.as_deref() != Some(input.plan_artifact_id.as_str())
             || request.state == TaskCoordinationRequestState::Cancelled
         {
@@ -2602,13 +2644,161 @@ impl TaskCoordinationRepo for SqliteDb {
         {
             return Err(DbError::VersionConflict);
         }
+        if input.standalone_execution {
+            let batch_owned: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM project_plan_batch_coordination_authorization
+                 WHERE task_id = ? AND authorization_version = ?)",
+            )
+            .bind(&input.task_id)
+            .bind(coordination.authorization_version)
+            .fetch_one(&mut *tx)
+            .await?;
+            if batch_owned {
+                return Err(DbError::VersionConflict);
+            }
+        }
+        if let Some(binding) = input.authorization_binding.as_ref() {
+            let coordinator_task_role_id = coordination
+                .coordinator_task_role_id
+                .as_deref()
+                .ok_or(DbError::VersionConflict)?;
+            let coordinator_actor = coordination
+                .coordinator_actor
+                .as_ref()
+                .ok_or(DbError::VersionConflict)?;
+            if binding.task_id != input.task_id
+                || binding.plan_artifact_id != input.plan_artifact_id
+                || binding.plan_request_id != plan.request_id
+                || binding.plan_digest != plan.plan_digest
+                || binding.bound_by != input.created_by
+                || binding.plan_authorization_version != plan.authorization_version
+                || binding.plan_authorization_version == coordination.authorization_version
+                || binding.plan_version != plan.version
+                || binding.task_version != task_version
+                || binding.authorization_version != coordination.authorization_version
+                || binding.team_digest != coordination.team_digest
+                || binding.envelope_digest != coordination.envelope_digest
+                || binding.request_execution_id
+                    != request.execution_id.as_deref().unwrap_or_default()
+                || binding.coordinator_task_role_id != coordinator_task_role_id
+                || &binding.coordinator_actor != coordinator_actor
+                || request.mode == crate::TaskCoordinationMode::Manual
+            {
+                return Err(DbError::VersionConflict);
+            }
+            let proof: Option<(String, String, String, String)> = sqlx::query_as(
+                "SELECT execution.actor_kind, execution.actor_id,
+                        authority.task_role_id, authority.actor_kind
+                 FROM execution
+                 JOIN execution_task_role_authority authority
+                   ON authority.execution_id = execution.id
+                 WHERE execution.id = ? AND execution.task_id = ?
+                   AND execution.status = 'completed'
+                   AND execution.actor_kind = ? AND execution.actor_id = ?
+                   AND authority.actor_kind = ? AND authority.actor_id = ?
+                   AND authority.task_role_id = ?
+                   AND EXISTS (
+                       SELECT 1 FROM json_each(authority.capabilities_json)
+                       WHERE json_each.value = 'orchestration'
+                   )",
+            )
+            .bind(&binding.request_execution_id)
+            .bind(&input.task_id)
+            .bind(coordinator_actor.kind().to_string())
+            .bind(coordinator_actor.id())
+            .bind(coordinator_actor.kind().to_string())
+            .bind(coordinator_actor.id())
+            .bind(coordinator_task_role_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if proof.is_none() {
+                return Err(DbError::VersionConflict);
+            }
+            let existing_binding = sqlx::query(
+                "SELECT * FROM task_coordination_plan_authorization_binding
+                 WHERE plan_artifact_id = ? AND authorization_version = ?",
+            )
+            .bind(&input.plan_artifact_id)
+            .bind(coordination.authorization_version)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(map_task_coordination_plan_authorization_binding)
+            .transpose()?;
+            if let Some(existing) = existing_binding {
+                if existing.plan_request_id != binding.plan_request_id
+                    || existing.plan_digest != binding.plan_digest
+                    || existing.plan_authorization_version != binding.plan_authorization_version
+                    || existing.plan_version != binding.plan_version
+                    || existing.task_version != binding.task_version
+                    || existing.request_execution_id != binding.request_execution_id
+                    || existing.request_digest != binding.request_digest
+                {
+                    return Err(DbError::IdempotencyConflict);
+                }
+            } else {
+                let existing_key: Option<(String, String)> = sqlx::query_as(
+                    "SELECT plan_artifact_id, request_digest
+                     FROM task_coordination_plan_authorization_binding
+                     WHERE task_id = ? AND idempotency_key = ?",
+                )
+                .bind(&input.task_id)
+                .bind(&binding.idempotency_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((existing_plan, existing_digest)) = existing_key {
+                    if existing_plan != binding.plan_artifact_id
+                        || existing_digest != binding.request_digest
+                    {
+                        return Err(DbError::IdempotencyConflict);
+                    }
+                } else {
+                    let (actor_kind, actor_id) =
+                        coordination_actor_columns(Some(&binding.coordinator_actor));
+                    sqlx::query(
+                        "INSERT INTO task_coordination_plan_authorization_binding (
+                            id, task_id, plan_artifact_id, plan_request_id, plan_digest,
+                            plan_authorization_version, plan_version, task_version,
+                            authorization_version, team_digest, envelope_digest,
+                            coordinator_task_role_id, coordinator_actor_kind,
+                            coordinator_actor_id, request_execution_id, bound_by,
+                            idempotency_key, request_digest, created_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&binding.id)
+                    .bind(&input.task_id)
+                    .bind(&input.plan_artifact_id)
+                    .bind(&binding.plan_request_id)
+                    .bind(&binding.plan_digest)
+                    .bind(binding.plan_authorization_version)
+                    .bind(binding.plan_version)
+                    .bind(binding.task_version)
+                    .bind(binding.authorization_version)
+                    .bind(&binding.team_digest)
+                    .bind(&binding.envelope_digest)
+                    .bind(&binding.coordinator_task_role_id)
+                    .bind(actor_kind)
+                    .bind(actor_id)
+                    .bind(&binding.request_execution_id)
+                    .bind(&binding.bound_by)
+                    .bind(&binding.idempotency_key)
+                    .bind(&binding.request_digest)
+                    .bind(&binding.created_at)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(check_error)?;
+                }
+            }
+        }
         let lifecycle_state: Option<String> =
             sqlx::query_scalar("SELECT state FROM task_lifecycle WHERE task_id = ?")
                 .bind(&input.task_id)
                 .fetch_optional(&mut *tx)
                 .await?;
         let lifecycle_state = lifecycle_state.ok_or(DbError::NotFound)?;
-        if matches!(lifecycle_state.as_str(), "cancelled" | "done" | "merging") {
+        if matches!(
+            lifecycle_state.as_str(),
+            "cancelled" | "done" | "merging" | "ready_to_merge"
+        ) {
             return Err(DbError::InvalidTransition);
         }
         let dispatch_state: Option<String> =
@@ -2950,6 +3140,23 @@ impl TaskCoordinationRepo for SqliteDb {
         .and_then(map_task_coordination_materialization)?;
         tx.commit().await?;
         Ok(receipt)
+    }
+
+    async fn get_task_coordination_plan_authorization_binding(
+        &self,
+        plan_artifact_id: &str,
+        authorization_version: i64,
+    ) -> Result<Option<TaskCoordinationPlanAuthorizationBinding>> {
+        sqlx::query(
+            "SELECT * FROM task_coordination_plan_authorization_binding
+             WHERE plan_artifact_id = ? AND authorization_version = ?",
+        )
+        .bind(plan_artifact_id)
+        .bind(authorization_version)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(map_task_coordination_plan_authorization_binding)
+        .transpose()
     }
 
     async fn get_task_coordination_materialization(

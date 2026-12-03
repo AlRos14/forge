@@ -513,6 +513,8 @@ async fn multirepo_lifecycle_plan_materialization_is_atomic_scopes_and_pins_work
         expected_repository_set_digest: repository_set.digest.clone(),
         repository_set_revision_change: None,
         coordinator_replan_decision: None,
+        standalone_execution: false,
+        authorization_binding: None,
         work_units: vec![
             db::MaterializedWorkUnit {
                 id: pending_parent_work_unit_id.clone(),
@@ -757,6 +759,8 @@ async fn multirepo_lifecycle_plan_materialization_is_atomic_scopes_and_pins_work
             expected_repository_set_digest: repository_set.digest.clone(),
             repository_set_revision_change: None,
             coordinator_replan_decision: None,
+            standalone_execution: false,
+            authorization_binding: None,
             work_units: vec![],
             receipt_digest: hex::encode(sha2::Sha256::digest(b"other")),
             created_by: owner_id.clone(),
@@ -1309,6 +1313,8 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
                 base_repository_set_digest: current.digest.clone(),
                 base_repo_id: Some(primary_repo_id.clone()),
             }),
+            standalone_execution: false,
+            authorization_binding: None,
             work_units: vec![db::MaterializedWorkUnit {
                 id: work_unit_id.clone(),
                 key: "new-work".to_owned(),

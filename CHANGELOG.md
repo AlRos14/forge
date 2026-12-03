@@ -8,6 +8,24 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+### Added
+
+- Add `POST /api/v1/tasks/{id}/coordination/plans/{artifact_id}/execute` for an
+  explicit current Human approval-and-execution action. It approves a proposed
+  plan or reuses an already approved one, materializes and requests normal
+  dispatch with an exact idempotent receipt, and never reruns a harness planner.
+  An already approved plan remains reusable after a compatible authorization
+  change, including `proposal` to `prepare_and_execute`, when the Task version, team,
+  envelope, coordinator identity (proved from the request's coordinator
+  Execution authority), and review policy are unchanged. The immutable plan
+  Artifact, original authorization version, request identity, instructions, and
+  digest stay original; a new V188 ledger records the explicit Human binding to
+  the current authorization in the same `BEGIN IMMEDIATE` transaction as
+  materialization. Revoked, stale, manual, or otherwise incompatible
+  changes and authorization races fail closed. The existing approve and
+  materialize routes remain separate operations; approval does not rebind or
+  execute a plan, and materialization still requires its original authorization.
+
 ### Changed
 
 - **Breaking:** new repository Tasks use commit-range reviews by default. When
@@ -21,6 +39,11 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Generic Task execution no longer consumes Project-batch grants or approves
+  scope-changing replans awaiting their exact Human decision. Ready-to-merge
+  Tasks reject new plan materialization. Receipt replay remains scoped to its
+  exact Task, and Project teardown removes coordination receipts under its
+  deletion guard.
 - Guided Task flow no longer treats cancelled WorkUnit history as completed
   execution or a pending review of the current plan. Cancelled records remain
   available in history, and current correction reviews remain visible.

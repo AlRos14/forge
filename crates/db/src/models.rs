@@ -3489,11 +3489,62 @@ pub struct MaterializeTaskCoordinationPlanInput {
     pub expected_repository_set_digest: Option<String>,
     pub repository_set_revision_change: Option<CreateTaskRepositorySetRevision>,
     pub coordinator_replan_decision: Option<CoordinatorReplanDecisionProof>,
+    /// Present only for the explicit execute action. The source plan keeps its
+    /// original authorization version; this binding proves that one exact
+    /// compatible authorization change still protects the same task, team,
+    /// envelope, coordinator, and review policy.
+    pub authorization_binding: Option<PlanAuthorizationBindingInput>,
+    /// The explicit Task execute action cannot consume a Project-batch grant.
+    pub standalone_execution: bool,
     pub work_units: Vec<MaterializedWorkUnit>,
     pub receipt_digest: String,
     pub created_by: String,
     pub created_at: String,
     pub events: Vec<CreateDomainEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanAuthorizationBindingInput {
+    pub id: String,
+    pub task_id: String,
+    pub plan_artifact_id: String,
+    pub plan_request_id: String,
+    pub plan_digest: String,
+    pub plan_authorization_version: i64,
+    pub plan_version: i64,
+    pub task_version: i64,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub coordinator_task_role_id: String,
+    pub coordinator_actor: ActorRef,
+    pub request_execution_id: String,
+    pub bound_by: String,
+    pub idempotency_key: String,
+    pub request_digest: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCoordinationPlanAuthorizationBinding {
+    pub id: String,
+    pub task_id: String,
+    pub plan_artifact_id: String,
+    pub plan_request_id: String,
+    pub plan_digest: String,
+    pub plan_authorization_version: i64,
+    pub plan_version: i64,
+    pub task_version: i64,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub coordinator_task_role_id: String,
+    pub coordinator_actor: ActorRef,
+    pub request_execution_id: String,
+    pub bound_by: String,
+    pub idempotency_key: String,
+    pub request_digest: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -481,6 +481,7 @@ function invalidateTaskCoordinationQueries(
   void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
+  void queryClient.invalidateQueries({ queryKey: qk.executions(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.lifecycleTransitions(taskId) })
 }
 
@@ -573,6 +574,36 @@ export function useMaterializeTaskCoordinationPlan() {
         { method: 'POST', body: JSON.stringify(body) },
       ),
     onSuccess: (result) => invalidateTaskCoordinationQueries(queryClient, result.plan.task_id),
+  })
+}
+
+export function useExecuteTaskCoordinationPlan() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      taskId,
+      artifactId,
+      body,
+    }: {
+      taskId: string
+      artifactId: string
+      body: MaterializeTaskCoordinationPlanRequest
+    }) =>
+      apiFetch<MaterializeTaskCoordinationPlanResponse>(
+        `/tasks/${taskId}/coordination/plans/${artifactId}/execute`,
+        { method: 'POST', body: JSON.stringify(body) },
+      ),
+    onSuccess: (result) => {
+      queryClient.setQueryData(
+        qk.taskCoordinationPlan(result.plan.task_id, result.plan.artifact_id),
+        result.plan,
+      )
+      queryClient.setQueryData(
+        qk.taskCoordinationRequest(result.request.task_id, result.request.id),
+        result.request,
+      )
+      invalidateTaskCoordinationQueries(queryClient, result.plan.task_id)
+    },
   })
 }
 

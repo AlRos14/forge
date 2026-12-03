@@ -10,6 +10,7 @@ import type {
   WorkUnitResponse,
 } from '@/types/generated'
 import {
+  derivePlanExecutionAction,
   dispatchStateLabel,
   deriveCoordinationNextAction,
   isTurnBudgetExhausted,
@@ -94,6 +95,12 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   const done = task.lifecycle.state === 'done'
   const plan = coordination.latest_plan
   const request = coordination.latest_request
+  const planExecutionAction = derivePlanExecutionAction(
+    coordination,
+    plan,
+    workUnits,
+    input.workUnitsState,
+  )
   const reviewAutomationIntents = input.reviewAutomationIntents ?? []
   const reviewFindings = deriveReviewFindingsProjection({
     overview: coordination,
@@ -169,32 +176,52 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
         ? `${plural(currentUnits.length, 'WorkUnit')} prepared outside automatic coordination.`
         : 'Create or edit roles and WorkUnits in Advanced work, or authorize guided preparation.',
     }
+  } else if (coordination.project_plan_batch_scope) {
+    planStage = {
+      id: 'plan',
+      title: 'Plan',
+      status: plan?.materialization ? 'done' : plan ? 'current' : 'not_started',
+      summary: plan?.materialization
+        ? 'Project batch plan materialized'
+        : plan
+          ? 'Project batch controls this plan'
+          : 'Project batch owns coordination',
+      detail:
+        'Generic Task approve, execute, and retry actions are unavailable for a batch-minted authorization. Continue through the Project batch controls.',
+    }
   } else if (plan?.materialization) {
     planStage = {
       id: 'plan',
       title: 'Plan',
       status: 'done',
-      summary: 'Plan materialized',
-      detail: `${plural(plan.materialization.work_unit_ids.length, 'WorkUnit')} created from the exact approved plan.`,
+      summary:
+        planExecutionAction === 'retry'
+          ? 'Plan materialized; execution needs a retry'
+          : 'Plan materialized',
+      detail:
+        planExecutionAction === 'retry'
+          ? `${plural(plan.materialization.work_unit_ids.length, 'WorkUnit')} exist from the exact plan. Retry execution preparation to request normal Task dispatch; existing WorkUnits are reused.`
+          : `${plural(plan.materialization.work_unit_ids.length, 'WorkUnit')} created from the exact approved plan. Normal Task dispatch decides what can start; Human-assigned work stays pending.`,
     }
   } else if (plan?.state === 'proposed') {
     planStage = {
       id: 'plan',
       title: 'Plan',
       status: 'current',
-      summary: 'Plan ready for your review',
-      detail:
-        'Inspect the exact digest, then approve or reject. No WorkUnit has been created from this plan yet.',
+      summary: paused ? 'Plan ready; waiting for resume' : 'Plan ready for your review',
+      detail: paused
+        ? 'Resume the Task before approving and executing this exact plan. No WorkUnit has been created yet.'
+        : 'Inspect the exact digest and proposed WorkUnits, then approve and execute or reject. Approval creates the WorkUnits and requests normal Task dispatch.',
     }
   } else if (plan?.state === 'approved') {
     planStage = {
       id: 'plan',
       title: 'Plan',
       status: 'current',
-      summary: paused ? 'Approved; waiting for resume' : 'Approved; materialization pending',
+      summary: paused ? 'Approved; waiting for resume' : 'Approved; execution pending',
       detail: paused
-        ? 'Forge will not create WorkUnits while the Task is paused.'
-        : 'Materialize the exact approved plan to create WorkUnits and the task launch intent.',
+        ? 'Forge will not execute the approved plan while the Task is paused.'
+        : 'Execute the exact approved plan to create its WorkUnits and request normal Task dispatch.',
     }
   } else if (reviewFindings) {
     const triaged = request?.state === 'triaged' && reviewFindings.triage !== null
@@ -268,8 +295,8 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       status: planStage.status === 'done' ? 'waiting' : 'not_started',
       summary: workUnits.length ? 'No current WorkUnit exists' : 'No WorkUnit exists',
       detail: workUnits.length
-        ? 'Cancelled WorkUnits remain in history. Prepare new work or approve and apply the current plan to continue.'
-        : 'A worker cannot start without an allocated WorkUnit and an eligible Actor.',
+        ? 'Cancelled WorkUnits remain in history. Approve and execute the current plan, or prepare a new plan, to create current work.'
+        : 'A worker cannot start without an allocated WorkUnit and an eligible Actor. Approve and execute the prepared plan to create its WorkUnits.',
     }
   } else if (paused) {
     executionStage = {
@@ -302,7 +329,7 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       title: 'Execution',
       status: 'current',
       summary: `${plural(activeUnits.length, 'open WorkUnit')} · ${completedUnits.length} complete`,
-      detail: `${dispatchStateLabel(coordination.dispatch.state)}. Exact assigned Actors and blockers are listed below.`,
+      detail: `${dispatchStateLabel(coordination.dispatch.state)}. Agent work is admitted by the normal dispatcher; Human-assigned work stays pending for its person. Exact Actors and blockers are listed below.`,
     }
   } else {
     executionStage = {
