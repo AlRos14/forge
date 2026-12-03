@@ -262,9 +262,8 @@ pub async fn resolve_pin(
 #[cfg(test)]
 pub(crate) mod test_support {
     use db::{
-        create_sqlite_pool, run_migrations, CreateProject, CreateRepo, CreateTask,
-        ProjectMemberRepo, ProjectRepo, RepoRepo, SqliteDb, TaskLifecycleState, TaskRepo, User,
-        UserRepo,
+        create_sqlite_pool, run_migrations, CreateProject, CreateRepo, ProjectMemberRepo,
+        ProjectRepo, RepoRepo, SqliteDb, User, UserRepo,
     };
 
     pub(crate) struct Seed {
@@ -363,30 +362,6 @@ pub(crate) mod test_support {
         )
         .await
         .expect("member adds");
-    }
-
-    pub(crate) async fn seed_task(db: &SqliteDb, project_id: &str, repo_id: &str) -> db::Task {
-        TaskRepo::create(
-            db,
-            CreateTask {
-                repositories: Vec::new(),
-                id: db::new_uuid_v4(),
-                project_id: project_id.to_owned(),
-                repo_id: Some(repo_id.to_owned()),
-                parent_task_id: None,
-                subtask_order: None,
-                title: "catalog task".to_owned(),
-                description: None,
-                lifecycle_state: TaskLifecycleState::Active,
-                is_automation: false,
-                priority: 0,
-                merge_config: None,
-                created_at: db::now_rfc3339(),
-                updated_at: db::now_rfc3339(),
-            },
-        )
-        .await
-        .expect("task creates")
     }
 }
 

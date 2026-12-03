@@ -984,32 +984,38 @@ async fn range_review_completion_never_persists_an_adapter_scalar_after_sha() {
 
     let owner_id = "test-account".to_owned();
     let now = now_rfc3339();
-    let policy = crate::review_range::ReviewPolicyService::new(
+    let review_policy_service = crate::review_range::ReviewPolicyService::new(
         Arc::clone(&db),
         workspace_root.path().to_path_buf(),
-    )
-    .set(
-        &owner_id,
-        &task.id,
-        None,
-        db::ReviewPolicyDocument {
-            schema_version: 1,
-            risk_class: db::ReviewRiskClass::R1,
-            coverage_required: true,
-            trigger_mode: db::ReviewTriggerMode::Manual,
-            reviewer_role: "reviewer".to_owned(),
-            required_reviewers: 1,
-            require_human: false,
-            size_threshold: db::ReviewSizeThreshold {
-                changed_lines: 800,
-                changed_files: 25,
+    );
+    let auto_policy = review_policy_service
+        .current(&task.id)
+        .await
+        .expect("current Task review policy loads")
+        .expect("fixture Task auto-pins its R1 review policy");
+    let policy = review_policy_service
+        .set(
+            &owner_id,
+            &task.id,
+            Some(auto_policy.revision),
+            db::ReviewPolicyDocument {
+                schema_version: 1,
+                risk_class: db::ReviewRiskClass::R1,
+                coverage_required: true,
+                trigger_mode: db::ReviewTriggerMode::Manual,
+                reviewer_role: "reviewer".to_owned(),
+                required_reviewers: 1,
+                require_human: false,
+                size_threshold: db::ReviewSizeThreshold {
+                    changed_lines: 800,
+                    changed_files: 25,
+                },
+                coordinator_may_request: false,
+                max_checkpoints_per_repo: 8,
             },
-            coordinator_may_request: false,
-            max_checkpoints_per_repo: 8,
-        },
-    )
-    .await
-    .expect("Range review policy pins its base");
+        )
+        .await
+        .expect("Range review policy pins its base");
     service
         .create_task_role_with_configuration(
             &task.id,
