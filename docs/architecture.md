@@ -37,6 +37,13 @@ the Project template changes. Human defaults require current Project
 membership; Agent defaults require ownership by the canonical Project owner,
 so global discovery does not create cross-account execution authority.
 
+New repository Tasks also pin commit-range review policy during creation. If
+the Project has no explicit policy, the same transaction pins a standard R1
+automatic policy to the Task without changing Project configuration. Explicit
+Project policies win;
+existing Tasks are not retrofitted. Coverage and checkpoint scheduling remain
+deterministic services, separate from reviewer judgment and Actor authority.
+
 An Execution records one Actor, Role, and Task, with an explicit WorkUnit, Workspace, and HarnessSession when applicable. Execution purpose is retired; historical purpose values remain migration evidence only. Parent Execution records lineage; it does not grant authority or imply session reuse. Execution identity and configuration snapshots are historical.
 
 Tasks have no classification or Task-level repository access mode. An Agent

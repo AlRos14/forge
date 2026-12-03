@@ -1325,15 +1325,15 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
 }
 
 #[tokio::test]
-async fn review_range_schema_adds_no_policy_or_coverage_to_existing_tasks() {
+async fn review_range_new_task_gets_policy_without_synthetic_review_coverage() {
     let db = database().await;
     let (task_id, _) = seed_task(&db).await;
-    assert!(
-        db::ReviewPolicyRepo::get_current_task_review_policy(&db, &task_id)
-            .await
-            .expect("policy lookup")
-            .is_none()
-    );
+    let policy = db::ReviewPolicyRepo::get_current_task_review_policy(&db, &task_id)
+        .await
+        .expect("policy lookup")
+        .expect("new repository Tasks automatically pin a review policy");
+    assert_eq!(policy.policy.risk_class, db::ReviewRiskClass::R1);
+    assert!(policy.policy.coverage_required);
     let rows = db::ReviewLedgerRepo::load_review_coverage_rows(
         &db,
         &task_id,

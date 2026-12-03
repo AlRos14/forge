@@ -8,6 +8,22 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** new repository Tasks use commit-range reviews by default. When
+  no Project review policy is configured, Task creation pins a
+  standard R1 automatic policy with required coverage without changing Project
+  configuration. Explicit Project policies
+  take precedence; clearing a default restores the standard fallback for future
+  repository Tasks. Existing Tasks and their evidence are preserved. The fallback
+  resolves reviewer roles from the current team defaults; coordination reports
+  missing reviewer configuration before starting a planning turn.
+
+### Fixed
+
+- Coordination plans accept free-text brief context instead of rejecting it as
+  malformed internal replan JSON. Structured replan bindings remain validated.
+
 ## [0.9.3] - 2026-12-01
 
 Commit-range reviews, per-repository review coverage and Gate v4 for opted-in

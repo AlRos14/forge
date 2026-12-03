@@ -17,10 +17,12 @@ use crate::{
     ReviewLedgerRepo, ReviewLocationAttribution, ReviewPlanCheckpoint, ReviewPolicyDocument,
     ReviewPolicyRepo, ReviewPolicyRevisionState, ReviewPolicySource, ReviewRange,
     ReviewRangeContributor, ReviewRangeReport, ReviewRangeReportRepo, ReviewResolutionOutcome,
-    ReviewReworkRound, ReviewVerdict, TaskReviewBase, TaskReviewPolicyRevision,
-    TransitionReviewCheckpoint, UpsertQueuedReviewCheckpoint, WorkUnitReviewRange,
-    WriteProjectReviewPolicy, WriteTaskReviewPolicy,
+    ReviewReworkRound, ReviewRiskClass, ReviewSizeThreshold, ReviewTriggerMode, ReviewVerdict,
+    TaskReviewBase, TaskReviewPolicyRevision, TransitionReviewCheckpoint,
+    UpsertQueuedReviewCheckpoint, WorkUnitReviewRange, WriteProjectReviewPolicy,
+    WriteTaskReviewPolicy,
 };
+use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 
 type Tx<'a> = Transaction<'a, Sqlite>;
@@ -504,8 +506,116 @@ pub(super) async fn review_schema_present(tx: &mut Tx<'_>) -> Result<bool> {
     .await?)
 }
 
-/// Copies the Project default into a Task created in this transaction. There is
-/// no later inheritance: the Task revision is the only authority afterwards.
+const BUILTIN_REVIEWER_ROLE: &str = "reviewer";
+
+/// The review policy a new repository Task receives when its Project has no
+/// configured default. It is deliberately the same document the services layer
+/// accepts for an explicit owner policy.
+fn builtin_review_policy(reviewer_role: String) -> ReviewPolicyDocument {
+    ReviewPolicyDocument {
+        schema_version: 1,
+        risk_class: ReviewRiskClass::R1,
+        coverage_required: true,
+        trigger_mode: ReviewTriggerMode::Auto,
+        reviewer_role,
+        required_reviewers: 1,
+        require_human: false,
+        size_threshold: ReviewSizeThreshold {
+            changed_lines: 800,
+            changed_files: 25,
+        },
+        coordinator_may_request: true,
+        max_checkpoints_per_repo: 12,
+    }
+}
+
+/// Same canonical bytes and SHA-256 as `services::review_range::canonical_digest`.
+fn canonical_review_policy_digest(policy: &ReviewPolicyDocument) -> Result<String> {
+    let bytes = serde_json::to_vec(policy)
+        .map_err(|error| DbError::Check(format!("review value cannot be serialized: {error}")))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+async fn task_has_writable_repository(tx: &mut Tx<'_>, task_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_repository
+             WHERE task_id = ? AND role IN ('primary', 'affected')
+         )",
+    )
+    .bind(task_id)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The canonical Project owner must be a real user with its exact owner
+/// membership. Historical ownerless Projects keep their previous behaviour
+/// because there is no Actor to attribute an automatic default to.
+async fn verified_project_owner(tx: &mut Tx<'_>, project_id: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.owner_id
+         FROM project p
+         JOIN user u ON u.id = p.owner_id
+         JOIN project_member pm
+           ON pm.project_id = p.id AND pm.user_id = p.owner_id AND pm.role = 'owner'
+         WHERE p.id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Selects the reviewer Role from the Project's saved default TaskRoles.
+/// Multiple `formal_review` Roles are valid: prefer the literal `reviewer`, then
+/// the first canonical Role name. Without a configured formal-review Role the
+/// standard `reviewer` name remains the required policy value.
+async fn default_reviewer_role(tx: &mut Tx<'_>, project_id: &str) -> Result<String> {
+    let rows = sqlx::query(
+        "SELECT role, configuration_json
+         FROM project_task_role_default_role
+         WHERE project_id = ?
+         ORDER BY role",
+    )
+    .bind(project_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut formal_review_roles = Vec::new();
+    for row in rows {
+        let role: String = row.try_get("role")?;
+        let configuration: String = row.try_get("configuration_json")?;
+        let value: serde_json::Value = serde_json::from_str(&configuration).map_err(|error| {
+            DbError::Check(format!(
+                "Project TaskRole configuration is not valid JSON: {error}"
+            ))
+        })?;
+        if value
+            .get("capabilities")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|capabilities| {
+                capabilities
+                    .iter()
+                    .any(|capability| capability.as_str() == Some("formal_review"))
+            })
+        {
+            formal_review_roles.push(role);
+        }
+    }
+    if formal_review_roles
+        .iter()
+        .any(|role| role == BUILTIN_REVIEWER_ROLE)
+    {
+        return Ok(BUILTIN_REVIEWER_ROLE.to_owned());
+    }
+    Ok(formal_review_roles
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| BUILTIN_REVIEWER_ROLE.to_owned()))
+}
+
+/// Copies the effective Project default into a Task created in this transaction.
+/// An explicit non-null Project policy is copied exactly. Otherwise, a Task with
+/// writable repository scope derives the built-in policy from the current saved
+/// team defaults; the fallback is Task-local and never mutates Project policy.
 pub(super) async fn copy_project_default_policy_in_tx(
     db: &SqliteDb,
     tx: &mut Tx<'_>,
@@ -516,20 +626,32 @@ pub(super) async fn copy_project_default_policy_in_tx(
     if !review_schema_present(tx).await? {
         return Ok(());
     }
-    let Some(default) = sqlx::query(
+    let explicit = sqlx::query(
         "SELECT * FROM project_review_policy WHERE project_id = ? AND policy_json IS NOT NULL",
     )
     .bind(project_id)
     .fetch_optional(&mut **tx)
     .await?
     .map(map_project_policy)
-    .transpose()?
-    else {
-        return Ok(());
+    .transpose()?;
+    let builtin = explicit.is_none();
+    let (policy, digest, created_by_user_id) = if let Some(default) = explicit {
+        let (Some(policy), Some(digest)) = (default.policy, default.digest) else {
+            return Err(invalid("Project review policy default is incomplete"));
+        };
+        (policy, digest, default.updated_by_user_id)
+    } else {
+        if !task_has_writable_repository(tx, task_id).await? {
+            return Ok(());
+        }
+        let Some(owner_id) = verified_project_owner(tx, project_id).await? else {
+            return Ok(());
+        };
+        let policy = builtin_review_policy(default_reviewer_role(tx, project_id).await?);
+        let digest = canonical_review_policy_digest(&policy)?;
+        (policy, digest, owner_id)
     };
-    let (Some(policy), Some(digest)) = (default.policy, default.digest) else {
-        return Err(invalid("Project review policy default is incomplete"));
-    };
+    super::task_repository::ensure_initial_current_revision_in_tx(tx, task_id).await?;
     let record = TaskReviewPolicyRevision {
         task_id: task_id.to_owned(),
         revision: 1,
@@ -537,31 +659,39 @@ pub(super) async fn copy_project_default_policy_in_tx(
         policy,
         digest,
         source: ReviewPolicySource::ProjectDefault,
-        created_by_user_id: default.updated_by_user_id,
+        created_by_user_id,
         created_at: created_at.to_owned(),
         superseded_at: None,
     };
     insert_policy_revision(tx, &record).await?;
+    let (actor_type, actor_id) = if builtin {
+        ("system".to_owned(), None)
+    } else {
+        ("human".to_owned(), Some(record.created_by_user_id.clone()))
+    };
+    let mut payload = serde_json::json!({
+        "task_id": task_id,
+        "revision": 1,
+        "risk_class": record.policy.risk_class.to_string(),
+        "coverage_required": record.policy.coverage_required,
+    });
+    if builtin {
+        payload["policy_origin"] = serde_json::json!("forge_default");
+    }
     let event = CreateDomainEvent {
         id: crate::new_uuid_v4(),
         event_type: "task.review_policy_updated".to_owned(),
         entity_type: "task".to_owned(),
         entity_id: task_id.to_owned(),
-        actor_type: "human".to_owned(),
-        actor_id: Some(record.created_by_user_id.clone()),
+        actor_type,
+        actor_id,
         scope_type: "task".to_owned(),
         scope_id: task_id.to_owned(),
         correlation_id: task_id.to_owned(),
         causation_id: None,
         causation_depth: 0,
         dedupe_key: Some(format!("task-review-policy:{task_id}:1")),
-        payload_json: serde_json::json!({
-            "task_id": task_id,
-            "revision": 1,
-            "risk_class": record.policy.risk_class.to_string(),
-            "coverage_required": record.policy.coverage_required,
-        })
-        .to_string(),
+        payload_json: payload.to_string(),
         created_at: created_at.to_owned(),
     };
     DomainEventRepo::append_event_in_tx(db, tx, &event).await?;

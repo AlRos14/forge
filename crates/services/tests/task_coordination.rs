@@ -2182,3 +2182,151 @@ async fn new_project_template_task_derives_custom_review_roles_for_batch_authori
         .as_bool()
         .unwrap_or(false));
 }
+
+#[tokio::test]
+async fn range_review_preflight_reports_missing_reviewer_before_planning() {
+    let fixture = fixture("range-review-preflight").await;
+    let task = TaskRepo::get_by_id(&*fixture.db, &fixture.task_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = now_rfc3339();
+    let repo_id = new_uuid_v4();
+    db::RepoRepo::create(
+        &*fixture.db,
+        db::CreateRepo {
+            id: repo_id.clone(),
+            project_id: task.project_id.clone(),
+            name: "review-preflight".to_owned(),
+            remote_url: String::new(),
+            local_path: None,
+            work_mode: db::WorkMode::DirectMerge,
+            default_branch: "main".to_owned(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE task SET repo_id = ? WHERE id = ?")
+        .bind(&repo_id)
+        .bind(&fixture.task_id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let policy = db::ReviewPolicyDocument {
+        schema_version: 1,
+        risk_class: db::ReviewRiskClass::R1,
+        coverage_required: true,
+        trigger_mode: db::ReviewTriggerMode::Auto,
+        reviewer_role: "packet_reviewer".to_owned(),
+        required_reviewers: 1,
+        require_human: false,
+        size_threshold: db::ReviewSizeThreshold {
+            changed_lines: 800,
+            changed_files: 25,
+        },
+        coordinator_may_request: true,
+        max_checkpoints_per_repo: 12,
+    };
+    let digest = services::review_range::ReviewPolicyService::digest(&policy).unwrap();
+    db::ReviewPolicyRepo::write_task_review_policy(
+        &*fixture.db,
+        db::WriteTaskReviewPolicy {
+            task_id: fixture.task_id.clone(),
+            expected_revision: None,
+            policy,
+            digest,
+            source: db::ReviewPolicySource::Owner,
+            created_by_user_id: fixture.user_id.clone(),
+            gate_revisions: Vec::new(),
+            initial_bases: Vec::new(),
+            events: Vec::new(),
+            created_at: now.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .unwrap();
+    assert!(overview
+        .blockers
+        .iter()
+        .any(|b| b.code == "review.checkpoint.reviewer_unavailable"));
+    assert!(!overview.can_request);
+    let error = fixture
+        .service
+        .request_turn(
+            &fixture.task_id,
+            &fixture.user_id,
+            TurnRequestInput {
+                expected_task_version: task.version,
+                expected_coordination_version: overview.coordination.authorization_version,
+                brief: CoordinationBrief {
+                    objective: "Implement scoped work".to_owned(),
+                    ..Default::default()
+                },
+                idempotency_key: "missing-range-reviewer".to_owned(),
+            },
+        )
+        .await
+        .expect_err("missing review configuration is caught before planning");
+    assert!(error
+        .to_string()
+        .contains("review.checkpoint.reviewer_unavailable"));
+    assert!(db::TaskCoordinationRepo::list_task_coordination_requests(
+        &*fixture.db,
+        &fixture.task_id,
+        10
+    )
+    .await
+    .unwrap()
+    .is_empty());
+
+    let reviewer_role = new_uuid_v4();
+    TaskRoleRepo::create_with_configuration(&*fixture.db, CreateTaskRole {
+        id: reviewer_role.clone(), task_id: fixture.task_id.clone(), role: "packet_reviewer".to_owned(),
+        coordination_mode: Some(CoordinationMode::Independent), policy_json: "{}".to_owned(),
+        created_at: now.clone(), updated_at: now.clone(),
+    }, r#"{"schema_version":1,"display_label":null,"capabilities":["formal_review"],"rework":null}"#)
+        .await.unwrap();
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .unwrap();
+    assert!(overview
+        .blockers
+        .iter()
+        .any(|b| b.code == "review.checkpoint.reviewer_unavailable"));
+    RoleMembershipRepo::add(
+        &*fixture.db,
+        CreateRoleMembership {
+            id: new_uuid_v4(),
+            task_role_id: reviewer_role,
+            actor_kind: ActorKind::Human,
+            actor_id: fixture.user_id.clone(),
+            status: db::RoleMembershipStatus::Active,
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .unwrap();
+    assert!(!overview
+        .blockers
+        .iter()
+        .any(|b| b.code == "review.checkpoint.reviewer_unavailable"));
+    assert!(overview
+        .blockers
+        .iter()
+        .any(|b| b.code == "coordination.authorization_stale"));
+}

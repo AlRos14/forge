@@ -88,6 +88,19 @@ impl ReviewScheduler {
         self
     }
 
+    /// Planning preflight only. Actual checkpoint admission rechecks current
+    /// membership and independence against the frozen range contributors.
+    pub(crate) async fn reviewer_configuration_available(
+        &self,
+        task_id: &str,
+        policy: &ReviewPolicyDocument,
+    ) -> Result<bool> {
+        Ok(self
+            .reviewer_assignment(task_id, "", policy, &[])
+            .await?
+            .is_ok())
+    }
+
     /// Reconcile only events that can change review coverage or its triggers.
     pub async fn process_domain_event(&self, event: &DomainEvent) -> Result<usize> {
         if event.scope_type != "task" || !self.is_review_trigger(event).await? {

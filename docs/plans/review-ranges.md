@@ -141,6 +141,10 @@ Reglas:
 > **DECISIÓN HUMANA DR2 — defecto.** Recomendado: opt-in por Project (sin valor
 > por defecto, nada cambia). Alternativa: R1 para Tasks nuevas con repo
 > (cambio de comportamiento que iría en CHANGELOG como **Changed, breaking**).
+> Actualización autorizada el 2026-12-02: se adopta R1 automático para Tasks
+> nuevas con repo. La creación deriva la política estándar si falta un default
+> explícito y la fija en la Task; no modifica la configuración del Project ni
+> Tasks históricas. Véase Unreleased.
 >
 > **DECISIÓN HUMANA DR3 — R0.** Recomendado: sin cobertura obligatoria; el merge
 > Human es la aceptación. Esto relaja la frase “every line in a pull request

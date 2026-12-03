@@ -48,8 +48,11 @@ fn parse_replan_context(
     let Some(context) = brief.context.as_deref() else {
         return Ok(None);
     };
-    let value: Value = serde_json::from_str(context)
-        .map_err(|_| invalid_plan("stored coordination context is invalid JSON"))?;
+    // Public briefs accept free-text context. Only structured replan context
+    // carries the internal binding fields checked below.
+    let Ok(value) = serde_json::from_str::<Value>(context) else {
+        return Ok(None);
+    };
     let Some(id) = value.get("coordinator_replan_id").and_then(Value::as_str) else {
         return Ok(None);
     };
@@ -1213,9 +1216,31 @@ impl TaskCoordinationService {
 #[cfg(test)]
 mod tests {
     use super::{
-        validate_exact_replan_decision, ExactReplanDecisionBinding, TaskCoordinationRequestKind,
+        parse_replan_context, validate_exact_replan_decision, CoordinationBrief,
+        ExactReplanDecisionBinding, TaskCoordinationRequestKind,
     };
     use crate::human_decision_service::ResumeBinding;
+
+    #[test]
+    fn free_text_coordination_context_is_not_a_replan() {
+        let brief = CoordinationBrief {
+            objective: "Implementación de FP-003".to_owned(),
+            context: Some("Usar revisiones por rangos, sin iniciar implementación.".to_owned()),
+            ..Default::default()
+        };
+        assert!(parse_replan_context(&brief)
+            .expect("free text is valid")
+            .is_none());
+    }
+
+    #[test]
+    fn structured_replan_context_still_requires_its_original_scope() {
+        let brief = CoordinationBrief {
+            context: Some(r#"{"coordinator_replan_id":"replan-1"}"#.to_owned()),
+            ..Default::default()
+        };
+        assert!(parse_replan_context(&brief).is_err());
+    }
 
     fn expected_binding<'a>(
         replan_id: &'a str,

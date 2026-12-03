@@ -123,12 +123,37 @@ negative report.
 
 ## Commit-range review and coverage
 
-An optional, versioned Task review policy adds a repository-level review
-cursor. A Project may store a default policy; Forge copies that value when it
-creates a Task, so later Project changes do not change existing Tasks. The
-Task policy is the authority for its coverage requirement, trigger mode,
-reviewer role, quorum and checkpoint limit. No policy preserves the existing
-review behavior. R0 does not require coverage; R1 and R2 do.
+New repository Tasks use commit-range review automatically. If the Project has
+no configured review policy, Task creation derives a standard policy: R1,
+automatic triggers, required coverage, one reviewer, and size thresholds of
+800 changed lines or 25 files. The policy is pinned to the new Task without
+changing Project configuration. An explicit Project policy takes precedence;
+clearing it returns future repository Tasks to the standard fallback. Repo-less
+Tasks do not derive a fallback, but still copy any explicit Project policy.
+Existing Tasks are never retrofitted.
+
+The `project_default` Task source denotes the effective Project default,
+including the standard fallback. Fallback creation records a system domain
+event with `policy_origin: forge_default`; it does not claim that a Human set
+Project policy. Historical ownerless Projects retain their previous behavior:
+automatic fallback requires a canonical owner and exact owner membership.
+
+The Task policy is the authority for its coverage requirement, trigger mode,
+reviewer role, quorum and checkpoint limit. Saved team defaults select a unique
+formal reviewer role, preferring `reviewer` and otherwise the first canonical
+formal-review role when several exist. This selection runs for each new Task
+using the fallback; later team changes never rewrite existing Task policies.
+Without a saved formal reviewer role, the required role is `reviewer`.
+Coordination preflight reports a missing capability or unavailable/ambiguous
+reviewer assignment before starting the coordinator. It does not manufacture
+membership or drop required coverage. Checkpoint admission still revalidates
+independence against the actual contributors.
+
+R0 does not require coverage; R1 and R2 do. Risk controls review timing, not
+whether repository changes are represented as commit ranges. Critical packet
+work calls for intermediate checkpoints as well as final coverage. Historical
+Tasks without a policy retain result review until an owner/admin explicitly
+sets a Task policy.
 
 The first successful Task integration pins the repository review base from its
 `target_before_sha`. A checkpoint freezes a range from that base or the covered

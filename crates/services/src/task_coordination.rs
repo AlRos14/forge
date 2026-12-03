@@ -1089,6 +1089,7 @@ impl TaskCoordinationService {
                         | "coordination.coordinator_not_member"
                         | "coordination.coordinator_capability_missing"
                         | "coordination.authorization_revoked"
+                        | "review.checkpoint.reviewer_unavailable"
                 )
             })
             && coordination.turn_count < coordination.max_turns;
@@ -1554,6 +1555,15 @@ impl TaskCoordinationService {
             return Err(coordination_error(
                 "coordination.human_turn_unsupported",
                 "a Human coordinator edits the plan manually; an automatic turn requires an Agent",
+            ));
+        }
+        if let Some(blocker) = self
+            .range_review_configuration_blocker(&task, &team)
+            .await?
+        {
+            return Err(coordination_error(
+                "review.checkpoint.reviewer_unavailable",
+                blocker.message,
             ));
         }
         let lifecycle = TaskLifecycleRepo::get_task_lifecycle(&*self.db, &task.id)
@@ -3884,7 +3894,7 @@ Task context: {context}"#,
                     serde_json::to_string(&policy.digest).unwrap_or_default()
                 ),
                 format!(
-                    "Task review policy {} ({:?}, coverage_required={}). Forge schedules reviews over exact integrated commit ranges per repository; WorkUnits are not reviewed one by one. Do not create repository `formal_review` WorkUnits or `review_subject_key` entries for integrated work. In R2, add `review_checkpoints` after integrated WorkUnits that other WorkUnits depend on. Each checkpoint has a unique slug key, 1–32 `after_work_unit_keys`, optional writable `repository_ids` (empty means all repositories those WorkUnits write), and a 1–1024 byte reason. Include `review_policy_digest` exactly as the current policy digest. A result review remains valid only for a non-repository deliverable. Coverage and merge readiness remain Rust/SQLite decisions.",
+                    "Task review policy {} ({:?}, coverage_required={}). Forge schedules reviews over exact integrated commit ranges per repository; WorkUnits are not reviewed one by one. Do not create repository `formal_review` WorkUnits or `review_subject_key` entries for integrated work. Review risk controls checkpoint timing, not the range-review mechanism. In R2, add `review_checkpoints` after integrated WorkUnits that other WorkUnits depend on. If the objective or its authoritative packet declares critical risk (for example identity, authorization or security boundaries), also plan intermediate checkpoints under an R1 default; an R1 policy permits additional checkpoints. Never treat a generic R1 default as permission to defer all critical-work review to the end. Each checkpoint has a unique slug key, 1–32 `after_work_unit_keys`, optional writable `repository_ids` (empty means all repositories those WorkUnits write), and a 1–1024 byte reason. Include `review_policy_digest` exactly as the current policy digest. A result review remains valid only for a non-repository deliverable. Coverage and merge readiness remain Rust/SQLite decisions.",
                     policy.digest,
                     policy.policy.risk_class,
                     policy.policy.coverage_required
@@ -5248,9 +5258,49 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         }))
     }
 
+    async fn range_review_configuration_blocker(
+        &self,
+        task: &Task,
+        team: &[TeamRoleView],
+    ) -> Result<Option<CoordinationBlocker>> {
+        if task.repo_id.is_none() {
+            return Ok(None);
+        }
+        let Some(policy) =
+            db::ReviewPolicyRepo::get_current_task_review_policy(&*self.db, &task.id).await?
+        else {
+            return Ok(None);
+        };
+        if !policy.policy.coverage_required {
+            return Ok(None);
+        }
+        let scheduler = crate::review_range::ReviewScheduler::new(
+            Arc::clone(&self.db),
+            self.workspace_root.clone(),
+        );
+        if scheduler
+            .reviewer_configuration_available(&task.id, &policy.policy)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(CoordinationBlocker {
+            code: "review.checkpoint.reviewer_unavailable".to_owned(),
+            message: format!(
+                "configure Task reviewer role '{}' with formal_review capability and one eligible member before requesting a coordination plan",
+                policy.policy.reviewer_role
+            ),
+            task_role_id: team
+                .iter()
+                .find(|role| role.role == policy.policy.reviewer_role)
+                .map(|role| role.id.clone()),
+            actor_ref: None,
+        }))
+    }
+
     async fn coordination_blockers(
         &self,
-        _task: &Task,
+        task: &Task,
         coordination: &TaskCoordination,
         team: &[TeamRoleView],
         coordinator: Option<&CoordinatorView>,
@@ -5267,6 +5317,9 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         }
         if coordination.mode == TaskCoordinationMode::Manual {
             return Ok(blockers);
+        }
+        if let Some(blocker) = self.range_review_configuration_blocker(task, team).await? {
+            blockers.push(blocker);
         }
         if coordination.coordinator_task_role_id.is_none()
             || coordination.coordinator_actor.is_none()
