@@ -185,6 +185,31 @@ function reviewLine(overrides: Partial<ReviewLineResponse> = {}): ReviewLineResp
   }
 }
 
+function pendingPlan(
+  state: 'proposed' | 'approved' = 'proposed',
+): NonNullable<TaskCoordinationOverviewResponse['latest_plan']> {
+  return {
+    artifact_id: 'artifact-1',
+    task_id: 'task-1',
+    request_id: 'request-1',
+    mode: 'proposal',
+    state,
+    authorization_version: 2,
+    task_version: 4,
+    digest: 'e'.repeat(64),
+    team_digest: 'a'.repeat(64),
+    envelope_digest: 'b'.repeat(64),
+    objective_digest: 'c'.repeat(64),
+    work_units: [],
+    proposal_id: 'proposal-1',
+    decision_id: null,
+    materialization: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
+  }
+}
+
 const empty = {
   dispatch: undefined,
   workUnits: [],
@@ -200,31 +225,57 @@ describe('guided journey projection', () => {
       ...empty,
       task: task(),
       coordination: overview({
-        latest_plan: {
-          artifact_id: 'artifact-1',
-          task_id: 'task-1',
-          request_id: 'request-1',
-          mode: 'proposal',
-          state: 'proposed',
-          authorization_version: 2,
-          task_version: 4,
-          digest: 'e'.repeat(64),
-          team_digest: 'a'.repeat(64),
-          envelope_digest: 'b'.repeat(64),
-          objective_digest: 'c'.repeat(64),
-          work_units: [],
-          proposal_id: 'proposal-1',
-          decision_id: null,
-          materialization: null,
-          version: 1,
-          created_at: '',
-          updated_at: '',
-        },
+        latest_plan: pendingPlan(),
       }),
     })
     const plan = journey.stages.find((stage) => stage.id === 'plan')
     expect(plan?.status).toBe('current')
     expect(journey.nextSummary).toMatch(/review/i)
+  })
+
+  it.each(['proposed', 'approved'] as const)(
+    'does not mark cancelled history complete while the current plan is %s',
+    (state) => {
+      const journey = deriveJourney({
+        ...empty,
+        task: task('ready'),
+        coordination: overview({ latest_plan: pendingPlan(state) }),
+        workUnits: Array.from({ length: 7 }, (_, index) =>
+          workUnit({ id: `cancelled-${index}`, status: 'cancelled' }),
+        ),
+        reviewLines: [reviewLine({ current_work_unit_id: 'cancelled-0' })],
+      })
+      const execution = journey.stages.find((stage) => stage.id === 'execution')
+      expect(execution?.status).toBe('not_started')
+      expect(execution?.summary).toBe('No current WorkUnit exists')
+      expect(journey.stages.find((stage) => stage.id === 'quality')?.status).toBe('not_started')
+      expect(journey.stages.find((stage) => stage.id === 'plan')?.status).toBe('current')
+    },
+  )
+
+  it('keeps the review of a current correction visible when its original unit was cancelled', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview(),
+      workUnits: [
+        workUnit({ id: 'original', status: 'cancelled' }),
+        workUnit({ id: 'correction', status: 'completed' }),
+      ],
+      reviewLines: [
+        reviewLine({
+          root_work_unit_id: 'original',
+          current_work_unit_id: 'correction',
+          latest_verdict: 'request_changes',
+          revision: 2,
+        }),
+      ],
+    })
+    expect(journey.stages.find((stage) => stage.id === 'quality')?.status).toBe('current')
+    expect(journey.stages.find((stage) => stage.id === 'execution')?.status).toBe('done')
+    expect(journey.stages.find((stage) => stage.id === 'execution')?.summary).toBe(
+      '1 WorkUnit complete',
+    )
   })
 
   it('puts an escalated quality cycle ahead of automatic coordination', () => {

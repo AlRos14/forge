@@ -21,6 +21,9 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Guided Task flow no longer treats cancelled WorkUnit history as completed
+  execution or a pending review of the current plan. Cancelled records remain
+  available in history, and current correction reviews remain visible.
 - Coordination plans accept free-text brief context instead of rejecting it as
   malformed internal replan JSON. Structured replan bindings remain validated.
 

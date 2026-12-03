@@ -15,10 +15,7 @@ import {
   isTurnBudgetExhausted,
   readableCoordinationCode,
 } from './task-coordination-status'
-import {
-  deriveReviewFindingsProjection,
-  type ReviewFindingsDataState,
-} from './task-review-triage'
+import { deriveReviewFindingsProjection, type ReviewFindingsDataState } from './task-review-triage'
 
 export type JourneyStageStatus = 'done' | 'current' | 'waiting' | 'blocked' | 'not_started'
 
@@ -69,6 +66,13 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     qualityRequests,
     interventions,
   } = input
+  const currentUnits = workUnits.filter((unit) => unit.status !== 'cancelled')
+  const cancelledUnitIds = new Set(
+    workUnits.filter((unit) => unit.status === 'cancelled').map((unit) => unit.id),
+  )
+  const currentReviewLines = reviewLines.filter(
+    (line) => !cancelledUnitIds.has(line.current_work_unit_id),
+  )
   const activeUnits = workUnits.filter((unit) => unit.status === 'open')
   const completedUnits = workUnits.filter((unit) => unit.status === 'completed')
   const reviewRoleNames = new Set(
@@ -112,8 +116,8 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     (escalatedQuality.length > 0 ||
       escalatedInterventions.length > 0 ||
       reviewFindings?.escalatedToHuman === true)
-  const openReview = reviewLines.filter((line) => line.latest_verdict !== 'pass')
-  const maxRevision = reviewLines.reduce((max, line) => Math.max(max, line.revision), 0)
+  const openReview = currentReviewLines.filter((line) => line.latest_verdict !== 'pass')
+  const maxRevision = currentReviewLines.reduce((max, line) => Math.max(max, line.revision), 0)
   const activeRoleMembers = coordination.team.flatMap((role) =>
     role.members.filter((member) => member.status === 'active'),
   )
@@ -159,10 +163,10 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     planStage = {
       id: 'plan',
       title: 'Plan',
-      status: workUnits.length ? 'done' : 'current',
-      summary: workUnits.length ? 'Manual plan recorded' : 'Manual planning',
-      detail: workUnits.length
-        ? `${plural(workUnits.length, 'WorkUnit')} prepared outside automatic coordination.`
+      status: currentUnits.length ? 'done' : 'current',
+      summary: currentUnits.length ? 'Manual plan recorded' : 'Manual planning',
+      detail: currentUnits.length
+        ? `${plural(currentUnits.length, 'WorkUnit')} prepared outside automatic coordination.`
         : 'Create or edit roles and WorkUnits in Advanced work, or authorize guided preparation.',
     }
   } else if (plan?.materialization) {
@@ -179,7 +183,8 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       title: 'Plan',
       status: 'current',
       summary: 'Plan ready for your review',
-      detail: 'Inspect the exact digest, then approve or reject. No WorkUnit exists yet.',
+      detail:
+        'Inspect the exact digest, then approve or reject. No WorkUnit has been created from this plan yet.',
     }
   } else if (plan?.state === 'approved') {
     planStage = {
@@ -256,13 +261,15 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   }
 
   let executionStage: JourneyStage
-  if (!workUnits.length) {
+  if (!currentUnits.length && !paused && !cancelled) {
     executionStage = {
       id: 'execution',
       title: 'Execution',
       status: planStage.status === 'done' ? 'waiting' : 'not_started',
-      summary: 'No WorkUnit exists',
-      detail: 'A worker cannot start without an allocated WorkUnit and an eligible Actor.',
+      summary: workUnits.length ? 'No current WorkUnit exists' : 'No WorkUnit exists',
+      detail: workUnits.length
+        ? 'Cancelled WorkUnits remain in history. Prepare new work or approve and apply the current plan to continue.'
+        : 'A worker cannot start without an allocated WorkUnit and an eligible Actor.',
     }
   } else if (paused) {
     executionStage = {
@@ -307,9 +314,8 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     }
   }
 
-  const routeEscalation = escalatedQuality.find(
-    (item) => item.quality_route?.escalation,
-  )?.quality_route.escalation
+  const routeEscalation = escalatedQuality.find((item) => item.quality_route?.escalation)
+    ?.quality_route.escalation
 
   let qualityStage: JourneyStage
   if (escalatedToHuman) {
@@ -322,11 +328,11 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
         ? routeEscalation.reason
         : reviewFindings?.escalatedToHuman
           ? reviewFindings.action.detail
-        : escalatedQuality.length > 0
-          ? `${plural(escalatedQuality.length, 'quality request')} needs a decision before another automatic route is applied.`
-          : 'An intervention recorded that a human decision is required.',
+          : escalatedQuality.length > 0
+            ? `${plural(escalatedQuality.length, 'quality request')} needs a decision before another automatic route is applied.`
+            : 'An intervention recorded that a human decision is required.',
     }
-  } else if (!workUnits.length) {
+  } else if (!currentUnits.length && !currentReviewLines.length) {
     qualityStage = {
       id: 'quality',
       title: 'Quality and correction',
@@ -344,11 +350,11 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
           ? `Review revision ${String(maxRevision)} is open`
           : 'Review or correction is open',
       detail:
-        openReview.length === reviewLines.length
+        openReview.length === currentReviewLines.length
           ? 'An exact result is waiting for an independent reviewer or a correction.'
           : `${plural(openReview.length, 'review line')} still need a passing independent review.`,
     }
-  } else if (reviewLines.length) {
+  } else if (currentReviewLines.length) {
     qualityStage = {
       id: 'quality',
       title: 'Quality and correction',
@@ -401,7 +407,8 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       title: 'Delivery',
       status: 'waiting',
       summary: `${plural(gates.length, 'Gate')} recorded`,
-      detail: 'A Gate evaluates exact immutable inputs; it does not run tests, review code, or merge.',
+      detail:
+        'A Gate evaluates exact immutable inputs; it does not run tests, review code, or merge.',
     }
   } else {
     deliveryStage = {
