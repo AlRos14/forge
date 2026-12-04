@@ -25,8 +25,34 @@ source version is 0.9.3.
   changes and authorization races fail closed. The existing approve and
   materialize routes remain separate operations; approval does not rebind or
   execute a plan, and materialization still requires its original authorization.
+- A running Task dispatcher now deterministically continues one exact completed
+  plan, quality-request, or automatic-rework repository result into the existing
+  local WorkUnit integration operation when the current
+  `prepare_and_execute` authorization, team, envelope, caller, running dispatch,
+  normal lifecycle, and one exact completed WorkUnit version still match. A
+  delivery correction linked by both its exact quality request and automatic
+  rework intent selects the rework intent while pinning their coherent report;
+  unrelated or ambiguous origins fail closed. A new V189 receipt and the parent
+  integration row commit in one `BEGIN IMMEDIATE` transaction under a
+  source-and-result-derived idempotency key; restart replay reuses it, and
+  terminal conflicts or failures are not retried under a fresh key. Success
+  enters the existing review-range scheduler; review approval, Task merge,
+  publication, and Agent assignment are unchanged.
 
 ### Changed
+
+- Declared plan checkpoints now hold dependent WorkUnits until their exact
+  integrated prerequisite range has current passing review coverage. The
+  boundary is checked during workspace preparation, Execution admission, and
+  provider Start. Members producing their own checkpoint and independent review
+  WorkUnits remain eligible; explicit critical checkpoints also schedule under
+  R1. Scope is per plan key and actual repository writes, including corrected
+  ranges after request-changes reviews. This replaces the earlier non-blocking
+  interpretation of plan checkpoints; final Task merge still requires its Gate.
+- Guided Task status distinguishes active Executions, local integration, and
+  pending checkpoint review. Failed coordinator wakes and integration outcomes
+  include their exact durable cause instead of implying progress from a running
+  dispatch intent.
 
 - **Breaking:** new repository Tasks use commit-range reviews by default. When
   no Project review policy is configured, Task creation pins a

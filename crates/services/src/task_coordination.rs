@@ -15,9 +15,18 @@ use db::{
     TaskCoordinationWrite, TaskIntervention, TaskInterventionKind, TaskInterventionState,
     TaskLifecycleRepo, TaskLifecycleState, TaskQualityCategory, TaskQualityRequest,
     TaskQualityState, TaskQualityTargetKind, TaskRepo, TaskRepositorySetRepo, TaskRepositoryWrite,
-    TaskRoleRepo, UserRepo, MAX_MICRO_FIX_CHANGED_LINES, MAX_MICRO_FIX_FILES,
+    TaskRoleRepo, UserRepo, WorkUnit, WorkUnitIntegration, WorkUnitIntegrationOutcome,
+    WorkUnitRepo, WorkUnitStatus, MAX_MICRO_FIX_CHANGED_LINES, MAX_MICRO_FIX_FILES,
     MAX_MICRO_FIX_PER_TASK,
 };
+
+#[derive(Debug, Clone)]
+struct AutoIntegrationFailure {
+    state: String,
+    failure_code: Option<String>,
+    failure_message: Option<String>,
+    failed_at: String,
+}
 use events::EventBus;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -842,6 +851,95 @@ pub struct CoordinationBlocker {
     pub actor_ref: Option<ActorRef>,
 }
 
+/// A completed integration WorkUnit has exactly one current integration
+/// projection: waiting for a first attempt, running, or a terminal attempt
+/// that needs attention. Successful integration is never reported as a
+/// blocker, and cancelled WorkUnits remain history outside this projection.
+fn integration_blocker_for(
+    unit: &WorkUnit,
+    integrations: &[WorkUnitIntegration],
+    auto_failure: Option<&AutoIntegrationFailure>,
+) -> Option<CoordinationBlocker> {
+    if unit.status != WorkUnitStatus::Completed
+        || !unit.requires_integration
+        || integrations
+            .iter()
+            .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success)
+    {
+        return None;
+    }
+
+    // A terminal receipt can precede the parent integration row. Project it
+    // only while no newer manual/parent integration attempt has superseded it.
+    let latest_integration = integrations.first();
+    let auto_failure_is_current = match (auto_failure, latest_integration) {
+        (Some(failure), Some(integration)) => {
+            failure.failed_at.as_str() > integration.updated_at.as_str()
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if let Some(failure) = auto_failure.filter(|_| auto_failure_is_current) {
+        let code = if failure.state == "conflict" {
+            "integration.conflict"
+        } else {
+            "integration.failed"
+        };
+        let failure_code = failure
+            .failure_code
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("automatic_integration_failed");
+        let failure_message = failure
+            .failure_message
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("no failure detail was recorded");
+        let failure_message = failure_message.chars().take(600).collect::<String>();
+        return Some(CoordinationBlocker {
+            code: code.to_owned(),
+            message: format!(
+                "WorkUnit {} ({}) is complete and requires integration, but its automatic integration receipt ended as {} ({}): {}. This is integration work, not an active cognitive Agent Execution.",
+                unit.id, unit.title, failure.state, failure_code, failure_message
+            ),
+            task_role_id: None,
+            actor_ref: None,
+        });
+    }
+
+    let (code, detail) = match latest_integration.map(|integration| integration.outcome) {
+        None => (
+            "integration.pending",
+            "waiting for its first integration attempt",
+        ),
+        Some(WorkUnitIntegrationOutcome::Running) => {
+            ("integration.running", "its integration attempt is running")
+        }
+        Some(WorkUnitIntegrationOutcome::Conflict) => (
+            "integration.conflict",
+            "its latest integration attempt conflicted and must be resolved before retrying",
+        ),
+        Some(WorkUnitIntegrationOutcome::Failed) => (
+            "integration.failed",
+            "its latest integration attempt failed and needs an exact retry",
+        ),
+        Some(WorkUnitIntegrationOutcome::Rejected) => (
+            "integration.rejected",
+            "its latest integration attempt was rejected and needs review",
+        ),
+        Some(WorkUnitIntegrationOutcome::Success) => return None,
+    };
+    Some(CoordinationBlocker {
+        code: code.to_owned(),
+        message: format!(
+            "WorkUnit {} ({}) is complete and requires integration, but {detail}. This is integration work, not an active cognitive Agent Execution.",
+            unit.id, unit.title
+        ),
+        task_role_id: None,
+        actor_ref: None,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanView {
     pub plan: TaskCoordinationPlan,
@@ -1103,6 +1201,31 @@ impl TaskCoordinationService {
             })
             && coordination.turn_count < coordination.max_turns;
         let can_request = can_request && project_plan_batch_scope.is_none();
+        // These are current operational facts, not TaskLifecycle authority.
+        // They stay visible while the exact durable cause exists and disappear
+        // only after later durable progress (or an integration success).
+        if lifecycle.state != TaskLifecycleState::Cancelled
+            && lifecycle.state != TaskLifecycleState::Done
+            && dispatch.state != db::TaskDispatchState::Cancelled
+        {
+            if let Some(blocker) = self
+                .unresolved_orchestrator_failure(&task, &coordination)
+                .await?
+            {
+                blockers.push(blocker);
+            }
+            blockers.extend(self.pending_integration_blockers(&task.id).await?);
+            for (work_unit_id, message) in
+                crate::review_range::barrier::pending_blocker_messages(&self.db, &task.id).await?
+            {
+                blockers.push(CoordinationBlocker {
+                    code: "review.checkpoint.pending".to_owned(),
+                    message: format!("WorkUnit {work_unit_id} waits: {message}. Forge schedules the independent review over the exact integrated range."),
+                    task_role_id: None,
+                    actor_ref: None,
+                });
+            }
+        }
         Ok(Overview {
             task,
             coordination,
@@ -5821,6 +5944,148 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         }))
     }
 
+    /// Project the latest failed wake only while no later durable Task fact
+    /// shows real recovery. A later completed wake with no action is not
+    /// progress: it must not erase the failure it failed to address.
+    async fn unresolved_orchestrator_failure(
+        &self,
+        task: &Task,
+        coordination: &TaskCoordination,
+    ) -> Result<Option<CoordinationBlocker>> {
+        // A reauthorization to a different coordinator makes an old
+        // coordinator's failure historical rather than current.
+        let coordinator_kind = coordination
+            .coordinator_actor
+            .as_ref()
+            .map(|coordinator| coordinator.kind().to_string());
+        let coordinator_actor_id = coordination
+            .coordinator_actor
+            .as_ref()
+            .map(|coordinator| coordinator.id().to_owned());
+        let row = sqlx::query(
+            "SELECT id, task_role_id, actor_kind, actor_id, updated_at, last_error
+             FROM orchestrator_wake
+             WHERE task_id = ? AND state = 'failed'
+               AND last_error IS NOT NULL AND length(trim(last_error)) > 0
+               AND (? IS NULL OR (actor_kind = ? AND actor_id = ?))
+             ORDER BY updated_at DESC, event_sequence DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(&task.id)
+        .bind(coordinator_kind.as_deref())
+        .bind(coordinator_kind.as_deref())
+        .bind(coordinator_actor_id.as_deref())
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let wake_id: String = row.try_get("id")?;
+        let task_role_id: String = row.try_get("task_role_id")?;
+        let actor_kind: String = row.try_get("actor_kind")?;
+        let actor_id: String = row.try_get("actor_id")?;
+        let failed_at: String = row.try_get("updated_at")?;
+        let last_error: String = row.try_get("last_error")?;
+
+        let progressed: bool = sqlx::query_scalar(
+            "SELECT (
+                EXISTS(SELECT 1 FROM work_unit WHERE task_id = ? AND updated_at > ?)
+                OR EXISTS(SELECT 1 FROM task_coordination_plan WHERE task_id = ? AND created_at > ?)
+                OR EXISTS(SELECT 1 FROM task_coordination_materialization WHERE task_id = ? AND created_at > ?)
+                OR EXISTS(
+                    SELECT 1 FROM task_coordination_request
+                    WHERE task_id = ? AND updated_at > ?
+                      AND state IN ('plan_ready', 'awaiting_approval', 'materialized', 'triaged')
+                )
+                OR EXISTS(SELECT 1 FROM work_unit_integration WHERE task_id = ? AND updated_at > ?)
+                OR EXISTS(
+                    SELECT 1 FROM orchestrator_action action
+                    JOIN orchestrator_wake_execution attempt
+                      ON attempt.execution_id = action.execution_id
+                    JOIN orchestrator_wake wake ON wake.id = attempt.wake_id
+                    WHERE wake.task_id = ? AND action.created_at > ?
+                      AND action.action_type <> 'message' AND action.state = 'completed'
+                )
+             )",
+        )
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .fetch_one(self.db.pool())
+        .await?;
+        if progressed {
+            return Ok(None);
+        }
+
+        let actor_ref = match actor_kind.as_str() {
+            "agent" => Some(ActorRef::Agent(actor_id)),
+            "human" => Some(ActorRef::Human(actor_id)),
+            _ => None,
+        };
+        let error = last_error.chars().take(600).collect::<String>();
+        Ok(Some(CoordinationBlocker {
+            code: "coordination.orchestrator_failure".to_owned(),
+            message: format!(
+                "Coordinator wake {wake_id} failed at {failed_at}: {error}. No later durable Task progress has resolved this failure; inspect the coordinator Execution and retry after correcting the cause."
+            ),
+            task_role_id: Some(task_role_id),
+            actor_ref,
+        }))
+    }
+
+    /// Report exact WorkUnit integration state without creating authority or
+    /// inferring a worker from the dispatch intent.
+    async fn pending_integration_blockers(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<CoordinationBlocker>> {
+        let units = WorkUnitRepo::list_by_task(&*self.db, task_id).await?;
+        let mut blockers = Vec::new();
+        for unit in units {
+            if unit.status != WorkUnitStatus::Completed || !unit.requires_integration {
+                continue;
+            }
+            let integrations = WorkUnitRepo::list_integrations(&*self.db, &unit.id).await?;
+            let auto_failure = sqlx::query(
+                "SELECT state, failure_code, failure_message,
+                        COALESCE(finished_at, updated_at) AS failed_at
+                 FROM work_unit_auto_integration_receipt
+                 WHERE task_id = ? AND work_unit_id = ?
+                   AND state IN ('conflict', 'failed')
+                 ORDER BY COALESCE(finished_at, updated_at) DESC, created_at DESC, id DESC
+                 LIMIT 1",
+            )
+            .bind(task_id)
+            .bind(&unit.id)
+            .fetch_optional(self.db.pool())
+            .await?
+            .map(|row| -> std::result::Result<_, sqlx::Error> {
+                Ok(AutoIntegrationFailure {
+                    state: row.try_get("state")?,
+                    failure_code: row.try_get("failure_code")?,
+                    failure_message: row.try_get("failure_message")?,
+                    failed_at: row.try_get("failed_at")?,
+                })
+            })
+            .transpose()?;
+            if let Some(blocker) =
+                integration_blocker_for(&unit, &integrations, auto_failure.as_ref())
+            {
+                blockers.push(blocker);
+            }
+        }
+        Ok(blockers)
+    }
+
     async fn coordination_blockers(
         &self,
         task: &Task,
@@ -6855,5 +7120,173 @@ mod tests {
             deterministic_quality_handoff_id("request-1").expect("id"),
             deterministic_quality_handoff_id("request-1").expect("id")
         );
+    }
+
+    fn integration_test_unit(status: WorkUnitStatus, requires_integration: bool) -> WorkUnit {
+        WorkUnit {
+            id: "unit-integration".to_owned(),
+            task_id: "task-1".to_owned(),
+            parent_work_unit_id: None,
+            title: "Deliver repository change".to_owned(),
+            scope: "exact scope".to_owned(),
+            execution_instructions: None,
+            status,
+            role: "implementer".to_owned(),
+            assigned_actor: Some(ActorRef::Agent("agent-1".to_owned())),
+            requires_integration,
+            provenance: None,
+            review_approval_gate_id: None,
+            review_approval_line_id: None,
+            created_by: ActorRef::Human("user-1".to_owned()),
+            version: 1,
+            created_at: "2026-12-03T21:00:00Z".to_owned(),
+            updated_at: "2026-12-03T21:00:00Z".to_owned(),
+        }
+    }
+
+    fn integration_test_attempt(outcome: WorkUnitIntegrationOutcome) -> WorkUnitIntegration {
+        WorkUnitIntegration {
+            id: format!("integration-{outcome}"),
+            task_id: "task-1".to_owned(),
+            work_unit_id: "unit-integration".to_owned(),
+            execution_id: "execution-1".to_owned(),
+            source_workspace_id: "workspace-source".to_owned(),
+            source_branch: "forge/work-unit/unit-integration".to_owned(),
+            source_sha: "a".repeat(40),
+            target_workspace_id: "workspace-target".to_owned(),
+            target_branch: "task/task-1".to_owned(),
+            target_before_sha: "b".repeat(40),
+            target_after_sha: (outcome == WorkUnitIntegrationOutcome::Success)
+                .then(|| "c".repeat(40)),
+            operation_idempotency_key: format!("integrate-{outcome}"),
+            outcome,
+            conflict_metadata_json: None,
+            version: 1,
+            started_at: "2026-12-03T21:00:00Z".to_owned(),
+            finished_at: None,
+            created_at: "2026-12-03T21:00:00Z".to_owned(),
+            updated_at: "2026-12-03T21:00:00Z".to_owned(),
+        }
+    }
+
+    fn auto_integration_failure(
+        state: &str,
+        failure_code: &str,
+        failure_message: &str,
+        failed_at: &str,
+    ) -> AutoIntegrationFailure {
+        AutoIntegrationFailure {
+            state: state.to_owned(),
+            failure_code: Some(failure_code.to_owned()),
+            failure_message: Some(failure_message.to_owned()),
+            failed_at: failed_at.to_owned(),
+        }
+    }
+
+    #[test]
+    fn integration_blockers_distinguish_waiting_running_failure_and_success() {
+        let completed = integration_test_unit(WorkUnitStatus::Completed, true);
+        let pending = integration_blocker_for(&completed, &[], None).expect("pending");
+        assert_eq!(pending.code, "integration.pending");
+        assert!(pending.message.contains("first integration attempt"));
+
+        let running = integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(
+                WorkUnitIntegrationOutcome::Running,
+            )],
+            None,
+        )
+        .expect("running");
+        assert_eq!(running.code, "integration.running");
+
+        let conflict = integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(
+                WorkUnitIntegrationOutcome::Conflict,
+            )],
+            None,
+        )
+        .expect("conflict");
+        assert_eq!(conflict.code, "integration.conflict");
+        assert!(conflict.message.contains("conflicted"));
+
+        let failed = integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(WorkUnitIntegrationOutcome::Failed)],
+            None,
+        )
+        .expect("failed");
+        assert_eq!(failed.code, "integration.failed");
+
+        let rejected = integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(
+                WorkUnitIntegrationOutcome::Rejected,
+            )],
+            None,
+        )
+        .expect("rejected");
+        assert_eq!(rejected.code, "integration.rejected");
+
+        let pre_admission_failure = auto_integration_failure(
+            "failed",
+            "automatic_integration_failed",
+            "exact pre-admission failure",
+            "2026-12-03T21:30:00Z",
+        );
+        let from_receipt = integration_blocker_for(&completed, &[], Some(&pre_admission_failure))
+            .expect("terminal receipt failure");
+        assert_eq!(from_receipt.code, "integration.failed");
+        assert!(from_receipt
+            .message
+            .contains("automatic_integration_failed"));
+        assert!(from_receipt.message.contains("exact pre-admission failure"));
+        assert!(from_receipt
+            .message
+            .contains("automatic integration receipt"));
+
+        let mut conflict_receipt = pre_admission_failure.clone();
+        conflict_receipt.state = "conflict".to_owned();
+        let conflict_from_receipt =
+            integration_blocker_for(&completed, &[], Some(&conflict_receipt))
+                .expect("terminal receipt conflict");
+        assert_eq!(conflict_from_receipt.code, "integration.conflict");
+
+        let newer_manual = WorkUnitIntegration {
+            updated_at: "2026-12-03T21:31:00Z".to_owned(),
+            ..integration_test_attempt(WorkUnitIntegrationOutcome::Running)
+        };
+        let manual_running =
+            integration_blocker_for(&completed, &[newer_manual], Some(&pre_admission_failure))
+                .expect("newer manual attempt");
+        assert_eq!(manual_running.code, "integration.running");
+
+        assert!(integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(
+                WorkUnitIntegrationOutcome::Success
+            )],
+            Some(&pre_admission_failure),
+        )
+        .is_none());
+        assert!(integration_blocker_for(
+            &integration_test_unit(WorkUnitStatus::Open, true),
+            &[],
+            Some(&pre_admission_failure),
+        )
+        .is_none());
+        assert!(integration_blocker_for(
+            &integration_test_unit(WorkUnitStatus::Completed, false),
+            &[],
+            Some(&pre_admission_failure),
+        )
+        .is_none());
+        assert!(integration_blocker_for(
+            &integration_test_unit(WorkUnitStatus::Cancelled, true),
+            &[],
+            Some(&pre_admission_failure),
+        )
+        .is_none());
     }
 }

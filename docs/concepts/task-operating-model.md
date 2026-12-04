@@ -235,6 +235,35 @@ segunda cola de órdenes independiente del Orquestador.
   usar los controles del batch o preparar uno nuevo.
 - Estado comprensible: quién trabaja, sobre qué entrega, qué espera y por qué.
   No inferir avance del número de Executions ni reemplazar TaskLifecycle.
+  Un dispatch en `running` no demuestra que haya agentes activos: solo una
+  WorkUnit abierta con `active_execution_ids` no vacío se presenta como
+  ejecución cognitiva activa.
+- La integración de resultados completados se muestra con su hecho durable:
+  pendiente si no existe intento, en curso si el último intento corre, y
+  conflicto/fallo/rechazo cuando el último intento terminó así. Una WorkUnit
+  completada que requiere integración y todavía no tiene integración exitosa no
+  se presenta como ejecución de un agente; la UI muestra que espera el carril de
+  integración (`integration.pending`, `integration.running`,
+  `integration.conflict`, `integration.failed`, `integration.rejected`). Un
+  recibo terminal de auto-integración registrado antes de la fila padre se
+  proyecta con su `failure_code`/`failure_message`; un intento manual más nuevo
+  o una integración exitosa real lo sustituye.
+- En un plan materializado con `review_checkpoints` y sin review line, la
+  sección de calidad usa los checkpoints y la cobertura durables: espera el
+  rango integrado exacto, muestra la revisión automática e independiente por
+  checkpoint y solo se marca completa cuando la cobertura durable está
+  satisfecha/unchanged/not_required. Estados `blocked`/`findings_open` no se
+  presentan como PASS, y Task Done no implica por sí solo una revisión aprobada.
+  No pide crear manualmente un sujeto revisor adicional; la revisión formal de
+  resultados mantiene sus propias review lines y veredictos cuando existen.
+- Un fallo del wake del coordinador se muestra como bloqueo operativo accionable
+  con el ID del wake y el error registrado
+  (`coordination.orchestrator_failure`). Un wake posterior completado sin
+  acciones no resuelve por sí solo el fallo; el aviso desaparece únicamente
+  cuando existe progreso durable posterior, como una WorkUnit actualizada, un
+  plan/materialización nuevo, una solicitud de coordinación con resultado o una
+  integración registrada. Cancelar o completar la Task conserva la historia y no
+  reintroduce el aviso como estado actual.
 - El usuario puede inspeccionar/editar manualmente el plan dentro de su autoridad.
   El modo avanzado no es un prerrequisito oculto del flujo normal.
 

@@ -4,11 +4,13 @@ use db::{
     create_sqlite_pool, new_uuid_v4, now_rfc3339, run_migrations, ActorKind, AgentProfileRepo,
     AgentRepo, AgentStatus, ClaimOrchestratorWake, CoordinationMode, CreateAgentIdentity,
     CreateAgentProfile, CreateDomainEvent, CreateOrchestratorWake, CreateProjectMember,
-    CreateRoleMembership, CreateTask, CreateTaskRole, CreateWorkUnit, DomainEventRepo,
-    OrchestratorWakeRepo, ProjectMemberRepo, ProjectRepo, ProjectTaskRoleDefault,
+    CreateRoleMembership, CreateTask, CreateTaskRole, CreateWorkUnit, CreateWorkUnitWorkspace,
+    CreateWorkspace, CreateWorkspaceGroup, DomainEventRepo, OrchestratorWakeRepo,
+    OrchestratorWakeState, ProjectMemberRepo, ProjectRepo, ProjectTaskRoleDefault,
     ProjectTaskRoleDefaultsRepo, ReserveOrchestratorWakeExecution, RoleMembershipRepo,
-    SelectAgentProfile, SqliteDb, TaskCoordinationMode, TaskRepo, TaskRoleRepo, UserRepo,
-    WorkUnitProvenance, WorkUnitRepo, WorkUnitStatus,
+    SelectAgentProfile, SqliteDb, TaskCoordinationMode, TaskRepo, TaskRoleRepo,
+    TransitionOrchestratorWake, UserRepo, WorkUnitProvenance, WorkUnitRepo, WorkUnitStatus,
+    WorkUnitWorkspaceRepo, WorkspaceRepo, WorkspaceStatus,
 };
 use events::EventBus;
 use services::{
@@ -827,6 +829,551 @@ async fn coordination_wake_and_request_link_in_one_transaction() {
             .expect("request")
             .expect("request row");
     assert_eq!(replayed.wake_id, wake_id);
+}
+
+#[tokio::test]
+async fn unresolved_orchestrator_failure_survives_a_noop_wake_and_clears_after_progress() {
+    let fixture = fixture("failure-recovery").await;
+    let now = now_rfc3339();
+    let orchestrator_role_id = "failure-recovery-orchestrator-role".to_owned();
+    TaskRoleRepo::create_with_configuration(
+        &*fixture.db,
+        CreateTaskRole {
+            id: orchestrator_role_id.clone(),
+            task_id: fixture.task_id.clone(),
+            role: "orchestrator".to_owned(),
+            coordination_mode: Some(CoordinationMode::Independent),
+            policy_json: "{}".to_owned(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        r#"{"schema_version":1,"display_label":"Failure recovery","capabilities":["orchestration"],"rework":null}"#,
+    )
+    .await
+    .expect("orchestrator role");
+    RoleMembershipRepo::add(
+        &*fixture.db,
+        CreateRoleMembership {
+            id: new_uuid_v4(),
+            task_role_id: orchestrator_role_id.clone(),
+            actor_kind: ActorKind::Agent,
+            actor_id: "quality-agent-failure-recovery".to_owned(),
+            status: db::RoleMembershipStatus::Active,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("orchestrator membership");
+    // Membership creation advances the TaskRole version fence, so the wake
+    // fixture must read the current role after the active Actor exists.
+    let orchestrator_role = TaskRoleRepo::get_by_id(&*fixture.db, &orchestrator_role_id)
+        .await
+        .expect("current orchestrator role lookup")
+        .expect("current orchestrator role");
+
+    let failed_event = DomainEventRepo::append_event(
+        &*fixture.db,
+        CreateDomainEvent {
+            id: new_uuid_v4(),
+            event_type: "execution.completed".to_owned(),
+            entity_type: "execution".to_owned(),
+            entity_id: "failed-source-execution".to_owned(),
+            actor_type: "agent".to_owned(),
+            actor_id: Some("quality-agent-failure-recovery".to_owned()),
+            scope_type: "task".to_owned(),
+            scope_id: fixture.task_id.clone(),
+            correlation_id: new_uuid_v4(),
+            causation_id: None,
+            causation_depth: 0,
+            dedupe_key: None,
+            payload_json: "{}".to_owned(),
+            created_at: "2000-01-01T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("failed source event");
+    let failed_wake_id = new_uuid_v4();
+    assert!(OrchestratorWakeRepo::admit_orchestrator_wake(
+        &*fixture.db,
+        CreateOrchestratorWake {
+            id: failed_wake_id.clone(),
+            event_id: failed_event.id.clone(),
+            event_sequence: failed_event.sequence,
+            task_id: fixture.task_id.clone(),
+            task_role_id: orchestrator_role_id.clone(),
+            coordination_mode: orchestrator_role.coordination_mode,
+            actor_kind: ActorKind::Agent,
+            actor_id: "quality-agent-failure-recovery".to_owned(),
+            work_unit_id: None,
+            correlation_id: failed_event.correlation_id.clone(),
+            causation_id: Some(failed_event.id.clone()),
+            causation_depth: 0,
+            policy_ref: "forge.orchestrator.wake-policy".to_owned(),
+            policy_version: 1,
+            policy_digest: "digest".to_owned(),
+            task_role_version: orchestrator_role.version,
+            task_role_policy_json: orchestrator_role.policy_json.clone(),
+            coordination_request_id: None,
+            available_at: "2000-01-01T00:00:00Z".to_owned(),
+            created_at: "2000-01-01T00:00:00Z".to_owned(),
+            updated_at: "2000-01-01T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("admit failed wake"));
+    assert!(OrchestratorWakeRepo::transition_orchestrator_wake(
+        &*fixture.db,
+        TransitionOrchestratorWake {
+            id: failed_wake_id.clone(),
+            expected_state: Some(OrchestratorWakeState::Pending),
+            lease_owner: None,
+            state: OrchestratorWakeState::Failed,
+            available_at: None,
+            current_attempt: None,
+            last_error: Some(Some(
+                "invalid operation: Proposal must name a protected action".to_owned(),
+            )),
+            updated_at: "2000-01-01T00:01:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("fail wake"));
+
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .expect("overview with failure");
+    let failure = overview
+        .blockers
+        .iter()
+        .find(|blocker| blocker.code == "coordination.orchestrator_failure")
+        .expect("unresolved failure is visible");
+    assert!(failure.message.contains(&failed_wake_id));
+    assert!(failure
+        .message
+        .contains("Proposal must name a protected action"));
+
+    let noop_event = DomainEventRepo::append_event(
+        &*fixture.db,
+        CreateDomainEvent {
+            id: new_uuid_v4(),
+            event_type: "work_unit.completed".to_owned(),
+            entity_type: "work_unit".to_owned(),
+            entity_id: "noop-source-work-unit".to_owned(),
+            actor_type: "agent".to_owned(),
+            actor_id: Some("quality-agent-failure-recovery".to_owned()),
+            scope_type: "task".to_owned(),
+            scope_id: fixture.task_id.clone(),
+            correlation_id: new_uuid_v4(),
+            causation_id: None,
+            causation_depth: 0,
+            dedupe_key: None,
+            payload_json: "{}".to_owned(),
+            created_at: "2000-01-02T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("noop source event");
+    let noop_wake_id = new_uuid_v4();
+    assert!(OrchestratorWakeRepo::admit_orchestrator_wake(
+        &*fixture.db,
+        CreateOrchestratorWake {
+            id: noop_wake_id.clone(),
+            event_id: noop_event.id.clone(),
+            event_sequence: noop_event.sequence,
+            task_id: fixture.task_id.clone(),
+            task_role_id: orchestrator_role_id,
+            coordination_mode: orchestrator_role.coordination_mode,
+            actor_kind: ActorKind::Agent,
+            actor_id: "quality-agent-failure-recovery".to_owned(),
+            work_unit_id: None,
+            correlation_id: noop_event.correlation_id.clone(),
+            causation_id: Some(noop_event.id.clone()),
+            causation_depth: 0,
+            policy_ref: "forge.orchestrator.wake-policy".to_owned(),
+            policy_version: 1,
+            policy_digest: "digest".to_owned(),
+            task_role_version: orchestrator_role.version,
+            task_role_policy_json: orchestrator_role.policy_json.clone(),
+            coordination_request_id: None,
+            available_at: "2000-01-02T00:00:00Z".to_owned(),
+            created_at: "2000-01-02T00:00:00Z".to_owned(),
+            updated_at: "2000-01-02T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("admit noop wake"));
+    assert!(OrchestratorWakeRepo::transition_orchestrator_wake(
+        &*fixture.db,
+        TransitionOrchestratorWake {
+            id: noop_wake_id,
+            expected_state: Some(OrchestratorWakeState::Pending),
+            lease_owner: None,
+            state: OrchestratorWakeState::Completed,
+            available_at: None,
+            current_attempt: None,
+            last_error: None,
+            updated_at: "2000-01-02T00:01:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("complete noop wake"));
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .expect("overview after noop");
+    assert!(
+        overview
+            .blockers
+            .iter()
+            .any(|blocker| blocker.code == "coordination.orchestrator_failure"),
+        "a later no-op completion must not erase the failed source wake"
+    );
+
+    let unit_id = "failure-recovery-progress-unit".to_owned();
+    WorkUnitRepo::create(
+        &*fixture.db,
+        CreateWorkUnit {
+            id: unit_id.clone(),
+            task_id: fixture.task_id.clone(),
+            parent_work_unit_id: None,
+            title: "Durable progress".to_owned(),
+            scope: "Create a current WorkUnit".to_owned(),
+            execution_instructions: None,
+            role: "planner".to_owned(),
+            assigned_actor: Some(db::ActorRef::Agent(
+                "quality-agent-failure-recovery".to_owned(),
+            )),
+            requires_integration: false,
+            provenance: None,
+            artifact_input_ids: Vec::new(),
+            repository_ids: Vec::new(),
+            review_approval_gate_id: None,
+            review_approval_line_id: None,
+            created_by: db::ActorRef::Human(fixture.user_id.clone()),
+            created_at: now.clone(),
+        },
+        CreateDomainEvent {
+            id: new_uuid_v4(),
+            event_type: "work_unit.created".to_owned(),
+            entity_type: "work_unit".to_owned(),
+            entity_id: unit_id.clone(),
+            actor_type: "human".to_owned(),
+            actor_id: Some(fixture.user_id.clone()),
+            scope_type: "task".to_owned(),
+            scope_id: fixture.task_id.clone(),
+            correlation_id: new_uuid_v4(),
+            causation_id: None,
+            causation_depth: 0,
+            dedupe_key: None,
+            payload_json: serde_json::json!({
+                "task_id": fixture.task_id,
+                "work_unit_id": unit_id,
+                "version": 1,
+                "status": "open",
+            })
+            .to_string(),
+            created_at: now.clone(),
+        },
+    )
+    .await
+    .expect("progress WorkUnit");
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .expect("overview after progress");
+    assert!(
+        !overview
+            .blockers
+            .iter()
+            .any(|blocker| blocker.code == "coordination.orchestrator_failure"),
+        "later durable Task progress resolves the displayed failure"
+    );
+}
+
+#[tokio::test]
+async fn persisted_pre_admission_auto_integration_failure_is_visible_until_success() {
+    let fixture = fixture("auto-integration-visibility").await;
+    let now = now_rfc3339();
+    let workspace_root = tempfile::TempDir::new().expect("workspace temp dir");
+    let repo_id = new_uuid_v4();
+    db::RepoRepo::create(
+        &*fixture.db,
+        db::CreateRepo {
+            id: repo_id.clone(),
+            project_id: "quality-project-auto-integration-visibility".to_owned(),
+            name: "auto-integration-visibility".to_owned(),
+            remote_url: String::new(),
+            local_path: None,
+            work_mode: db::WorkMode::DirectMerge,
+            default_branch: "main".to_owned(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("repo");
+    sqlx::query("UPDATE task SET repo_id = ? WHERE id = ?")
+        .bind(&repo_id)
+        .bind(&fixture.task_id)
+        .execute(fixture.db.pool())
+        .await
+        .expect("Task repository");
+    // The result Execution must not use the fixture's orchestration-capable
+    // planner role, which is reserved for exact leased orchestrator wakes.
+    let implementer_role_id = new_uuid_v4();
+    TaskRoleRepo::create_with_configuration(
+        &*fixture.db,
+        CreateTaskRole {
+            id: implementer_role_id.clone(),
+            task_id: fixture.task_id.clone(),
+            role: "implementer".to_owned(),
+            coordination_mode: Some(CoordinationMode::Independent),
+            policy_json: "{}".to_owned(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        r#"{"schema_version":1,"display_label":null,"capabilities":[],"rework":null}"#,
+    )
+    .await
+    .expect("implementer role");
+    RoleMembershipRepo::add(
+        &*fixture.db,
+        CreateRoleMembership {
+            id: new_uuid_v4(),
+            task_role_id: implementer_role_id,
+            actor_kind: ActorKind::Human,
+            actor_id: fixture.user_id.clone(),
+            status: db::RoleMembershipStatus::Active,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("implementer membership");
+
+    let unit_id = "auto-integration-visibility-unit".to_owned();
+    let source_workspace_id = new_uuid_v4();
+    let target_workspace_id = new_uuid_v4();
+    let group_id = new_uuid_v4();
+    sqlx::query(
+        "INSERT INTO work_unit (
+             id, task_id, parent_work_unit_id, title, scope, status, role,
+             assigned_actor_kind, assigned_actor_id, requires_integration,
+             provenance_kind, provenance_id, provenance_actor_kind,
+             review_approval_gate_id, review_approval_line_id,
+             created_by_kind, created_by_id, version, created_at, updated_at
+         ) VALUES (?, ?, NULL, 'Automatic integration result', 'Exact result', 'completed',
+                   'implementer', NULL, NULL, 1, NULL, NULL, NULL, NULL, NULL,
+                   'human', ?, 2, ?, ?)",
+    )
+    .bind(&unit_id)
+    .bind(&fixture.task_id)
+    .bind(&fixture.user_id)
+    .bind(&now)
+    .bind(&now)
+    .execute(fixture.db.pool())
+    .await
+    .expect("completed integration WorkUnit");
+    WorkspaceRepo::create_group_for_work_unit(
+        &*fixture.db,
+        CreateWorkspaceGroup {
+            id: group_id.clone(),
+            task_id: fixture.task_id.clone(),
+            work_unit_id: unit_id.clone(),
+            root_path: workspace_root
+                .path()
+                .join("group")
+                .to_string_lossy()
+                .into_owned(),
+            created_at: now.clone(),
+        },
+    )
+    .await
+    .expect("workspace group");
+    let source_workspace = WorkUnitWorkspaceRepo::create_for_work_unit(
+        &*fixture.db,
+        CreateWorkUnitWorkspace {
+            workspace: CreateWorkspace {
+                id: source_workspace_id.clone(),
+                task_id: fixture.task_id.clone(),
+                repo_id: repo_id.clone(),
+                worktree_path: workspace_root
+                    .path()
+                    .join("source")
+                    .to_string_lossy()
+                    .into_owned(),
+                branch: "source".to_owned(),
+                status: WorkspaceStatus::Ready,
+                before_sha: Some("base-sha".to_owned()),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            work_unit_id: unit_id.clone(),
+            workspace_group_id: group_id,
+        },
+    )
+    .await
+    .expect("source workspace");
+    let target_workspace = WorkspaceRepo::create(
+        &*fixture.db,
+        CreateWorkspace {
+            id: target_workspace_id,
+            task_id: fixture.task_id.clone(),
+            repo_id: repo_id.clone(),
+            worktree_path: workspace_root
+                .path()
+                .join("target")
+                .to_string_lossy()
+                .into_owned(),
+            branch: "target".to_owned(),
+            status: WorkspaceStatus::Ready,
+            before_sha: Some("base-sha".to_owned()),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("target integration workspace");
+
+    let execution_id = new_uuid_v4();
+    sqlx::query(
+        "INSERT INTO execution (
+             id, task_id, agent_id, role, status, workspace_id, after_sha,
+             created_at, updated_at, actor_kind, actor_id
+         ) VALUES (?, ?, NULL, 'implementer', 'completed', ?, 'result-sha', ?, ?, 'human', ?)",
+    )
+    .bind(&execution_id)
+    .bind(&fixture.task_id)
+    .bind(&source_workspace.id)
+    .bind(&now)
+    .bind(&now)
+    .bind(&fixture.user_id)
+    .execute(fixture.db.pool())
+    .await
+    .expect("completed result Execution");
+    sqlx::query("UPDATE execution SET work_unit_id = ?, work_unit_version = 1 WHERE id = ?")
+        .bind(&unit_id)
+        .bind(&execution_id)
+        .execute(fixture.db.pool())
+        .await
+        .expect("bind completed Execution to WorkUnit");
+
+    let admission = db::AdmitWorkUnitAutoIntegration {
+        receipt_id: new_uuid_v4(),
+        task_id: fixture.task_id.clone(),
+        work_unit_id: unit_id.clone(),
+        work_unit_version: 2,
+        execution_id: execution_id.clone(),
+        idempotency_key: "auto-integration-visibility".to_owned(),
+        authorization_version: 2,
+        team_digest: "a".repeat(64),
+        envelope_digest: "b".repeat(64),
+        envelope_allows_repository_write: true,
+        envelope_allows_integration: true,
+        caller_user_id: fixture.user_id.clone(),
+        dispatch_version: 1,
+        lifecycle_version: 1,
+        lifecycle_state: "active".to_owned(),
+        source: db::WorkUnitAutoIntegrationSource {
+            kind: db::WorkUnitAutoIntegrationSourceKind::QualityRequest,
+            id: "quality-visibility".to_owned(),
+            version: Some(1),
+            digest: "c".repeat(64),
+            plan_artifact_id: None,
+            plan_digest: None,
+            authorization_binding_id: None,
+        },
+        created_at: "2000-01-01T00:00:00Z".to_owned(),
+    };
+    WorkUnitRepo::record_auto_integration_failure(
+        &*fixture.db,
+        admission,
+        "automatic_integration_failed",
+        "exact pre-admission integration failure",
+        "2000-01-01T00:01:00Z",
+    )
+    .await
+    .expect("persist terminal auto-integration failure");
+
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .expect("overview with auto-integration failure");
+    let failure = overview
+        .blockers
+        .iter()
+        .find(|blocker| blocker.code == "integration.failed")
+        .expect("terminal auto receipt is visible without a parent integration");
+    assert!(failure.message.contains("automatic_integration_failed"));
+    assert!(failure
+        .message
+        .contains("exact pre-admission integration failure"));
+
+    let integration_id = new_uuid_v4();
+    sqlx::query(
+        "INSERT INTO work_unit_integration (
+             id, task_id, work_unit_id, execution_id, source_workspace_id,
+             source_branch, source_sha, target_workspace_id, target_branch,
+             target_before_sha, target_after_sha, operation_idempotency_key,
+             outcome, conflict_metadata_json, version, started_at, finished_at,
+             created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'source', 'result-sha', ?, 'target',
+                   'base-sha', NULL, 'manual-integration-visibility', 'running',
+                   NULL, 1, ?, NULL, ?, ?)",
+    )
+    .bind(&integration_id)
+    .bind(&fixture.task_id)
+    .bind(&unit_id)
+    .bind(&execution_id)
+    .bind(&source_workspace_id)
+    .bind(&target_workspace.id)
+    .bind(&now)
+    .bind(&now)
+    .bind(&now)
+    .execute(fixture.db.pool())
+    .await
+    .expect("newer manual integration attempt");
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .expect("overview with newer manual integration");
+    assert!(overview
+        .blockers
+        .iter()
+        .any(|blocker| blocker.code == "integration.running"));
+    assert!(!overview
+        .blockers
+        .iter()
+        .any(|blocker| blocker.code == "integration.failed"));
+
+    sqlx::query(
+        "UPDATE work_unit_integration
+         SET outcome = 'success', target_after_sha = 'after-sha',
+             finished_at = ?, updated_at = ?, version = version + 1
+         WHERE id = ?",
+    )
+    .bind(&now)
+    .bind(&now)
+    .bind(&integration_id)
+    .execute(fixture.db.pool())
+    .await
+    .expect("successful manual integration");
+    let overview = fixture
+        .service
+        .overview(&fixture.task_id, &fixture.user_id)
+        .await
+        .expect("overview after successful integration");
+    assert!(!overview
+        .blockers
+        .iter()
+        .any(|blocker| blocker.code.starts_with("integration.")));
 }
 
 #[tokio::test]

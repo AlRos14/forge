@@ -245,12 +245,7 @@ export function TaskCoordinationPanel({
   const createIntervention = useCreateTaskIntervention()
   const execute = useExecuteTaskCoordinationPlan()
   const planExecutionAction = overview
-    ? derivePlanExecutionAction(
-        overview,
-        plan,
-        workUnitsQuery.data ?? [],
-        workUnitsState,
-      )
+    ? derivePlanExecutionAction(overview, plan, workUnitsQuery.data ?? [], workUnitsState)
     : null
   const planExecutionPaused = overview?.dispatch.state === 'paused'
   const planAuthorizationChanged = Boolean(
@@ -857,7 +852,7 @@ export function TaskCoordinationPanel({
                 : undefined
               return (
                 <li key={`${blocker.code}:${index}`} className="min-w-0 break-words">
-                  {readableCoordinationCode(blocker.code)}
+                  {readableCoordinationCode(blocker.code, blocker.message)}
                   {blocker.actor_ref ? (
                     <div className="mt-1">
                       <ActorIdentity
@@ -1422,8 +1417,8 @@ export function TaskCoordinationPanel({
             >
               The Task authorization changed after this plan was prepared. Approving and executing
               revalidates this exact plan against the current authorization. Compatible changes can
-              reuse the same plan; an incompatible team, scope, or envelope change returns a concrete
-              error instead of creating its WorkUnits.
+              reuse the same plan; an incompatible team, scope, or envelope change returns a
+              concrete error instead of creating its WorkUnits.
             </p>
           ) : null}
           {batchScopedCoordination ? (

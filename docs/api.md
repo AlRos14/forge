@@ -26,7 +26,7 @@ own workspace. Gate evaluation verifies the report against the durable
 review-subject relation and source attempt. A WorkUnit-scoped review Gate
 targets the reviewed WorkUnit, rather than its separate reviewer WorkUnit.
 
-Forge exposes the versioned REST API at `/api/v1`. This reference describes the 0.9.3 public contract through migration V187 for Project, Task, Actor, TaskRole, RoleMembership, Execution, HarnessSession, WorkUnit, Workspace, collaboration, Artifact, Review, Validation, Evidence, Gate, and TaskLifecycle records. M1 adds Task and WorkUnit repository associations from V181; M2 adds grouped WorkUnit workspaces, exact per-repository Execution results, and repository-scoped review and validation projections from V182; M3 adds per-repository integration/PR batches, repository-aware dependency handoffs, and repository-set replan projections from V183; review ranges, coverage, policy and finding authority are recorded from V184–V185.
+Forge exposes the versioned REST API at `/api/v1`. This reference describes the 0.9.3 public contract through migration V190 for Project, Task, Actor, TaskRole, RoleMembership, Execution, HarnessSession, WorkUnit, Workspace, collaboration, Artifact, Review, Validation, Evidence, Gate, and TaskLifecycle records. M1 adds Task and WorkUnit repository associations from V181; M2 adds grouped WorkUnit workspaces, exact per-repository Execution results, and repository-scoped review and validation projections from V182; M3 adds per-repository integration/PR batches, repository-aware dependency handoffs, and repository-set replan projections from V183; review ranges, coverage, policy and finding authority are recorded from V184–V185.
 
 > The orchestrator owns work. The harness owns cognition.
 
@@ -521,6 +521,22 @@ TaskLifecycle authority and does not create Executions directly in the request.
 | `POST /tasks/{id}/rework` | Create or replay one correction plus new-review round from an exact request-changes ReviewReport whose subject names the reviewed WorkUnit and version. Supply `correction_role_id`; the next review role comes from the producer role's persisted route. The operation checks current authority, independence, and the per-Task rework budget, then returns the exact units and review subject. A transaction that observes concurrent pause or cancellation returns `409 task_dispatch_paused` or `409 task_dispatch_cancelled`. |
 | `GET /tasks/{id}/rework/automation` | Read durable automatic rework intents and their `pending`, `completed`, `blocked`, or `cancelled` state. A paused Task retains a pending intent; after resume the processor revalidates the captured TaskRole configuration, Execution snapshot, membership, exact subject, Actors, and round budget. `reconciled_manual_receipt_id` identifies the exact manual receipt when it fulfilled an automatic intent. |
 
+While dispatch is `running`, a current `prepare_and_execute` authorization
+with repository-write and integration grants also permits deterministic local
+integration of exact completed plan, quality, and rework results. V189 records
+the exact source, WorkUnit version, completed Execution, authorization and
+idempotency key alongside integration admission. A compatible V188 plan binding
+preserves the original plan. Pause, revocation, stale authority, and terminal
+integration failures prevent a fresh automatic attempt. This operation updates
+the local Task integration workspace; publication and final Task merge retain
+their separate authority.
+
+Coordination overview blockers include `integration.pending`,
+`integration.running`, `integration.conflict`, `integration.failed`, and
+`integration.rejected`, plus `coordination.orchestrator_failure` for an
+unresolved failed coordinator wake. Their messages identify the durable cause.
+Dispatch intent alone does not establish an active Agent Execution.
+
 Automatic rework is created only from a newly recorded exact `request_changes`
 ReviewReport produced under an unchanged admitted role configuration. Replay and
 concurrent consumers share one policy/report/subject key and the atomic rework
@@ -538,11 +554,17 @@ advances the line and makes the earlier evaluation ineligible for a consumer.
 
 A WorkUnit state in the preflight response is one of `ready`, `running`,
 `waiting_dependency`, `waiting_human`, `awaiting_acceptance`,
-`awaiting_review_approval`, `awaiting_integration`, `unassigned`, `blocked`,
+`awaiting_review_approval`, `awaiting_review_checkpoint`, `awaiting_integration`, `unassigned`, `blocked`,
 `completed`, or `cancelled`.
 An open WorkUnit with a completed result is `awaiting_acceptance` and receives
 no automatic retry. A Human-assigned WorkUnit is `waiting_human` and creates no
-synthetic Execution.
+synthetic Execution. A consumer waiting for a declared plan boundary is
+`awaiting_review_checkpoint`; its reason names the checkpoint, repository and
+integrated head. The coordination overview exposes the same cause as
+`review.checkpoint.pending`. Its workspace preparation and Execution admission
+wait for that exact boundary's current passing review. Reviewer WorkUnits and
+members still producing the boundary can run without waiting on their own pass.
+Provider Start rechecks the boundary after admission.
 
 ## Executions and HarnessSessions
 

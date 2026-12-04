@@ -513,6 +513,8 @@ impl ProjectRepo for SqliteDb {
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM handoff_work_unit WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM work_unit_auto_integration_receipt WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM work_unit_integration WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM work_unit_dependency WHERE task_id IN

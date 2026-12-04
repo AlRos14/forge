@@ -13,6 +13,8 @@ import {
   useTaskCoordinationQuery,
   useTaskGatesQuery,
   useTaskLifecycleTransitionsQuery,
+  useTaskReviewCheckpointsQuery,
+  useTaskReviewCoverageQuery,
   useTaskReviewLinesQuery,
   useTaskQuery,
   useProjectQuery,
@@ -162,6 +164,8 @@ export function TaskDetailPage({
   const executionsQuery = useExecutionsQuery(taskId)
   const reviewsQuery = useReviewsQuery(taskId)
   const reviewLinesQuery = useTaskReviewLinesQuery(taskId)
+  const reviewCoverageQuery = useTaskReviewCoverageQuery(taskId)
+  const reviewCheckpointsQuery = useTaskReviewCheckpointsQuery(taskId)
   const validationsQuery = useValidationsQuery(taskId)
   const gatesQuery = useTaskGatesQuery(taskId)
   const workUnitsQuery = useTaskWorkUnitsQuery(taskId)
@@ -706,6 +710,22 @@ export function TaskDetailPage({
                 workUnitsState={workUnitsState}
                 onRetryWorkUnits={() => void workUnitsQuery.refetch()}
                 reviewLines={reviewLinesQuery.data ?? []}
+                reviewCheckpoints={reviewCheckpointsQuery.data?.items ?? []}
+                reviewCheckpointsState={
+                  reviewCheckpointsQuery.isError
+                    ? 'error'
+                    : reviewCheckpointsQuery.data === undefined
+                      ? 'loading'
+                      : 'loaded'
+                }
+                reviewCoverage={reviewCoverageQuery.data?.repositories ?? []}
+                reviewCoverageState={
+                  reviewCoverageQuery.isError
+                    ? 'error'
+                    : reviewCoverageQuery.data === undefined
+                      ? 'loading'
+                      : 'loaded'
+                }
                 gates={gatesQuery.data ?? []}
                 agents={agents}
                 members={members}
@@ -871,6 +891,7 @@ export function TaskDetailPage({
                     waiting_dependency: 'Waiting for prerequisite work',
                     awaiting_acceptance: 'Result needs acceptance',
                     awaiting_review_approval: 'Waiting for review approval',
+                    awaiting_review_checkpoint: 'Waiting for prerequisite checkpoint review',
                     awaiting_integration: 'Waiting for integration',
                     awaiting_recovery: 'Needs recovery',
                     unassigned: 'Needs an assignment',

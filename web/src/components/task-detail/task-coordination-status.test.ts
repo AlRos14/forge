@@ -762,8 +762,229 @@ describe('coordination next action', () => {
     expect(next.summary).toMatch(/Human work is waiting/i)
   })
 
+  it('shows the exact prerequisite checkpoint instead of asking for more preparation', () => {
+    const message = 'WorkUnit backend waits for identity-iam-boundary at integrated head abc123.'
+    const next = deriveCoordinationNextAction(
+      overview({
+        blockers: [
+          { code: 'review.checkpoint.pending', message, task_role_id: null, actor_ref: null },
+        ],
+      }),
+      request({ state: 'materialized' }),
+      plan({ state: 'materialized', materialization: materialization() }),
+      { workUnits: [workUnit()], workUnitsState: 'loaded' },
+    )
+    expect(next.kind).toBe('wait')
+    expect(next.owner).toBe('Forge review')
+    expect(next.detail).toBe(message)
+    expect(readableCoordinationCode('review.checkpoint.pending', message)).toBe(message)
+  })
+
+  it('shows completed work waiting for integration instead of a dispatcher wait', () => {
+    const message =
+      'WorkUnit unit-1 is complete and requires integration, but waiting for its first integration attempt.'
+    const next = deriveCoordinationNextAction(
+      overview({
+        blockers: [
+          {
+            code: 'integration.pending',
+            message,
+            task_role_id: null,
+            actor_ref: null,
+          },
+        ],
+      }),
+      request({ state: 'materialized' }),
+      plan({ state: 'materialized', materialization: materialization() }),
+      {
+        workUnits: [
+          workUnit({
+            status: 'completed',
+            requires_integration: true,
+            readiness: { ...workUnit().readiness, awaiting_integration: true },
+          }),
+        ],
+        workUnitsState: 'loaded',
+      },
+    )
+    expect(next.kind).toBe('wait')
+    expect(next.owner).toMatch(/integration/i)
+    expect(next.summary).toMatch(/waiting for integration/i)
+    expect(next.detail).toContain(message)
+    expect(next.detail).toMatch(/no open WorkUnit currently records an active Execution/i)
+  })
+
+  it('does not call integration waiting when other WorkUnits are executing', () => {
+    const message =
+      'WorkUnit unit-1 is complete and requires integration, but waiting for its first integration attempt.'
+    const next = deriveCoordinationNextAction(
+      overview({
+        blockers: [
+          {
+            code: 'integration.pending',
+            message,
+            task_role_id: null,
+            actor_ref: null,
+          },
+        ],
+      }),
+      request({ state: 'materialized' }),
+      plan({ state: 'materialized', materialization: materialization() }),
+      {
+        workUnits: [
+          workUnit({
+            id: 'completed-unit',
+            status: 'completed',
+            requires_integration: true,
+            readiness: { ...workUnit().readiness, awaiting_integration: true },
+          }),
+          workUnit({
+            id: 'running-unit',
+            readiness: { ...workUnit().readiness, active_execution_ids: ['execution-1'] },
+          }),
+        ],
+        workUnitsState: 'loaded',
+      },
+    )
+    expect(next.kind).toBe('wait')
+    expect(next.tone).toBe('info')
+    expect(next.summary).toMatch(/Agent work is running/)
+    expect(next.detail).toMatch(/1 WorkUnit currently record an active Execution/)
+    expect(next.summary).not.toMatch(/waiting for integration/i)
+  })
+
+  it('asks for resume before claiming pending integration is progressing', () => {
+    const message =
+      'WorkUnit unit-1 is complete and requires integration, but waiting for its first integration attempt.'
+    const next = deriveCoordinationNextAction(
+      overview({
+        dispatch: {
+          task_id: 'task-1',
+          state: 'paused',
+          version: 2,
+          requested_by: null,
+          reason: null,
+          created_at: '',
+          updated_at: '',
+        },
+        blockers: [
+          { code: 'integration.pending', message, task_role_id: null, actor_ref: null },
+        ],
+      }),
+      request({ state: 'materialized' }),
+      plan({ state: 'materialized', materialization: materialization() }),
+    )
+    expect(next.kind).toBe('resume')
+    expect(next.owner).toBe('You')
+    expect(next.summary).toMatch(/paused/i)
+    expect(next.detail).toMatch(/Resume this Task/)
+    expect(next.detail).toContain(message)
+    expect(next.summary).not.toMatch(/Forge integration/)
+  })
+
+  it('reports the lifecycle block before a running integration wait', () => {
+    const message = 'WorkUnit unit-1 completed and its integration is running.'
+    const next = deriveCoordinationNextAction(
+      overview({
+        lifecycle: {
+          task_id: 'task-1',
+          state: 'blocked',
+          version: 3,
+          reason_kind: 'execution_failed',
+          reason_ref: 'execution-1',
+          created_at: '',
+          updated_at: '',
+        },
+        blockers: [
+          { code: 'integration.running', message, task_role_id: null, actor_ref: null },
+        ],
+      }),
+      request({ state: 'materialized' }),
+      plan({ state: 'materialized', materialization: materialization() }),
+    )
+    expect(next.kind).toBe('blocked')
+    expect(next.summary).toMatch(/lifecycle is blocked/i)
+    expect(next.detail).toMatch(/execution failed/i)
+    expect(next.detail).toMatch(/execution-1/)
+    expect(next.detail).toContain(message)
+    expect(next.summary).not.toMatch(/Integration is in progress/)
+  })
+
+  it('keeps an exact integration conflict visible while dispatch is paused', () => {
+    const message = 'WorkUnit unit-1 completed but its latest integration attempt conflicted.'
+    const next = deriveCoordinationNextAction(
+      overview({
+        dispatch: {
+          task_id: 'task-1',
+          state: 'paused',
+          version: 2,
+          requested_by: null,
+          reason: null,
+          created_at: '',
+          updated_at: '',
+        },
+        blockers: [
+          { code: 'integration.conflict', message, task_role_id: null, actor_ref: null },
+        ],
+      }),
+      request({ state: 'materialized' }),
+      plan({ state: 'materialized', materialization: materialization() }),
+    )
+    expect(next.kind).toBe('blocked')
+    expect(next.summary).toMatch(/integration needs attention/i)
+    expect(next.detail).toBe(message)
+  })
+
+  it('turns an integration conflict into a blocked next action with the exact cause', () => {
+    const message = 'WorkUnit unit-1 completed but its latest integration attempt conflicted.'
+    const next = deriveCoordinationNextAction(
+      overview({
+        blockers: [
+          {
+            code: 'integration.conflict',
+            message,
+            task_role_id: null,
+            actor_ref: null,
+          },
+        ],
+      }),
+      request({ state: 'materialized' }),
+      plan({ state: 'materialized', materialization: materialization() }),
+    )
+    expect(next.kind).toBe('blocked')
+    expect(next.tone).toBe('blocked')
+    expect(next.summary).toMatch(/integration needs attention/i)
+    expect(next.detail).toBe(message)
+  })
+
+  it('surfaces an unresolved coordinator failure with its exact durable error', () => {
+    const message =
+      'Coordinator wake wake-1 failed: invalid operation: Proposal must name a protected action.'
+    const next = deriveCoordinationNextAction(
+      overview({
+        blockers: [
+          {
+            code: 'coordination.orchestrator_failure',
+            message,
+            task_role_id: 'role-1',
+            actor_ref: { kind: 'agent', id: 'agent-1' },
+          },
+        ],
+      }),
+      null,
+      null,
+    )
+    expect(next.kind).toBe('blocked')
+    expect(next.summary).toMatch(/coordinator turn failed/i)
+    expect(next.detail).toContain(message)
+    expect(next.detail).toMatch(/durable progress clears/i)
+  })
+
   it('renders readable codes and quality budget state', () => {
     expect(readableCoordinationCode('coordination.paused')).toMatch(/paused/i)
+    expect(
+      readableCoordinationCode('coordination.orchestrator_failure', 'exact wake failure'),
+    ).toBe('exact wake failure')
     expect(isQualityBudgetExhausted(overview({ quality_request_count: 8 }))).toBe(true)
   })
 

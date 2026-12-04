@@ -167,6 +167,8 @@ impl TaskLifecycleService {
             .ok_or_else(|| ServiceError::not_found("task lifecycle", task.id.clone()))?;
         let dispatch = self.get_dispatch(&task.id).await?;
         let work_units = WorkUnitRepo::list_by_task(&*self.db, &task.id).await?;
+        let review_barrier_messages =
+            crate::review_range::barrier::pending_blocker_messages(&self.db, &task.id).await?;
         let recovery_required_work_units =
             ExecutionRepo::list_work_unit_recovery_required_candidates(&*self.db)
                 .await?
@@ -363,6 +365,7 @@ impl TaskLifecycleService {
             } else {
                 true
             };
+            let review_barrier_message = review_barrier_messages.get(&unit.id).cloned();
             let awaiting_review_approval = if let (Some(gate_id), Some(line_id)) = (
                 unit.review_approval_gate_id.as_deref(),
                 unit.review_approval_line_id.as_deref(),
@@ -469,6 +472,11 @@ impl TaskLifecycleService {
                 WorkUnitStatus::Open if !unsatisfied_dependency_ids.is_empty() => (
                     "waiting_dependency",
                     Some("one or more prerequisites are unsatisfied"),
+                    None,
+                ),
+                WorkUnitStatus::Open if review_barrier_message.is_some() => (
+                    "awaiting_review_checkpoint",
+                    review_barrier_message.as_deref(),
                     None,
                 ),
                 WorkUnitStatus::Open if !result_available => (

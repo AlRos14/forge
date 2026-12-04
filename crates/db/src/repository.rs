@@ -918,6 +918,53 @@ pub trait WorkUnitRepo: Send + Sync {
         input: CreateWorkUnitIntegration,
         event: CreateDomainEvent,
     ) -> Result<CollaborationWrite<WorkUnitIntegration>>;
+    async fn get_auto_integration_receipt_by_key(
+        &self,
+        task_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>>;
+    async fn get_auto_integration_receipt_for_result(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+        execution_id: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>>;
+    async fn get_running_auto_integration_receipt_for_work_unit(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>>;
+    /// Revalidate only the authority pinned by an already-admitted automatic
+    /// continuation, without requiring its original source to still be the
+    /// fresh selectable origin.
+    async fn automatic_integration_receipt_authority_is_current(
+        &self,
+        receipt: &WorkUnitAutoIntegrationReceipt,
+    ) -> Result<bool>;
+    /// Admit one automatic local continuation and insert the parent
+    /// integration row and its immutable receipt in one `BEGIN IMMEDIATE`
+    /// transaction. Every authorization and exact-source fence is revalidated
+    /// against durable state here, not only in the caller's preflight.
+    async fn begin_automatic_integration(
+        &self,
+        input: CreateWorkUnitIntegration,
+        admission: AdmitWorkUnitAutoIntegration,
+        event: CreateDomainEvent,
+    ) -> Result<AutomaticWorkUnitIntegrationWrite>;
+    /// Record a terminal failure that happened before the parent integration
+    /// row could be admitted. The deterministic key prevents a fresh automatic
+    /// attempt for the same exact source and result.
+    async fn record_auto_integration_failure(
+        &self,
+        admission: AdmitWorkUnitAutoIntegration,
+        failure_code: &str,
+        failure_message: &str,
+        finished_at: &str,
+    ) -> Result<WorkUnitAutoIntegrationReceipt>;
+    async fn finish_auto_integration_receipt(
+        &self,
+        input: FinishWorkUnitAutoIntegration,
+    ) -> Result<WorkUnitAutoIntegrationReceipt>;
     async fn record_integration(
         &self,
         input: RecordWorkUnitIntegration,
@@ -2576,6 +2623,22 @@ pub struct CreateWorkUnitIntegration {
     pub operation_idempotency_key: String,
     pub started_at: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomaticWorkUnitIntegrationWrite {
+    pub integration: CollaborationWrite<WorkUnitIntegration>,
+    pub receipt: WorkUnitAutoIntegrationReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishWorkUnitAutoIntegration {
+    pub task_id: String,
+    pub idempotency_key: String,
+    pub state: WorkUnitAutoIntegrationState,
+    pub failure_code: Option<String>,
+    pub failure_message: Option<String>,
+    pub finished_at: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

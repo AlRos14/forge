@@ -923,6 +923,149 @@ pub struct WorkUnitIntegration {
     pub updated_at: String,
 }
 
+/// Exact immutable origin that authorizes one automatic local WorkUnit
+/// integration continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkUnitAutoIntegrationSourceKind {
+    PlanMaterialization,
+    QualityRequest,
+    ReworkIntent,
+}
+
+impl fmt::Display for WorkUnitAutoIntegrationSourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::PlanMaterialization => "plan_materialization",
+            Self::QualityRequest => "quality_request",
+            Self::ReworkIntent => "rework_intent",
+        })
+    }
+}
+
+impl FromStr for WorkUnitAutoIntegrationSourceKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "plan_materialization" => Ok(Self::PlanMaterialization),
+            "quality_request" => Ok(Self::QualityRequest),
+            "rework_intent" => Ok(Self::ReworkIntent),
+            other => Err(format!(
+                "unknown WorkUnit auto-integration source kind: {other}"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnitAutoIntegrationSource {
+    pub kind: WorkUnitAutoIntegrationSourceKind,
+    pub id: String,
+    /// Exact row version: materialization plan version, quality-request
+    /// version, or rework round.
+    pub version: Option<i64>,
+    pub digest: String,
+    pub plan_artifact_id: Option<String>,
+    pub plan_digest: Option<String>,
+    pub authorization_binding_id: Option<String>,
+}
+
+/// The durable authority snapshot read immediately before automatic local
+/// integration. The repository revalidates it inside the `BEGIN IMMEDIATE`
+/// transaction that inserts the parent `work_unit_integration` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmitWorkUnitAutoIntegration {
+    pub receipt_id: String,
+    pub task_id: String,
+    pub work_unit_id: String,
+    pub work_unit_version: i64,
+    pub execution_id: String,
+    pub idempotency_key: String,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub envelope_allows_repository_write: bool,
+    pub envelope_allows_integration: bool,
+    pub caller_user_id: String,
+    pub dispatch_version: i64,
+    pub lifecycle_version: i64,
+    pub lifecycle_state: String,
+    pub source: WorkUnitAutoIntegrationSource,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkUnitAutoIntegrationState {
+    Running,
+    Succeeded,
+    Conflict,
+    Failed,
+}
+
+impl fmt::Display for WorkUnitAutoIntegrationState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Conflict => "conflict",
+            Self::Failed => "failed",
+        })
+    }
+}
+
+impl FromStr for WorkUnitAutoIntegrationState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "conflict" => Ok(Self::Conflict),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("unknown WorkUnit auto-integration state: {other}")),
+        }
+    }
+}
+
+impl WorkUnitAutoIntegrationState {
+    pub fn is_terminal(self) -> bool {
+        self != Self::Running
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnitAutoIntegrationReceipt {
+    pub id: String,
+    pub task_id: String,
+    pub work_unit_id: String,
+    pub work_unit_version: i64,
+    pub execution_id: String,
+    pub work_unit_integration_id: Option<String>,
+    pub idempotency_key: String,
+    pub source_kind: WorkUnitAutoIntegrationSourceKind,
+    pub source_id: String,
+    pub source_version: Option<i64>,
+    pub source_digest: String,
+    pub plan_artifact_id: Option<String>,
+    pub plan_digest: Option<String>,
+    pub authorization_binding_id: Option<String>,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub caller_user_id: String,
+    pub dispatch_version: i64,
+    pub lifecycle_version: i64,
+    pub lifecycle_state: String,
+    pub state: WorkUnitAutoIntegrationState,
+    pub failure_code: Option<String>,
+    pub failure_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkUnitRepositoryIntegrationOutcome {

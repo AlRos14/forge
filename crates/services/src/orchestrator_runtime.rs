@@ -2591,6 +2591,7 @@ impl OrchestratorRuntime {
                 "role": unit.role,
                 "assigned_actor": unit.assigned_actor,
                 "requires_integration": unit.requires_integration,
+                "version": unit.version,
                 "dependencies_satisfied": dependencies_satisfied,
                 "active_execution_ids": active_execution_ids,
                 "scope_ready": scope_ready,
@@ -4496,10 +4497,14 @@ fn truncate(value: &str, max_chars: usize) -> String {
     }
 }
 
-fn render_orchestrator_prompt(wake: &OrchestratorWake, context: &Value) -> String {
+fn orchestrator_action_examples(
+    task_id: &str,
+    work_unit_id: Option<&str>,
+    context: &Value,
+) -> OrchestratorResponse {
     // Describe the existing typed output, rather than asking the harness to
     // guess required fields from action names alone.
-    let action_examples = OrchestratorResponse {
+    OrchestratorResponse {
         actions: vec![
             OrchestratorAction::Message {
                 target: ActionTarget::Task,
@@ -4527,21 +4532,46 @@ fn render_orchestrator_prompt(wake: &OrchestratorWake, context: &Value) -> Strin
             },
             OrchestratorAction::Proposal {
                 target: ProposalTarget {
-                    kind: ProposalTargetKind::Task,
-                    id: wake.task_id.clone(),
+                    kind: if work_unit_id.is_some() {
+                        ProposalTargetKind::WorkUnit
+                    } else {
+                        ProposalTargetKind::Task
+                    },
+                    id: work_unit_id.unwrap_or(task_id).to_owned(),
                 },
-                action: "Describe the proposed operation".to_owned(),
+                action: "stop".to_owned(),
                 reason: "Explain why a decision is needed".to_owned(),
-                target_version: None,
+                target_version: Some(
+                    work_unit_id
+                        .and_then(|id| {
+                            context["work_units"]
+                                .as_array()?
+                                .iter()
+                                .find(|unit| unit["id"].as_str() == Some(id))?["version"]
+                                .as_i64()
+                        })
+                        .or_else(|| {
+                            work_unit_id
+                                .is_none()
+                                .then(|| context["task"]["version"].as_i64())
+                                .flatten()
+                        })
+                        .unwrap_or(1),
+                ),
                 target_digest: None,
             },
         ],
-    };
+    }
+}
+
+fn render_orchestrator_prompt(wake: &OrchestratorWake, context: &Value) -> String {
+    let action_examples =
+        orchestrator_action_examples(&wake.task_id, wake.work_unit_id.as_deref(), context);
     let examples =
         serde_json::to_string(&action_examples).expect("typed action examples serialize");
     format!(
         "You are the Actor holding the exact admitted orchestration-capable TaskRole for this Task. Direct work through collaboration records. This execution has a read-only isolated context and must not modify repository files.\n\
-         Return exactly one JSON object with an `actions` array. Supported action types are `message`, `handoff`, `create_work_unit`, and `proposal`. WorkUnit creation is limited to four bounded records per Execution and never starts work by itself. A WorkUnit-scoped wake may only reference that exact WorkUnit and may create a child under it. A Handoff expresses work intent and never changes RoleMembership. A Proposal never executes its action. Do not claim that stop, cancel, reassign, discard, invalidate, merge, or override occurred. If no action is needed, return `{{\"actions\":[]}}`.\n\
+         Return exactly one JSON object with an `actions` array. Supported action types are `message`, `handoff`, `create_work_unit`, and `proposal`. WorkUnit creation is limited to four bounded records per Execution and never starts work by itself. A WorkUnit-scoped wake may only reference that exact WorkUnit and may create a child under it. A Handoff expresses work intent and never changes RoleMembership. A Proposal never executes its action. Its `action` must be exactly one of `stop`, `cancel`, `reassign`, `discard`, `invalidate`, `merge`, or `override`; put explanations in `reason`, and bind the current target version or digest. Do not put prose or integration requests in `action`. Authorized local WorkUnit integration and commit-range review scheduling are deterministic Forge operations; do not invent a proposal action to perform them. Report actual integration blockers as messages. Do not claim that stop, cancel, reassign, discard, invalidate, merge, or override occurred. If no action is needed, return `{{\"actions\":[]}}`.\n\
          Action shape examples (not a request to execute these actions): {examples}. Replace placeholder values with exact identities from context; do not invent fields or emit every example. For Actor targets use {{\"kind\":\"actor\",\"actor_kind\":\"human|agent\",\"actor_id\":\"exact-id\"}}.\n\
          Wake {} was caused by durable event {}. Runtime policy {} version {} digest {}; TaskRole policy version {} digest {}.\n\
          Task-scoped context follows as JSON:\n{}",
@@ -9236,6 +9266,38 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_owned(),
         };
         assert!(event_is_authored_by_member(&event, &actor));
+    }
+
+    #[test]
+    fn proposal_prompt_examples_bind_supported_action_and_exact_target_version() {
+        let context = json!({
+            "task": {"version": 7},
+            "work_units": [{"id": "unit", "version": 3}],
+        });
+        for (unit_id, expected_kind, expected_id, expected_version) in [
+            (None, ProposalTargetKind::Task, "task", 7),
+            (Some("unit"), ProposalTargetKind::WorkUnit, "unit", 3),
+        ] {
+            let examples = orchestrator_action_examples("task", unit_id, &context);
+            let serialized = serde_json::to_string(&examples).expect("examples serialize");
+            let examples: OrchestratorResponse =
+                serde_json::from_str(&serialized).expect("valid output contract");
+            let OrchestratorAction::Proposal {
+                target,
+                action,
+                reason,
+                target_version,
+                ..
+            } = examples.actions.last().expect("proposal example")
+            else {
+                panic!("proposal example missing");
+            };
+            assert!(is_protected_action(action));
+            assert!(!reason.is_empty());
+            assert_eq!(target.kind, expected_kind);
+            assert_eq!(target.id, expected_id);
+            assert_eq!(*target_version, Some(expected_version));
+        }
     }
 
     #[test]

@@ -12,17 +12,15 @@ import type {
   DaemonResponse,
   GateResponse,
   ProjectMemberResponse,
+  RepoReviewCoverageResponse,
+  ReviewCheckpointResponse,
   ReviewLineResponse,
   Task,
   TaskCoordinationOverviewResponse,
   TaskLaunchPreflightResponse,
   WorkUnitResponse,
 } from '@/types/generated'
-import {
-  deriveJourney,
-  type JourneyStage,
-  type JourneyStageStatus,
-} from './task-journey'
+import { deriveJourney, type JourneyStage, type JourneyStageStatus } from './task-journey'
 import {
   deriveReviewFindingsProjection,
   isReviewFindingsRequest,
@@ -75,6 +73,10 @@ export function TaskJourneyPanel({
   workUnitsState,
   onRetryWorkUnits,
   reviewLines,
+  reviewCheckpoints,
+  reviewCheckpointsState,
+  reviewCoverage,
+  reviewCoverageState,
   gates,
   agents,
   members,
@@ -90,6 +92,10 @@ export function TaskJourneyPanel({
   workUnitsState: ReviewFindingsDataState
   onRetryWorkUnits: () => void
   reviewLines: ReviewLineResponse[]
+  reviewCheckpoints: ReviewCheckpointResponse[]
+  reviewCheckpointsState: ReviewFindingsDataState
+  reviewCoverage: RepoReviewCoverageResponse[]
+  reviewCoverageState: ReviewFindingsDataState
   gates: GateResponse[]
   agents: AgentResponse[]
   members: ProjectMemberResponse[]
@@ -121,6 +127,10 @@ export function TaskJourneyPanel({
     dispatch: dispatch?.dispatch,
     workUnits,
     reviewLines,
+    reviewCheckpoints,
+    reviewCheckpointsState,
+    reviewCoverage,
+    reviewCoverageState,
     gates,
     qualityRequests: qualityQuery.data?.items ?? [],
     interventions: interventionsQuery.data?.items ?? [],
@@ -174,7 +184,7 @@ export function TaskJourneyPanel({
         <p className="mt-1 break-words text-sm opacity-90">{journey.nextDetail}</p>
         {journey.activeActors.length ? (
           <p className="mt-2 break-words text-xs opacity-80">
-            Assigned work actors:{' '}
+            Executing actors:{' '}
             {journey.activeActors
               .map(
                 (actor) =>
@@ -224,10 +234,14 @@ export function TaskJourneyPanel({
                     <p>Recheck WorkUnit: {reviewFindings.triage.review_work_unit_id}</p>
                   ) : null}
                   {reviewFindings.reworkIntent?.correction_work_unit_id ? (
-                    <p>Correction WorkUnit: {reviewFindings.reworkIntent.correction_work_unit_id}</p>
+                    <p>
+                      Correction WorkUnit: {reviewFindings.reworkIntent.correction_work_unit_id}
+                    </p>
                   ) : null}
                   {reviewFindings.reworkIntent?.review_work_unit_id ? (
-                    <p>Follow-up review WorkUnit: {reviewFindings.reworkIntent.review_work_unit_id}</p>
+                    <p>
+                      Follow-up review WorkUnit: {reviewFindings.reworkIntent.review_work_unit_id}
+                    </p>
                   ) : null}
                 </div>
               </details>
@@ -238,8 +252,7 @@ export function TaskJourneyPanel({
               <p className="mt-2 break-all">Request ID: {currentRequest.id}</p>
             </details>
           )}
-          {reviewFindings &&
-          (automationIntentsState === 'error' || workUnitsState === 'error') ? (
+          {reviewFindings && (automationIntentsState === 'error' || workUnitsState === 'error') ? (
             <Button
               size="sm"
               variant="outline"

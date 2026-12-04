@@ -89,6 +89,18 @@ vi.mock('@/api/hooks', async () => {
       isError: false,
       refetch: vi.fn(),
     }),
+    useTaskReviewCoverageQuery: () => ({
+      data: { task_id: 'task-1', review_policy_revision: null, repositories: [] },
+      isLoading: false,
+      isError: false,
+      refetch: vi.fn(),
+    }),
+    useTaskReviewCheckpointsQuery: () => ({
+      data: { items: [], next_cursor: null },
+      isLoading: false,
+      isError: false,
+      refetch: vi.fn(),
+    }),
     useValidationsQuery: () => ({ data: [], isLoading: false }),
     useTaskGatesQuery: () => ({
       data: pageMocks.gateKind

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type {
+  RepoReviewCoverageResponse,
+  ReviewCheckpointResponse,
   ReviewLineResponse,
   Task,
   TaskCoordinationOverviewResponse,
@@ -185,6 +187,50 @@ function reviewLine(overrides: Partial<ReviewLineResponse> = {}): ReviewLineResp
   }
 }
 
+function rangeCheckpoint(
+  overrides: Partial<ReviewCheckpointResponse> = {},
+): ReviewCheckpointResponse {
+  return {
+    id: 'checkpoint-1',
+    task_id: 'task-1',
+    repo_id: 'repo-1',
+    state: 'reviewed',
+    reasons: ['final'],
+    attempt: 1,
+    base_commit: 'a'.repeat(40),
+    head_commit: 'b'.repeat(40),
+    range_id: 'range-1',
+    review_work_unit_ids: ['review-unit-1'],
+    blocked_code: null,
+    blocked_commits: [],
+    version: 2,
+    created_at: '',
+    updated_at: '',
+    ...overrides,
+  }
+}
+
+function reviewCoverage(
+  overrides: Partial<RepoReviewCoverageResponse> = {},
+): RepoReviewCoverageResponse {
+  return {
+    repo_id: 'repo-1',
+    status: 'satisfied',
+    reason_code: null,
+    revision: 1,
+    base_commit: 'a'.repeat(40),
+    candidate_commit: 'b'.repeat(40),
+    frontier_commit: 'b'.repeat(40),
+    unreviewed_commits: 0,
+    ranges: [],
+    open_findings: { p0: 0, p1: 0, p2: 0, p3: 0 },
+    open_finding_ids: [],
+    active_checkpoint_id: null,
+    snapshot_digest: 'c'.repeat(64),
+    ...overrides,
+  }
+}
+
 function pendingPlan(
   state: 'proposed' | 'approved' = 'proposed',
 ): NonNullable<TaskCoordinationOverviewResponse['latest_plan']> {
@@ -207,6 +253,30 @@ function pendingPlan(
     version: 1,
     created_at: '',
     updated_at: '',
+  }
+}
+
+function materializedRangePlan(): NonNullable<TaskCoordinationOverviewResponse['latest_plan']> {
+  return {
+    ...pendingPlan('approved'),
+    state: 'materialized',
+    materialization: {
+      id: 'mat-range',
+      plan_artifact_id: 'artifact-1',
+      plan_digest: 'e'.repeat(64),
+      work_unit_ids: ['unit-1'],
+      receipt_digest: 'f'.repeat(64),
+      created_by: 'user-1',
+      created_at: '',
+    },
+    review_checkpoints: [
+      {
+        key: 'final-range',
+        after_work_unit_keys: ['implement'],
+        repository_ids: [],
+        reason: 'final',
+      },
+    ],
   }
 }
 
@@ -363,6 +433,275 @@ describe('guided journey projection', () => {
     const execution = journey.stages.find((stage) => stage.id === 'execution')
     expect(execution?.status).toBe('blocked')
     expect(execution?.summary).toMatch(/paused/i)
+  })
+
+  it('does not claim active actors just because the dispatch intent is running', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({
+        dispatch: {
+          task_id: 'task-1',
+          state: 'running',
+          version: 2,
+          requested_by: null,
+          reason: null,
+          created_at: '',
+          updated_at: '',
+        },
+      }),
+      workUnits: [workUnit()],
+    })
+    const execution = journey.stages.find((stage) => stage.id === 'execution')
+    expect(journey.activeActors).toEqual([])
+    expect(execution?.summary).toMatch(/0 active Execution/)
+    expect(execution?.detail).toMatch(/not evidence that an Agent is active/i)
+  })
+
+  it('shows only WorkUnits with an exact active Execution as executing actors', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview(),
+      workUnits: [
+        workUnit({
+          readiness: { ...workUnit().readiness, active_execution_ids: ['execution-1'] },
+        }),
+      ],
+    })
+    const execution = journey.stages.find((stage) => stage.id === 'execution')
+    expect(journey.activeActors).toEqual([{ kind: 'agent', id: 'agent-1' }])
+    expect(execution?.summary).toMatch(/1 active Execution/)
+    expect(execution?.detail).toMatch(/currently record an active Execution/i)
+  })
+
+  it('keeps completed WorkUnits visible as waiting for integration', () => {
+    const message = 'WorkUnit unit-1 is complete and requires integration.'
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({
+        blockers: [
+          {
+            code: 'integration.pending',
+            message,
+            task_role_id: null,
+            actor_ref: null,
+          },
+        ],
+      }),
+      workUnits: [
+        workUnit({
+          status: 'completed',
+          requires_integration: true,
+          readiness: { ...workUnit().readiness, awaiting_integration: true },
+        }),
+      ],
+    })
+    const execution = journey.stages.find((stage) => stage.id === 'execution')
+    const delivery = journey.stages.find((stage) => stage.id === 'delivery')
+    expect(execution?.status).toBe('waiting')
+    expect(execution?.summary).toMatch(/awaiting integration/)
+    expect(delivery?.status).toBe('waiting')
+    expect(delivery?.summary).toMatch(/Waiting for WorkUnit integration/)
+    expect(journey.nextSummary).toMatch(/waiting for integration/i)
+    expect(journey.blockers).toContain(message)
+  })
+
+  it('blocks delivery on an exact integration conflict while preserving completed history', () => {
+    const message = 'WorkUnit unit-1 completed but its latest integration attempt conflicted.'
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({
+        blockers: [
+          {
+            code: 'integration.conflict',
+            message,
+            task_role_id: null,
+            actor_ref: null,
+          },
+        ],
+      }),
+      workUnits: [
+        workUnit({
+          status: 'completed',
+          requires_integration: true,
+          readiness: { ...workUnit().readiness, awaiting_integration: true },
+        }),
+      ],
+    })
+    expect(journey.stages.find((stage) => stage.id === 'delivery')?.status).toBe('blocked')
+    expect(journey.stages.find((stage) => stage.id === 'delivery')?.detail).toBe(message)
+    expect(journey.nextSummary).toMatch(/integration needs attention/i)
+  })
+
+  it('describes automatic checkpoint review for a materialized range-review plan', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({
+        team: [
+          {
+            id: 'role-range-reviewer',
+            role: 'reviewer',
+            display_label: 'Range reviewer',
+            coordination_mode: 'independent',
+            capabilities: ['formal_review'],
+            configuration: {
+              schema_version: 1,
+              display_label: 'Range reviewer',
+              capabilities: ['formal_review'],
+              rework: null,
+            },
+            version: 1,
+            members: [
+              {
+                id: 'member-range-reviewer',
+                actor_ref: { kind: 'agent', id: 'reviewer-agent' },
+                display_name: 'Reviewer',
+                harness: 'codex',
+                status: 'active',
+                version: 1,
+              },
+            ],
+          },
+        ],
+        latest_plan: materializedRangePlan(),
+      }),
+      workUnits: [
+        workUnit({
+          status: 'completed',
+          requires_integration: true,
+          readiness: { ...workUnit().readiness, awaiting_integration: true },
+        }),
+      ],
+      reviewCheckpoints: [],
+      reviewCheckpointsState: 'loaded',
+      reviewCoverage: [],
+      reviewCoverageState: 'loaded',
+    })
+    const quality = journey.stages.find((stage) => stage.id === 'quality')
+    expect(quality?.status).toBe('waiting')
+    expect(quality?.summary).toMatch(/Automatic range review/)
+    expect(quality?.detail).toMatch(/exact integrated commit range/)
+    expect(quality?.detail).toMatch(/automatic independent checkpoint review/)
+    expect(quality?.detail).toMatch(/Range reviewer/)
+    expect(quality?.detail).toMatch(/1 active member/)
+    expect(quality?.detail).toMatch(/final-range/)
+    expect(quality?.detail).toMatch(/0 recorded, 0 reviewed, 1 planned/)
+    expect(quality?.detail).not.toMatch(/Create an exact reviewer subject/)
+  })
+
+  it('does not infer a range pass while checkpoint or coverage state is unavailable', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({ latest_plan: materializedRangePlan() }),
+      workUnits: [workUnit({ status: 'completed' })],
+      reviewCoverage: [reviewCoverage()],
+      reviewCoverageState: 'loaded',
+    })
+    const quality = journey.stages.find((stage) => stage.id === 'quality')
+    expect(quality?.status).toBe('waiting')
+    expect(quality?.summary).toMatch(/Automatic range review/)
+    expect(quality?.detail).toMatch(/loading or unavailable/)
+    expect(quality?.summary).not.toMatch(/passed/i)
+  })
+
+  it('marks quality complete only from durable range coverage, not WorkUnit completion', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({ latest_plan: materializedRangePlan() }),
+      workUnits: [workUnit({ status: 'completed' })],
+      reviewCheckpoints: [rangeCheckpoint()],
+      reviewCheckpointsState: 'loaded',
+      reviewCoverage: [reviewCoverage()],
+      reviewCoverageState: 'loaded',
+    })
+    const quality = journey.stages.find((stage) => stage.id === 'quality')
+    expect(quality?.status).toBe('done')
+    expect(quality?.summary).toBe('Range review passed')
+    expect(quality?.detail).toMatch(/Durable range coverage is complete/)
+    expect(quality?.detail).toMatch(/1 recorded, 1 reviewed/)
+    expect(quality?.detail).not.toMatch(/Automatic range review is pending/)
+  })
+
+  it('never shows a pass for a blocked range checkpoint or open findings', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({ latest_plan: materializedRangePlan() }),
+      workUnits: [workUnit({ status: 'completed' })],
+      reviewCheckpoints: [
+        rangeCheckpoint({ state: 'blocked', blocked_code: 'review.report.questions' }),
+      ],
+      reviewCheckpointsState: 'loaded',
+      reviewCoverage: [
+        reviewCoverage({ status: 'findings_open', open_findings: { p0: 1, p1: 0, p2: 0, p3: 0 } }),
+      ],
+      reviewCoverageState: 'loaded',
+    })
+    const quality = journey.stages.find((stage) => stage.id === 'quality')
+    expect(quality?.status).toBe('blocked')
+    expect(quality?.summary).toMatch(/Range review needs attention/)
+    expect(quality?.detail).toMatch(/review.report.questions/)
+    expect(quality?.detail).toMatch(/findings open/)
+    expect(quality?.summary).not.toMatch(/passed/i)
+  })
+
+  it('keeps a Done Task waiting when durable range coverage has not passed', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task('done'),
+      coordination: overview({
+        lifecycle: { ...overview().lifecycle, state: 'done' },
+        latest_plan: materializedRangePlan(),
+      }),
+      workUnits: [workUnit({ status: 'completed' })],
+      reviewCheckpoints: [rangeCheckpoint({ state: 'pending' })],
+      reviewCheckpointsState: 'loaded',
+      reviewCoverage: [reviewCoverage({ status: 'partial', unreviewed_commits: 1 })],
+      reviewCoverageState: 'loaded',
+    })
+    const quality = journey.stages.find((stage) => stage.id === 'quality')
+    expect(quality?.status).not.toBe('done')
+    expect(quality?.summary).not.toMatch(/Range review passed/)
+  })
+
+  it('keeps Done plus durable range pass as quality complete', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task('done'),
+      coordination: overview({
+        lifecycle: { ...overview().lifecycle, state: 'done' },
+        latest_plan: materializedRangePlan(),
+      }),
+      workUnits: [workUnit({ status: 'completed' })],
+      reviewCheckpoints: [rangeCheckpoint()],
+      reviewCheckpointsState: 'loaded',
+      reviewCoverage: [reviewCoverage()],
+      reviewCoverageState: 'loaded',
+    })
+    const quality = journey.stages.find((stage) => stage.id === 'quality')
+    expect(quality?.status).toBe('done')
+    expect(quality?.summary).toBe('Range review passed')
+    expect(quality?.detail).toMatch(/Task lifecycle is also done/)
+  })
+
+  it('keeps real review-line state ahead of materialized range checkpoint copy', () => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({ latest_plan: materializedRangePlan() }),
+      workUnits: [workUnit({ status: 'completed' })],
+      reviewLines: [reviewLine({ revision: 2, latest_verdict: 'request_changes' })],
+    })
+    const quality = journey.stages.find((stage) => stage.id === 'quality')
+    expect(quality?.status).toBe('current')
+    expect(quality?.summary).toMatch(/Review revision 2/)
+    expect(quality?.detail).not.toMatch(/Automatic independent checkpoint review/)
   })
 
   it('shows a correction round while the exact result waits for an independent review', () => {

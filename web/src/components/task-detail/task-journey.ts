@@ -1,5 +1,7 @@
 import type {
   GateResponse,
+  RepoReviewCoverageResponse,
+  ReviewCheckpointResponse,
   ReviewLineResponse,
   Task,
   TaskCoordinationOverviewResponse,
@@ -10,6 +12,7 @@ import type {
   WorkUnitResponse,
 } from '@/types/generated'
 import {
+  coordinationRoleLabel,
   derivePlanExecutionAction,
   dispatchStateLabel,
   deriveCoordinationNextAction,
@@ -34,6 +37,10 @@ export type JourneyInput = {
   dispatch: TaskDispatchIntentResponse | undefined
   workUnits: WorkUnitResponse[]
   reviewLines: ReviewLineResponse[]
+  reviewCheckpoints?: ReviewCheckpointResponse[]
+  reviewCheckpointsState?: ReviewFindingsDataState
+  reviewCoverage?: RepoReviewCoverageResponse[]
+  reviewCoverageState?: ReviewFindingsDataState
   gates: GateResponse[]
   qualityRequests: TaskQualityRequestResponse[]
   interventions: TaskInterventionResponse[]
@@ -76,6 +83,12 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   )
   const activeUnits = workUnits.filter((unit) => unit.status === 'open')
   const completedUnits = workUnits.filter((unit) => unit.status === 'completed')
+  const activeExecutionUnits = activeUnits.filter(
+    (unit) => (unit.readiness?.active_execution_ids.length ?? 0) > 0,
+  )
+  const awaitingIntegrationUnits = completedUnits.filter(
+    (unit) => unit.requires_integration && unit.readiness?.awaiting_integration === true,
+  )
   const reviewRoleNames = new Set(
     coordination.team
       .filter((role) => role.capabilities.includes('formal_review'))
@@ -130,7 +143,7 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   )
   const activeActors = [
     ...new Map(
-      activeUnits
+      activeExecutionUnits
         .map((unit) => unit.assigned_actor)
         .filter((actor): actor is NonNullable<typeof actor> => Boolean(actor))
         .map((actor) => [`${actor.kind}:${actor.id}`, actor]),
@@ -287,6 +300,12 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     }
   }
 
+  const executionDispatchDetail = activeExecutionUnits.length
+    ? `${plural(activeExecutionUnits.length, 'WorkUnit')} currently record an active Execution.`
+    : coordination.dispatch.state === 'running'
+      ? 'The dispatch intent is running, but no open WorkUnit currently records an active Execution. A running dispatcher is not evidence that an Agent is active.'
+      : `${dispatchStateLabel(coordination.dispatch.state)}. No open WorkUnit records an active Execution.`
+
   let executionStage: JourneyStage
   if (!currentUnits.length && !paused && !cancelled) {
     executionStage = {
@@ -318,18 +337,37 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     executionStage = {
       id: 'execution',
       title: 'Execution',
-      status: 'done',
-      summary: `${plural(completedUnits.length, 'WorkUnit')} complete`,
-      detail:
-        'No non-review WorkUnit remains open. Formal review WorkUnits and their exact verdicts are tracked under Quality and correction.',
+      status: awaitingIntegrationUnits.length ? 'waiting' : 'done',
+      summary: awaitingIntegrationUnits.length
+        ? `${plural(awaitingIntegrationUnits.length, 'WorkUnit')} awaiting integration`
+        : `${plural(completedUnits.length, 'WorkUnit')} complete`,
+      detail: awaitingIntegrationUnits.length
+        ? `${plural(completedUnits.length, 'WorkUnit')} are complete. ${plural(awaitingIntegrationUnits.length, 'WorkUnit')} require integration and have no successful integration yet; the integration path owns that transition.`
+        : 'No non-review WorkUnit remains open. Formal review WorkUnits and their exact verdicts are tracked under Quality and correction.',
     }
   } else if (activeUnits.length) {
+    const executionParts = [
+      plural(activeUnits.length, 'open WorkUnit'),
+      plural(activeExecutionUnits.length, 'active Execution'),
+      ...(awaitingIntegrationUnits.length
+        ? [plural(awaitingIntegrationUnits.length, 'awaiting integration', 'awaiting integration')]
+        : []),
+      `${completedUnits.length} complete`,
+    ]
     executionStage = {
       id: 'execution',
       title: 'Execution',
       status: 'current',
-      summary: `${plural(activeUnits.length, 'open WorkUnit')} · ${completedUnits.length} complete`,
-      detail: `${dispatchStateLabel(coordination.dispatch.state)}. Agent work is admitted by the normal dispatcher; Human-assigned work stays pending for its person. Exact Actors and blockers are listed below.`,
+      summary: executionParts.join(' · '),
+      detail: `${executionDispatchDetail} ${dispatchStateLabel(coordination.dispatch.state)}. Agent work is admitted by the normal dispatcher; Human-assigned work stays pending for its person. Exact Actors and blockers are listed below.`,
+    }
+  } else if (awaitingIntegrationUnits.length) {
+    executionStage = {
+      id: 'execution',
+      title: 'Execution',
+      status: 'waiting',
+      summary: `${plural(awaitingIntegrationUnits.length, 'WorkUnit')} awaiting integration`,
+      detail: `${plural(completedUnits.length, 'WorkUnit')} are complete. ${plural(awaitingIntegrationUnits.length, 'WorkUnit')} require integration and have no successful integration yet; the integration path owns that transition.`,
     }
   } else {
     executionStage = {
@@ -343,6 +381,59 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
 
   const routeEscalation = escalatedQuality.find((item) => item.quality_route?.escalation)
     ?.quality_route.escalation
+  const planReviewCheckpoints = plan?.materialization ? (plan.review_checkpoints ?? []) : []
+  const rangeCheckpoints = input.reviewCheckpoints ?? []
+  const rangeCheckpointState = input.reviewCheckpointsState
+  const rangeCoverage = input.reviewCoverage ?? []
+  const rangeCoverageState = input.reviewCoverageState
+  const hasRangeReview = planReviewCheckpoints.length > 0 || rangeCheckpoints.length > 0
+  const reviewedRangeCheckpoints = rangeCheckpoints.filter(
+    (checkpoint) => checkpoint.state === 'reviewed',
+  )
+  const blockedRangeCheckpoint = rangeCheckpoints.find(
+    (checkpoint) => checkpoint.state === 'blocked',
+  )
+  const activeRangeCheckpoint = rangeCheckpoints.find((checkpoint) =>
+    ['queued', 'pending', 'in_review'].includes(checkpoint.state),
+  )
+  const failingRangeCoverage = rangeCoverage.find((repository) =>
+    ['blocked', 'findings_open', 'history_rewritten'].includes(repository.status),
+  )
+  const activeRangeCoverage = rangeCoverage.find((repository) =>
+    ['in_review', 'partial', 'uncovered'].includes(repository.status),
+  )
+  const completeRangeCoverage =
+    rangeCoverage.length > 0 &&
+    rangeCoverage.every((repository) =>
+      ['satisfied', 'unchanged', 'not_required'].includes(repository.status),
+    )
+  const rangeCoverageSummary = rangeCoverage
+    .map(
+      (repository) =>
+        `${repository.repo_id}: ${repository.status.replaceAll('_', ' ')}${repository.reason_code ? ` (${repository.reason_code})` : ''}`,
+    )
+    .join('; ')
+  const rangeCheckpointSummary = `Range checkpoints: ${rangeCheckpoints.length} recorded, ${reviewedRangeCheckpoints.length} reviewed${planReviewCheckpoints.length ? `, ${planReviewCheckpoints.length} planned` : ''}.`
+  const rangeStateUnavailable =
+    rangeCheckpointState !== 'loaded' || rangeCoverageState !== 'loaded'
+  const rangeReviewerRoles = coordination.team.filter((role) =>
+    role.capabilities.includes('formal_review'),
+  )
+  const activeRangeReviewMembers = rangeReviewerRoles.flatMap((role) =>
+    role.members.filter((member) => member.status === 'active'),
+  )
+  const rangeReviewerContext = rangeReviewerRoles.length
+    ? `Range reviewer role${rangeReviewerRoles.length === 1 ? '' : 's'}: ${rangeReviewerRoles
+        .map(coordinationRoleLabel)
+        .join(', ')} (${activeRangeReviewMembers.length} active member${activeRangeReviewMembers.length === 1 ? '' : 's'}).`
+    : 'No formal-review role is currently configured on the Task team.'
+  const rangeCheckpointKeys = planReviewCheckpoints.map((checkpoint) => checkpoint.key)
+  const rangeCheckpointContext = rangeCheckpointKeys.length
+    ? ` Checkpoints: ${rangeCheckpointKeys.slice(0, 3).join(', ')}${rangeCheckpointKeys.length > 3 ? `, +${rangeCheckpointKeys.length - 3} more` : ''}.`
+    : ''
+  const rangePlanContext = planReviewCheckpoints.length
+    ? `The materialized plan defines ${plural(planReviewCheckpoints.length, 'range checkpoint')}.${rangeCheckpointContext}`
+    : 'The Task records range-review checkpoints.'
 
   let qualityStage: JourneyStage
   if (escalatedToHuman) {
@@ -358,6 +449,72 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
           : escalatedQuality.length > 0
             ? `${plural(escalatedQuality.length, 'quality request')} needs a decision before another automatic route is applied.`
             : 'An intervention recorded that a human decision is required.',
+    }
+  } else if (hasRangeReview && !currentReviewLines.length) {
+    const blockedRangeDetail = [
+      blockedRangeCheckpoint
+        ? `Checkpoint ${blockedRangeCheckpoint.id} for repository ${blockedRangeCheckpoint.repo_id} is blocked${blockedRangeCheckpoint.blocked_code ? ` (${blockedRangeCheckpoint.blocked_code})` : ''}.`
+        : '',
+      failingRangeCoverage
+        ? `Repository ${failingRangeCoverage.repo_id} coverage is ${failingRangeCoverage.status.replaceAll('_', ' ')}${failingRangeCoverage.reason_code ? ` (${failingRangeCoverage.reason_code})` : ''}.`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+    if (blockedRangeCheckpoint || failingRangeCoverage) {
+      qualityStage = {
+        id: 'quality',
+        title: 'Quality and correction',
+        status: 'blocked',
+        summary: 'Range review needs attention',
+        detail: `${blockedRangeDetail} ${rangePlanContext} ${rangeCheckpointSummary} ${rangeReviewerContext} A pass is not inferred from WorkUnit completion or Task Done; resolve the failed or rework condition before expecting quality completion.`,
+      }
+    } else if (rangeStateUnavailable) {
+      qualityStage = {
+        id: 'quality',
+        title: 'Quality and correction',
+        status: 'waiting',
+        summary: 'Automatic range review is pending',
+        detail: `${rangePlanContext} ${rangeCheckpointSummary} ${rangeReviewerContext} Forge is waiting for the exact integrated commit range; the automatic independent checkpoint review will start from that durable range. Durable checkpoint or coverage state is still loading or unavailable, so no pass is inferred.`,
+      }
+    } else if (activeRangeCheckpoint) {
+      const inReview = activeRangeCheckpoint.state === 'in_review'
+      qualityStage = {
+        id: 'quality',
+        title: 'Quality and correction',
+        status: inReview ? 'current' : 'waiting',
+        summary: inReview
+          ? 'Range checkpoint review is in progress'
+          : 'Range checkpoint review is queued',
+        detail: `Checkpoint ${activeRangeCheckpoint.id} for repository ${activeRangeCheckpoint.repo_id} is ${activeRangeCheckpoint.state.replaceAll('_', ' ')}. ${rangePlanContext} ${rangeCheckpointSummary} ${rangeReviewerContext}`,
+      }
+    } else if (activeRangeCoverage) {
+      const inReview = activeRangeCoverage.status === 'in_review'
+      qualityStage = {
+        id: 'quality',
+        title: 'Quality and correction',
+        status: inReview ? 'current' : 'waiting',
+        summary: inReview
+          ? 'Range review is in progress'
+          : 'Waiting for the next integrated range checkpoint',
+        detail: `Repository ${activeRangeCoverage.repo_id} coverage is ${activeRangeCoverage.status.replaceAll('_', ' ')}${activeRangeCoverage.reason_code ? ` (${activeRangeCoverage.reason_code})` : ''}. ${rangePlanContext} ${rangeCheckpointSummary} ${rangeReviewerContext}`,
+      }
+    } else if (completeRangeCoverage) {
+      qualityStage = {
+        id: 'quality',
+        title: 'Quality and correction',
+        status: 'done',
+        summary: 'Range review passed',
+        detail: `Durable range coverage is complete (${rangeCoverageSummary}). ${rangeCheckpointSummary} ${rangeReviewerContext}${done ? ' The Task lifecycle is also done.' : ' Future planned checkpoint boundaries will run only when their work is integrated.'}`,
+      }
+    } else {
+      qualityStage = {
+        id: 'quality',
+        title: 'Quality and correction',
+        status: 'waiting',
+        summary: 'Automatic range review is pending',
+        detail: `${rangePlanContext} ${rangeCheckpointSummary} ${rangeReviewerContext} Forge is waiting for the exact integrated commit range; the automatic independent checkpoint review will start from that durable range. No additional manual reviewer subject is required.${rangeCoverageSummary ? ` Current coverage: ${rangeCoverageSummary}.` : ' No durable checkpoint or coverage row is recorded yet.'}`,
+      }
     }
   } else if (!currentUnits.length && !currentReviewLines.length) {
     qualityStage = {
@@ -402,6 +559,13 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     }
   }
 
+  const integrationProblem = coordination.blockers.find((blocker) =>
+    ['integration.conflict', 'integration.failed', 'integration.rejected'].includes(blocker.code),
+  )
+  const integrationStatus = coordination.blockers.find((blocker) =>
+    ['integration.running', 'integration.pending'].includes(blocker.code),
+  )
+
   let deliveryStage: JourneyStage
   if (done) {
     deliveryStage = {
@@ -428,6 +592,27 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       detail:
         'The current TaskLifecycle is ready_to_merge. Admit the exact integration operation through the existing delivery controls.',
     }
+  } else if (integrationProblem) {
+    deliveryStage = {
+      id: 'delivery',
+      title: 'Delivery',
+      status: 'blocked',
+      summary: 'WorkUnit integration needs attention',
+      detail: integrationProblem.message,
+    }
+  } else if (integrationStatus || awaitingIntegrationUnits.length) {
+    deliveryStage = {
+      id: 'delivery',
+      title: 'Delivery',
+      status: 'waiting',
+      summary:
+        integrationStatus?.code === 'integration.running'
+          ? 'WorkUnit integration is running'
+          : 'Waiting for WorkUnit integration',
+      detail:
+        integrationStatus?.message ??
+        `${plural(awaitingIntegrationUnits.length, 'completed WorkUnit')} require integration and have no successful integration yet.`,
+    }
   } else if (gates.length) {
     deliveryStage = {
       id: 'delivery',
@@ -449,7 +634,9 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   }
 
   const blockers = [
-    ...coordination.blockers.map((blocker) => readableCoordinationCode(blocker.code)),
+    ...coordination.blockers.map((blocker) =>
+      readableCoordinationCode(blocker.code, blocker.message),
+    ),
     ...(reviewFindings?.blockers ?? []),
     ...(paused ? ['The Task dispatch is paused.'] : []),
     ...(!lifecycleOverridesCoordination && escalatedQuality.length

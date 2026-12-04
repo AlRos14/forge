@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183) and review ranges (V184–V187). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
+This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
 
 > The Orchestrator owns work boundaries. The harness owns cognition.
 
@@ -58,6 +58,15 @@ repositories. An empty WorkUnit selection means all writable Task repositories;
 context repositories are never writable.
 
 ## Authority and lifecycle
+
+Local integration continuation preserves INV-016/INV-017 (exact WorkUnit
+scope and serialized workspaces), INV-018 (independent review), INV-030
+(deterministic admission), and INV-038 (current mutation authority). A running
+`prepare_and_execute` dispatch can apply only the exact authorized completed
+result through the existing integration operation. Declared checkpoint barriers
+hold consumers before workspace preparation and recheck during Execution and
+provider-Start admission; the checkpoint-producing work and its reviewer remain
+eligible. TaskLifecycle remains the sole aggregate state authority.
 
 `TaskLifecycleService` owns the aggregate Task state and its versioned transition receipts. The current states are `backlog`, `ready`, `active`, `blocked`, `ready_to_merge`, `merging`, `done`, and `cancelled`. The `task.status` column was removed in V129; it is not an active projection or a second state authority.
 
@@ -202,7 +211,25 @@ Execution admission and external provider Start are separate durable boundaries.
 
 ## Workspaces and integration
 
-A repository WorkUnit that requires integration receives its exact isolated Workspace and short-lived WorkspaceLease. Its branch and base commit are tied to that WorkUnit. Completing it does not integrate changes. Integration is a separate serialized Git operation with a durable outcome.
+A repository WorkUnit that requires integration receives its exact isolated Workspace and short-lived WorkspaceLease. Its branch and base commit are tied to that WorkUnit. Completing it does not integrate changes by itself. Integration is a separate serialized Git operation with a durable outcome.
+
+While a Task dispatch intent is `running`, the dispatcher may continue one
+exact completed repository result from a current `prepare_and_execute`
+authorization. This local continuation applies only to an exact plan
+materialization (including its compatible V188 authorization binding), an exact
+quality-request-linked correction, or an exact automatic-rework correction. A
+delivery correction linked by both its quality request and rework intent selects
+the rework intent only when both prove the same ReviewReport and correction. It
+requires the current non-revoked, non-stale team and envelope, an
+`allow_repository_write` and `allow_integration` grant, current caller Project
+write authority, a pinned `backlog`, `ready`, or `active` lifecycle and running
+dispatch, and one unambiguous completed Execution for the WorkUnit version. The deterministic receipt and the
+parent `work_unit_integration` row commit in one `BEGIN IMMEDIATE` transaction;
+the idempotency key is derived from the exact source and result, so restart
+replay reuses the same operation. Success feeds the existing review-range
+scheduler and reviewer preparation. A conflict or failure stays terminal under
+that key, and this path never approves review, merges a Task, publishes, or
+selects an unassigned Agent.
 
 A non-repository WorkUnit may have no Workspace and no WorkspaceLease. The current Agent path requires an online embedded host and a supported local CLI adapter. Unsupported remote daemon/provider combinations are rejected before the Execution enters `running`. This path is not a general remote no-Workspace execution feature.
 
@@ -249,7 +276,7 @@ A Gate is a deterministic policy over exact durable records. Its immutable GateE
 
 ## Persistence and history
 
-SQLite is the current persistence layer. Numbered migrations V001–V188 and their receipts remain in migration order; do not edit historical migration files (V176 is unused because V177–V179 already exist). V181 adds ordered Task repository scopes, mirrors the primary repository to `task.repo_id`, and stores explicit WorkUnit repository selections. PR13 preserved exact legacy provenance in dedicated history tables and removed retired runtime schemas after history cutovers. V135 repairs the canonical Project owner membership representation without inventing owners for ownerless Projects. V149–V156 add versioned TaskRole capability configuration and admission snapshots, durable automatic rework intents, Project defaults, review lines, exact approval inputs, immutable Artifact input/manifests, and audited reconciliation with an exact manual rework receipt. V157 advances a review line from its exact reviewed result across reports. V158–V160 add Task coordination, plans, materialization, quality requests, interventions, and resolution records; V161 adds durable quality-route counters and Human-escalation evidence. V167 adds optional Project plans and batch authorization. V171–V172 add the validation catalog, request kinds, and coordinator-replan ledger; V173–V175 add SCM credential references, PR feedback, Human decisions, and same-PR rework records. V180 adds immutable fallback and micro-fix receipts. V184–V185 add the review-range model and its authority; V186 narrows the PR6 orchestrator action effect guard to effect-creation events. V187 admits the WorkUnit integration parent row from the exact persisted repository result when a completed Execution has no scalar Workspace/SHA, while preserving the historical scalar binding. V188 adds immutable binding receipts for explicit execution of an approved coordination plan after a compatible authorization change.
+SQLite is the current persistence layer. Numbered migrations V001–V189 and their receipts remain in migration order; do not edit historical migration files (V176 is unused because V177–V179 already exist). V181 adds ordered Task repository scopes, mirrors the primary repository to `task.repo_id`, and stores explicit WorkUnit repository selections. PR13 preserved exact legacy provenance in dedicated history tables and removed retired runtime schemas after history cutovers. V135 repairs the canonical Project owner membership representation without inventing owners for ownerless Projects. V149–V156 add versioned TaskRole capability configuration and admission snapshots, durable automatic rework intents, Project defaults, review lines, exact approval inputs, immutable Artifact input/manifests, and audited reconciliation with an exact manual rework receipt. V157 advances a review line from its exact reviewed result across reports. V158–V160 add Task coordination, plans, materialization, quality requests, interventions, and resolution records; V161 adds durable quality-route counters and Human-escalation evidence. V167 adds optional Project plans and batch authorization. V171–V172 add the validation catalog, request kinds, and coordinator-replan ledger; V173–V175 add SCM credential references, PR feedback, Human decisions, and same-PR rework records. V180 adds immutable fallback and micro-fix receipts. V184–V185 add the review-range model and its authority; V186 narrows the PR6 orchestrator action effect guard to effect-creation events. V187 admits the WorkUnit integration parent row from the exact persisted repository result when a completed Execution has no scalar Workspace/SHA, while preserving the historical scalar binding. V188 adds immutable binding receipts for explicit execution of an approved coordination plan after a compatible authorization change. V189 adds immutable receipts for deterministic automatic local continuation of exact authorized plan, quality, and rework results.
 
 Historical `agent_session_history`, immutable Execution records, ProjectRelease snapshots, Artifact and Evidence references, HarnessSession identities, cross-record IDs, migration decisions, ADRs, and upstream license attribution remain readable history. History does not regain runtime authority. ProjectRelease is a read-only historical snapshot and does not create a current Charter, milestone, readiness workflow, or release operation.
 

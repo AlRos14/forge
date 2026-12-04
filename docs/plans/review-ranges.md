@@ -234,6 +234,13 @@ Por repo cambiado, con `frontier` = nodo cubierto más avanzado:
 Un repo sin cambios (árbol igual a la base) no genera checkpoints ni exige
 cobertura (coherente con DM2).
 
+Implementation amendment (2026-12-04, V190): declared plan checkpoints now
+block dependent consumers until the exact integrated boundary has current
+passing review coverage. This supersedes the earlier non-blocking DR6 choice.
+Checkpoint-producing members and their independent reviewers remain eligible;
+workspace preparation, Execution admission and provider Start enforce the
+boundary. See [the current review contract](../concepts/review-and-validation.md).
+
 > **DECISIÓN HUMANA DR6 — checkpoints R2 bloqueantes.** Recomendado: no
 > bloquean a los dependientes (la revisión corre en paralelo y el delta corrige).
 > Alternativa: `blocking=true` por checkpoint, que impide admitir los

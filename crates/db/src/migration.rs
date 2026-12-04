@@ -100,6 +100,11 @@ use std::{
 // while preserving the historical scalar binding.
 // V188 records immutable Human authorization bindings when an existing plan
 // is explicitly executed after a compatible coordination authorization change.
+// V189 records the exact current authorization, source, and terminal outcome
+// of deterministic automatic local WorkUnit integration continuations, with
+// successful receipts constrained to their exact successful parent.
+// V190 enforces declared plan review checkpoints before dependent consumption,
+// including successful unchanged results and current reviewed coverage.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

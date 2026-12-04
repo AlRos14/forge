@@ -175,6 +175,34 @@ current integrated candidate and no P0/P1 finding remains open. History
 rewrites, unknown bases and unrecorded commits fail closed. ValidationRun
 evidence stays separate and does not substitute for review coverage.
 
+An active plan checkpoint is also a deterministic launch barrier for dependent
+work. Once every WorkUnit named by the checkpoint that actually writes the
+checkpoint repository is completed and integrated there, a WorkUnit that
+transitively depends on any named boundary WorkUnit cannot be admitted until the
+current review baseline reaches the repository's latest integrated head through
+current pass ranges and the exact boundary head is inside that durable
+integration path. The reviewed checkpoint must belong to the current Task review
+policy revision and the reviewed range to the current repository-set revision.
+The latest checkpoint attempt must be reviewed with a `pass`; a missing review, a
+newer queued or active attempt, a `request_changes` report, a stale head, an
+unreviewed later integration, an old-policy pass, or an open P0/P1 finding blocks
+admission. A first request_changes review followed by a full corrected range pass
+from the original baseline releases the barrier; a partial delta pass after an
+unreviewed baseline does not. The barrier never applies to a WorkUnit that is
+itself a member of that checkpoint, so multi-unit checkpoints such as a combined
+secrets packet or final coverage can produce their own members. A checkpoint is
+scoped to the repositories each named WorkUnit actually writes; it never invents
+a write in another repository. Formal review WorkUnits are exempt so they can
+create the pass that releases other work. Superseded checkpoints and incomplete
+boundaries do not block anything, and independent WorkUnits remain runnable.
+Explicit plan checkpoints are scheduled under the current policy for R1 as well
+as R2; risk class controls review defaults, not whether an explicitly declared
+critical boundary is honored. The same relation is enforced by database
+admission and provider-start guards, not only by preflight or UI state. Preflight
+reports `awaiting_review_checkpoint` with the exact plan key and repository. The
+barrier does not create a review, change a verdict, merge, push, or waive a
+finding.
+
 Range reports use `structured_findings` and `resolutions`; both can be empty,
 and the legacy string `findings` must be empty for this report kind. Finding
 locations are checked against the frozen range. A finding remains open until a

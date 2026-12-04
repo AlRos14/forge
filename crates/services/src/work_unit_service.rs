@@ -1540,7 +1540,18 @@ impl WorkUnitService {
         } else {
             true
         };
+        // A consumer must not pin its repository base before its prerequisite
+        // checkpoint passes; a correction may change that exact base.
+        let awaiting_review_checkpoint: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM review_plan_checkpoint_candidate_barrier
+             WHERE task_id = ? AND work_unit_id = ? AND reviewed_pass = 0)",
+        )
+        .bind(&unit.task_id)
+        .bind(id)
+        .fetch_one(self.db.pool())
+        .await?;
         let scope_ready = unit.status == WorkUnitStatus::Open
+            && !awaiting_review_checkpoint
             && active_execution_ids.is_empty()
             && unsatisfied_dependency_ids.is_empty()
             && !awaiting_acceptance
@@ -2190,6 +2201,20 @@ impl WorkUnitService {
         work_unit_id: &str,
     ) -> Result<WorkspaceGroup> {
         let (task, _) = self.authorize_work_unit(&source, work_unit_id).await?;
+        let awaiting_checkpoint: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM review_plan_checkpoint_candidate_barrier
+             WHERE task_id = ? AND work_unit_id = ? AND reviewed_pass = 0)",
+        )
+        .bind(&task.id)
+        .bind(work_unit_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        if awaiting_checkpoint {
+            return Err(ServiceError::Coordination {
+                code: "review.checkpoint.pending",
+                message: "the integrated prerequisite must pass its exact checkpoint review before preparing the consumer Workspace".to_owned(),
+            });
+        }
         let _preparation_guard = self
             .integration_locks
             .acquire(&format!("work-unit-workspace:{work_unit_id}"))
@@ -2351,6 +2376,900 @@ impl WorkUnitService {
         work_unit_id: &str,
         execution_id: &str,
         idempotency_key: &str,
+    ) -> Result<WorkUnitIntegrationBatch> {
+        self.integrate_inner(
+            source,
+            work_unit_id,
+            execution_id,
+            idempotency_key,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Deterministic local continuation for one exact authorized completed
+    /// plan/quality/rework result. The caller is the Human who owns the running
+    /// Task dispatch request; every authority and source fence is revalidated
+    /// again in the repository's `BEGIN IMMEDIATE` admission transaction.
+    pub(crate) async fn continue_automatic_integration(&self, work_unit_id: &str) -> Result<bool> {
+        let Some(task_id) = WorkUnitRepo::get_task_id(&*self.db, work_unit_id).await? else {
+            return Ok(false);
+        };
+        // Recovery and durable reconciliation come before fresh-source
+        // selection. A previously admitted parent must never remain running
+        // merely because a later authorization/source no longer satisfies the
+        // new-admission preflight.
+        if let Some(receipt) = WorkUnitRepo::get_running_auto_integration_receipt_for_work_unit(
+            &*self.db,
+            &task_id,
+            work_unit_id,
+        )
+        .await?
+        {
+            return self.recover_running_automatic_integration(&receipt).await;
+        }
+        let Some(mut admission) = self.auto_integration_admission(work_unit_id).await? else {
+            return Ok(false);
+        };
+        let mut key = admission.idempotency_key.clone();
+        if let Some(receipt) =
+            WorkUnitRepo::get_auto_integration_receipt_by_key(&*self.db, &admission.task_id, &key)
+                .await?
+        {
+            if receipt.state.is_terminal() {
+                return Ok(false);
+            }
+        } else if let Some(receipt) = WorkUnitRepo::get_auto_integration_receipt_for_result(
+            &*self.db,
+            &admission.task_id,
+            &admission.work_unit_id,
+            &admission.execution_id,
+        )
+        .await?
+        {
+            // The exact result can have only one automatic continuation. A
+            // later source row for the same result cannot mint a second key;
+            // a running receipt is recovered under its original key.
+            if receipt.state.is_terminal() {
+                return Ok(false);
+            }
+            key = receipt.idempotency_key;
+            admission.idempotency_key = key.clone();
+        }
+        let source = CollaborationActorSource::Human(admission.caller_user_id.clone());
+        let result = self
+            .integrate_inner(
+                source,
+                work_unit_id,
+                &admission.execution_id,
+                &key,
+                Some(admission.clone()),
+                None,
+            )
+            .await;
+        match result {
+            Ok(_) => {
+                self.finish_automatic_integration_from_parent(&admission.task_id, &key)
+                    .await
+            }
+            Err(ServiceError::Db(db::DbError::WorkUnitIntegrationAlreadySucceeded)) => {
+                // The admission transaction found and reused the exact existing
+                // success and already terminalized this receipt. No second Git
+                // effect, parent row, or success event was created.
+                Ok(true)
+            }
+            Err(error) if automatic_integration_admission_race(&error) => {
+                tracing::debug!(
+                    work_unit_id = %work_unit_id,
+                    %error,
+                    "automatic WorkUnit integration lost its admission race"
+                );
+                Ok(false)
+            }
+            Err(error) => {
+                if let Some(record) = WorkUnitRepo::get_integration_by_idempotency(
+                    &*self.db,
+                    &admission.task_id,
+                    &key,
+                )
+                .await?
+                {
+                    if record.outcome != db::WorkUnitIntegrationOutcome::Running {
+                        let (state, failure_message) =
+                            auto_integration_parent_state(record.outcome);
+                        WorkUnitRepo::finish_auto_integration_receipt(
+                            &*self.db,
+                            db::FinishWorkUnitAutoIntegration {
+                                task_id: admission.task_id,
+                                idempotency_key: key,
+                                state,
+                                failure_code: (state
+                                    != db::WorkUnitAutoIntegrationState::Succeeded)
+                                    .then(|| "automatic_integration_not_succeeded".to_owned()),
+                                failure_message,
+                                finished_at: now_rfc3339(),
+                            },
+                        )
+                        .await?;
+                    } else if let Some(receipt) = WorkUnitRepo::get_auto_integration_receipt_by_key(
+                        &*self.db,
+                        &admission.task_id,
+                        &key,
+                    )
+                    .await?
+                    {
+                        self.terminalize_running_automatic_integration(
+                            &receipt,
+                            "automatic_integration_failed",
+                            &error.to_string(),
+                        )
+                        .await?;
+                    }
+                } else if WorkUnitRepo::get_auto_integration_receipt_by_key(
+                    &*self.db,
+                    &admission.task_id,
+                    &key,
+                )
+                .await?
+                .is_none()
+                {
+                    // The failure happened before Git or the parent row was
+                    // admitted. Keep that terminal outcome durable under the
+                    // same deterministic key so a new tick cannot mint a fresh
+                    // automatic attempt.
+                    WorkUnitRepo::record_auto_integration_failure(
+                        &*self.db,
+                        admission,
+                        "automatic_integration_failed",
+                        &error.to_string(),
+                        &now_rfc3339(),
+                    )
+                    .await?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn recover_running_automatic_integration(
+        &self,
+        receipt: &db::WorkUnitAutoIntegrationReceipt,
+    ) -> Result<bool> {
+        let Some(parent_id) = receipt.work_unit_integration_id.as_deref() else {
+            self.terminalize_running_automatic_integration(
+                receipt,
+                "automatic_integration_parent_missing",
+                "the admitted automatic integration has no parent row",
+            )
+            .await?;
+            return Ok(false);
+        };
+        let Some(parent) = WorkUnitRepo::get_integration_by_id(&*self.db, parent_id).await? else {
+            self.terminalize_running_automatic_integration(
+                receipt,
+                "automatic_integration_parent_missing",
+                "the admitted automatic integration parent row is unavailable",
+            )
+            .await?;
+            return Ok(false);
+        };
+        if parent.outcome != db::WorkUnitIntegrationOutcome::Running {
+            let (state, failure_message) = auto_integration_parent_state(parent.outcome);
+            WorkUnitRepo::finish_auto_integration_receipt(
+                &*self.db,
+                db::FinishWorkUnitAutoIntegration {
+                    task_id: receipt.task_id.clone(),
+                    idempotency_key: receipt.idempotency_key.clone(),
+                    state,
+                    failure_code: (state != db::WorkUnitAutoIntegrationState::Succeeded)
+                        .then(|| "automatic_integration_not_succeeded".to_owned()),
+                    failure_message,
+                    finished_at: now_rfc3339(),
+                },
+            )
+            .await?;
+            return Ok(state == db::WorkUnitAutoIntegrationState::Succeeded);
+        }
+        if !WorkUnitRepo::automatic_integration_receipt_authority_is_current(&*self.db, receipt)
+            .await?
+        {
+            self.terminalize_running_automatic_integration(
+                receipt,
+                "automatic_integration_authority_stale",
+                "current authority no longer permits finishing the admitted integration",
+            )
+            .await?;
+            return Ok(false);
+        }
+        let source = CollaborationActorSource::Human(receipt.caller_user_id.clone());
+        let result = self
+            .integrate_inner(
+                source,
+                &receipt.work_unit_id,
+                &receipt.execution_id,
+                &receipt.idempotency_key,
+                None,
+                Some(receipt),
+            )
+            .await;
+        match result {
+            Ok(_) => {
+                self.finish_automatic_integration_from_parent(
+                    &receipt.task_id,
+                    &receipt.idempotency_key,
+                )
+                .await
+            }
+            Err(error) if automatic_integration_admission_race(&error) => {
+                tracing::debug!(
+                    work_unit_id = %receipt.work_unit_id,
+                    %error,
+                    "automatic WorkUnit integration recovery remains retryable"
+                );
+                Ok(false)
+            }
+            Err(error) => {
+                if let Some(record) = WorkUnitRepo::get_integration_by_idempotency(
+                    &*self.db,
+                    &receipt.task_id,
+                    &receipt.idempotency_key,
+                )
+                .await?
+                {
+                    if record.outcome != db::WorkUnitIntegrationOutcome::Running {
+                        let (state, failure_message) =
+                            auto_integration_parent_state(record.outcome);
+                        WorkUnitRepo::finish_auto_integration_receipt(
+                            &*self.db,
+                            db::FinishWorkUnitAutoIntegration {
+                                task_id: receipt.task_id.clone(),
+                                idempotency_key: receipt.idempotency_key.clone(),
+                                state,
+                                failure_code: (state
+                                    != db::WorkUnitAutoIntegrationState::Succeeded)
+                                    .then(|| "automatic_integration_not_succeeded".to_owned()),
+                                failure_message,
+                                finished_at: now_rfc3339(),
+                            },
+                        )
+                        .await?;
+                    } else {
+                        self.terminalize_running_automatic_integration(
+                            receipt,
+                            "automatic_integration_failed",
+                            &error.to_string(),
+                        )
+                        .await?;
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn finish_automatic_integration_from_parent(
+        &self,
+        task_id: &str,
+        key: &str,
+    ) -> Result<bool> {
+        let receipt = WorkUnitRepo::get_auto_integration_receipt_by_key(&*self.db, task_id, key)
+            .await?
+            .ok_or_else(|| invalid("automatic integration receipt is unavailable"))?;
+        let parent_id = receipt
+            .work_unit_integration_id
+            .as_deref()
+            .ok_or_else(|| invalid("automatic integration parent is unavailable"))?;
+        let parent = WorkUnitRepo::get_integration_by_id(&*self.db, parent_id)
+            .await?
+            .ok_or_else(|| invalid("automatic integration parent is unavailable"))?;
+        if parent.outcome == WorkUnitIntegrationOutcome::Running {
+            return Ok(false);
+        }
+        let (state, failure_message) = auto_integration_parent_state(parent.outcome);
+        let finished = WorkUnitRepo::finish_auto_integration_receipt(
+            &*self.db,
+            db::FinishWorkUnitAutoIntegration {
+                task_id: task_id.to_owned(),
+                idempotency_key: key.to_owned(),
+                state,
+                failure_code: (state != db::WorkUnitAutoIntegrationState::Succeeded)
+                    .then(|| "automatic_integration_not_succeeded".to_owned()),
+                failure_message,
+                finished_at: now_rfc3339(),
+            },
+        )
+        .await?;
+        Ok(finished.state == db::WorkUnitAutoIntegrationState::Succeeded)
+    }
+
+    async fn terminalize_running_automatic_integration(
+        &self,
+        receipt: &db::WorkUnitAutoIntegrationReceipt,
+        failure_code: &str,
+        failure_message: &str,
+    ) -> Result<()> {
+        if receipt.state != db::WorkUnitAutoIntegrationState::Running {
+            return Ok(());
+        }
+        // The process lock proves whether a persisted running operation still
+        // has a live owner. Never abandon live cross-process work.
+        let _local_lock = self
+            .integration_locks
+            .acquire(&format!("task-integration:{}", receipt.task_id))
+            .await;
+        let _process_lock = self
+            .integration_operations
+            .try_work_unit_cleanup_task_lock(&receipt.task_id)
+            .await?
+            .ok_or_else(|| {
+                ServiceError::Conflict(
+                    "the admitted Task integration is still owned by a live process".to_owned(),
+                )
+            })?;
+        // A crash may have left the Git effect ahead of its database outcome.
+        // Observe exact child targets under the same locks; never reset target
+        // history or call an advanced/unknown target an ordinary failed merge.
+        let mut observations = Vec::new();
+        if let Some(parent_id) = receipt.work_unit_integration_id.as_deref() {
+            for child in WorkUnitRepositoryIntegrationRepo::list_by_work_unit(
+                &*self.db,
+                &receipt.work_unit_id,
+            )
+            .await?
+            {
+                if child.work_unit_integration_id != parent_id {
+                    continue;
+                }
+                if matches!(
+                    child.outcome,
+                    WorkUnitRepositoryIntegrationOutcome::Success
+                        | WorkUnitRepositoryIntegrationOutcome::Unchanged
+                ) {
+                    observations.push(format!(
+                        "repository {} already records a materialized result",
+                        child.repo_id
+                    ));
+                } else if child.outcome == WorkUnitRepositoryIntegrationOutcome::Running {
+                    let observed: Result<Option<String>> = async {
+                        let workspace =
+                            WorkspaceRepo::get_by_id(&*self.db, &child.target_workspace_id)
+                                .await?
+                                .ok_or_else(|| {
+                                    invalid("recovery target Workspace is unavailable")
+                                })?;
+                        let target = Path::new(&workspace.worktree_path);
+                        if git::get_merge_head(target).await?.is_some() {
+                            return Ok(Some(
+                                "unfinished merge requires explicit reconciliation".to_owned(),
+                            ));
+                        }
+                        match classify_repository_integration_recovery(target, &child).await? {
+                            IntegrationRecovery::Materialized(head) => {
+                                Ok(Some(format!("exact result materialized at {head}")))
+                            }
+                            IntegrationRecovery::Mismatch(kind) => {
+                                Ok(Some(format!("target requires reconciliation: {kind}")))
+                            }
+                            IntegrationRecovery::Retry => Ok(None),
+                        }
+                    }
+                    .await;
+                    match observed {
+                        Ok(Some(detail)) => {
+                            observations.push(format!("repository {}: {detail}", child.repo_id))
+                        }
+                        Ok(None) => {}
+                        Err(error) => observations.push(format!(
+                            "repository {}: target inspection unavailable: {error}",
+                            child.repo_id
+                        )),
+                    }
+                }
+            }
+        }
+        let recovery_required = !observations.is_empty();
+        let (failure_code, failure_message) = if recovery_required {
+            ("automatic_integration_recovery_required".to_owned(),
+             format!("{failure_message}; {}. Preserve the target and reconcile the exact result before retrying.", observations.join("; ")))
+        } else {
+            (failure_code.to_owned(), failure_message.to_owned())
+        };
+        let terminal_outcome = if recovery_required {
+            WorkUnitIntegrationOutcome::Conflict
+        } else {
+            WorkUnitIntegrationOutcome::Failed
+        };
+        let now = now_rfc3339();
+        let mut parent_outcome = None;
+        if let Some(parent_id) = receipt.work_unit_integration_id.as_deref() {
+            if let Some(parent) = WorkUnitRepo::get_integration_by_id(&*self.db, parent_id).await? {
+                if parent.outcome == db::WorkUnitIntegrationOutcome::Running {
+                    let event = CreateDomainEvent {
+                        id: new_uuid_v4(),
+                        event_type: if recovery_required {
+                            "work_unit.integration_conflicted"
+                        } else {
+                            "work_unit.integration_failed"
+                        }
+                        .to_owned(),
+                        entity_type: "work_unit_integration".to_owned(),
+                        entity_id: parent.id.clone(),
+                        actor_type: "system".to_owned(),
+                        actor_id: None,
+                        scope_type: "task".to_owned(),
+                        scope_id: receipt.task_id.clone(),
+                        correlation_id: parent.id.clone(),
+                        causation_id: None,
+                        causation_depth: 0,
+                        dedupe_key: Some(format!("work-unit-auto-integration-stale:{}", parent.id)),
+                        payload_json: serde_json::json!({
+                            "task_id": receipt.task_id,
+                            "work_unit_id": receipt.work_unit_id,
+                            "integration_id": parent.id,
+                            "outcome": terminal_outcome.to_string(),
+                            "failure_code": failure_code,
+                        })
+                        .to_string(),
+                        created_at: now.clone(),
+                    };
+                    match WorkUnitRepo::record_integration(
+                        &*self.db,
+                        RecordWorkUnitIntegration {
+                            id: parent.id.clone(),
+                            expected_version: parent.version,
+                            outcome: terminal_outcome,
+                            target_after_sha: None,
+                            conflict_metadata_json: Some(
+                                serde_json::json!({
+                                    "failure_code": failure_code,
+                                    "failure_message": failure_message,
+                                })
+                                .to_string(),
+                            ),
+                            finished_at: now.clone(),
+                            updated_at: now.clone(),
+                        },
+                        event,
+                    )
+                    .await
+                    {
+                        Ok(write) => parent_outcome = Some(write.record.outcome),
+                        Err(db::DbError::VersionConflict) => {
+                            parent_outcome =
+                                WorkUnitRepo::get_integration_by_id(&*self.db, parent_id)
+                                    .await?
+                                    .map(|record| record.outcome);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    parent_outcome = Some(parent.outcome);
+                }
+            }
+        }
+        if parent_outcome == Some(WorkUnitIntegrationOutcome::Running) {
+            return Err(ServiceError::Conflict(
+                "the admitted Task integration is still owned by a live process".to_owned(),
+            ));
+        }
+        if let Some(parent_id) = receipt.work_unit_integration_id.as_deref() {
+            if parent_outcome != Some(WorkUnitIntegrationOutcome::Success) {
+                for child in WorkUnitRepositoryIntegrationRepo::list_by_work_unit(
+                    &*self.db,
+                    &receipt.work_unit_id,
+                )
+                .await?
+                {
+                    if child.work_unit_integration_id == parent_id
+                        && child.outcome == db::WorkUnitRepositoryIntegrationOutcome::Running
+                    {
+                        let _ = WorkUnitRepositoryIntegrationRepo::transition(
+                            &*self.db,
+                            &child.id,
+                            child.version,
+                            if recovery_required {
+                                db::WorkUnitRepositoryIntegrationOutcome::Conflict
+                            } else {
+                                db::WorkUnitRepositoryIntegrationOutcome::Failed
+                            },
+                            None,
+                            Some(
+                                &serde_json::json!({
+                                    "failure_code": failure_code,
+                                    "failure_message": failure_message,
+                                })
+                                .to_string(),
+                            ),
+                            Some(&now),
+                            &now,
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+        let state = match parent_outcome {
+            Some(WorkUnitIntegrationOutcome::Success) => {
+                db::WorkUnitAutoIntegrationState::Succeeded
+            }
+            Some(WorkUnitIntegrationOutcome::Conflict) => {
+                db::WorkUnitAutoIntegrationState::Conflict
+            }
+            _ => db::WorkUnitAutoIntegrationState::Failed,
+        };
+        WorkUnitRepo::finish_auto_integration_receipt(
+            &*self.db,
+            db::FinishWorkUnitAutoIntegration {
+                task_id: receipt.task_id.clone(),
+                idempotency_key: receipt.idempotency_key.clone(),
+                state,
+                failure_code: (state != db::WorkUnitAutoIntegrationState::Succeeded)
+                    .then(|| failure_code.to_owned()),
+                failure_message: (state != db::WorkUnitAutoIntegrationState::Succeeded)
+                    .then(|| failure_message.to_owned()),
+                finished_at: now,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Resolve the one exact current source for an automatic continuation, or
+    /// `None` when this WorkUnit is not a plan/quality/rework result under the
+    /// current `prepare_and_execute` authorization. This preflight is repeated
+    /// under the repository admission transaction before any Git effect.
+    pub(crate) async fn auto_integration_admission(
+        &self,
+        work_unit_id: &str,
+    ) -> Result<Option<db::AdmitWorkUnitAutoIntegration>> {
+        let Some(unit) = WorkUnitRepo::get_by_id(&*self.db, work_unit_id).await? else {
+            return Ok(None);
+        };
+        if unit.status != WorkUnitStatus::Completed || !unit.requires_integration {
+            return Ok(None);
+        }
+        let Some(task) = TaskRepo::get_by_id(&*self.db, &unit.task_id, false).await? else {
+            return Ok(None);
+        };
+        let Some(dispatch) = db::TaskLifecycleRepo::get_task_dispatch(&*self.db, &task.id).await?
+        else {
+            return Ok(None);
+        };
+        if dispatch.state != db::TaskDispatchState::Running || dispatch.requested_by_kind != "human"
+        {
+            return Ok(None);
+        }
+        let Some(caller_user_id) = dispatch.requested_by_id.clone() else {
+            return Ok(None);
+        };
+        let caller_can_write: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM task task
+                JOIN project_member member
+                  ON member.project_id = task.project_id AND member.user_id = ?
+                 AND member.role IN ('owner', 'admin', 'member')
+                WHERE task.id = ? AND task.deleted_at IS NULL
+            )",
+        )
+        .bind(&caller_user_id)
+        .bind(&task.id)
+        .fetch_one(self.db.pool())
+        .await?;
+        if !caller_can_write {
+            return Ok(None);
+        }
+        let Some(lifecycle) =
+            db::TaskLifecycleRepo::get_task_lifecycle(&*self.db, &task.id).await?
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            lifecycle.state,
+            db::TaskLifecycleState::Backlog
+                | db::TaskLifecycleState::Ready
+                | db::TaskLifecycleState::Active
+        ) {
+            return Ok(None);
+        }
+        let Some(coordination) =
+            db::TaskCoordinationRepo::get_task_coordination(&*self.db, &task.id).await?
+        else {
+            return Ok(None);
+        };
+        if coordination.mode != db::TaskCoordinationMode::PrepareAndExecute
+            || coordination.revoked_at.is_some()
+            || coordination.team_stale
+        {
+            return Ok(None);
+        }
+        let envelope = match serde_json::from_str::<crate::task_coordination::CoordinationEnvelope>(
+            &coordination.envelope_json,
+        ) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                tracing::warn!(
+                    task_id = %task.id,
+                    %error,
+                    "automatic WorkUnit integration found an unreadable coordination envelope"
+                );
+                return Ok(None);
+            }
+        };
+        if !envelope.allow_repository_write || !envelope.allow_integration {
+            return Ok(None);
+        }
+        let execution_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM execution
+             WHERE task_id = ? AND work_unit_id = ? AND work_unit_version = ?
+               AND status = 'completed'
+             ORDER BY created_at, id",
+        )
+        .bind(&task.id)
+        .bind(&unit.id)
+        .bind(unit.version - 1)
+        .fetch_all(self.db.pool())
+        .await?;
+        let execution_id = match execution_ids.as_slice() {
+            [execution_id] => execution_id.clone(),
+            [] => return Ok(None),
+            _ => {
+                tracing::warn!(
+                    task_id = %task.id,
+                    work_unit_id = %unit.id,
+                    "automatic WorkUnit integration refused an ambiguous completed result"
+                );
+                return Ok(None);
+            }
+        };
+        let mut plan_sources = Vec::new();
+        let materializations: Vec<(String, String, String, String, i64, i64, i64)> =
+            sqlx::query_as(
+                "SELECT materialization.id, materialization.receipt_digest,
+                        materialization.plan_artifact_id, materialization.plan_digest,
+                        plan.version, plan.authorization_version,
+                        materialization.authorization_version
+                 FROM task_coordination_materialization materialization
+                 JOIN task_coordination_plan plan
+                   ON plan.artifact_id = materialization.plan_artifact_id
+                  AND plan.task_id = materialization.task_id
+                 WHERE materialization.task_id = ?
+                   AND materialization.authorization_version = ?
+                   AND plan.state = 'materialized'
+                   AND EXISTS (
+                       SELECT 1 FROM json_each(materialization.work_unit_ids_json) member
+                       WHERE member.value = ?
+                   )
+                 ORDER BY materialization.created_at, materialization.id",
+            )
+            .bind(&task.id)
+            .bind(coordination.authorization_version)
+            .bind(&unit.id)
+            .fetch_all(self.db.pool())
+            .await?;
+        for (
+            materialization_id,
+            receipt_digest,
+            plan_artifact_id,
+            plan_digest,
+            plan_version,
+            plan_authorization_version,
+            materialization_authorization_version,
+        ) in materializations
+        {
+            let authorization_binding_id = if plan_authorization_version
+                == materialization_authorization_version
+            {
+                None
+            } else {
+                db::TaskCoordinationRepo::get_task_coordination_plan_authorization_binding(
+                    &*self.db,
+                    &plan_artifact_id,
+                    materialization_authorization_version,
+                )
+                .await?
+                .filter(|binding| {
+                    binding.task_id == task.id
+                        && binding.plan_digest == plan_digest
+                        && binding.plan_version.checked_add(1) == Some(plan_version)
+                        && binding.plan_authorization_version == plan_authorization_version
+                        && binding.authorization_version == materialization_authorization_version
+                        && binding.team_digest == coordination.team_digest
+                        && binding.envelope_digest == coordination.envelope_digest
+                })
+                .map(|binding| binding.id)
+            };
+            if plan_authorization_version != materialization_authorization_version
+                && authorization_binding_id.is_none()
+            {
+                tracing::warn!(
+                    task_id = %task.id,
+                    work_unit_id = %unit.id,
+                    plan_artifact_id = %plan_artifact_id,
+                    "automatic WorkUnit integration found no compatible plan authorization binding"
+                );
+                continue;
+            }
+            plan_sources.push(db::WorkUnitAutoIntegrationSource {
+                kind: db::WorkUnitAutoIntegrationSourceKind::PlanMaterialization,
+                id: materialization_id,
+                version: Some(plan_version),
+                digest: receipt_digest,
+                plan_artifact_id: Some(plan_artifact_id),
+                plan_digest: Some(plan_digest),
+                authorization_binding_id,
+            });
+        }
+        let quality_requests: Vec<(String, i64, String, String, String, String)> = sqlx::query_as(
+            "SELECT id, version, request_digest, source_kind, source_id, category
+                 FROM task_quality_request
+                 WHERE task_id = ? AND work_unit_id = ?
+                   AND state IN ('work_created', 'running', 'resolved')
+                 ORDER BY created_at, id",
+        )
+        .bind(&task.id)
+        .bind(&unit.id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut quality_origins = Vec::new();
+        for (id, version, request_digest, source_kind, source_id, category) in quality_requests {
+            quality_origins.push((
+                db::WorkUnitAutoIntegrationSource {
+                    kind: db::WorkUnitAutoIntegrationSourceKind::QualityRequest,
+                    id,
+                    version: Some(version),
+                    digest: request_digest,
+                    plan_artifact_id: None,
+                    plan_digest: None,
+                    authorization_binding_id: None,
+                },
+                source_kind,
+                source_id,
+                category,
+            ));
+        }
+        let rework_intents: Vec<(String, i64, String, String, String, Option<String>)> =
+            sqlx::query_as(
+                "SELECT id, rework_round, review_report_artifact_id,
+                        reviewed_work_unit_id, idempotency_key, correction_work_unit_id
+                 FROM task_rework_automation_intent
+                 WHERE task_id = ? AND state = 'completed'
+                   AND (correction_work_unit_id = ? OR review_work_unit_id = ?)
+                 ORDER BY created_at, id",
+            )
+            .bind(&task.id)
+            .bind(&unit.id)
+            .bind(&unit.id)
+            .fetch_all(self.db.pool())
+            .await?;
+        struct ReworkOrigin {
+            id: String,
+            round: i64,
+            report_id: String,
+            reviewed_work_unit_id: String,
+            intent_key: String,
+            correction_work_unit_id: Option<String>,
+        }
+        let mut rework_origins = Vec::new();
+        for (id, round, report_id, reviewed_work_unit_id, intent_key, correction_work_unit_id) in
+            rework_intents
+        {
+            rework_origins.push(ReworkOrigin {
+                id,
+                round,
+                report_id,
+                reviewed_work_unit_id,
+                intent_key,
+                correction_work_unit_id,
+            });
+        }
+        let source = if plan_sources.len() > 1
+            || quality_origins.len() > 1
+            || rework_origins.len() > 1
+        {
+            tracing::warn!(
+                task_id = %task.id,
+                work_unit_id = %unit.id,
+                plan_sources = plan_sources.len(),
+                quality_sources = quality_origins.len(),
+                rework_sources = rework_origins.len(),
+                "automatic WorkUnit integration refused multiple origins of one kind"
+            );
+            return Ok(None);
+        } else if let Some(plan_source) = plan_sources.pop() {
+            if !quality_origins.is_empty() || !rework_origins.is_empty() {
+                tracing::warn!(
+                    task_id = %task.id,
+                    work_unit_id = %unit.id,
+                    "automatic WorkUnit integration refused unrelated plan and correction provenance"
+                );
+                return Ok(None);
+            }
+            plan_source
+        } else if let Some(rework) = rework_origins.pop() {
+            let coherent_quality = quality_origins.first();
+            if let Some(quality) = coherent_quality {
+                let coherent = rework.correction_work_unit_id.as_deref() == Some(unit.id.as_str())
+                    && quality.1 == "review_report"
+                    && quality.2 == rework.report_id
+                    && quality.3 == "delivery_correction";
+                if !coherent {
+                    tracing::warn!(
+                        task_id = %task.id,
+                        work_unit_id = %unit.id,
+                        quality_request_id = %quality.0.id,
+                        "automatic WorkUnit integration refused an unrelated quality and rework link"
+                    );
+                    return Ok(None);
+                }
+            }
+            let digest = hex::encode(Sha256::digest(
+                serde_json::to_vec(&serde_json::json!({
+                    "source_kind": "rework_intent",
+                    "intent_id": rework.id,
+                    "task_id": task.id,
+                    "review_report_artifact_id": rework.report_id,
+                    "reviewed_work_unit_id": rework.reviewed_work_unit_id,
+                    "work_unit_id": unit.id,
+                    "rework_round": rework.round,
+                    "intent_idempotency_key": rework.intent_key,
+                    "coherent_quality_request_id": coherent_quality.map(|origin| origin.0.id.as_str()),
+                    "coherent_quality_request_version": coherent_quality.and_then(|origin| origin.0.version),
+                    "coherent_quality_request_digest": coherent_quality.map(|origin| origin.0.digest.as_str()),
+                }))
+                .map_err(|error| {
+                    ServiceError::invalid_operation(format!(
+                        "automatic rework source could not be encoded: {error}"
+                    ))
+                })?,
+            ));
+            db::WorkUnitAutoIntegrationSource {
+                kind: db::WorkUnitAutoIntegrationSourceKind::ReworkIntent,
+                id: rework.id,
+                version: Some(rework.round),
+                digest,
+                plan_artifact_id: None,
+                plan_digest: None,
+                authorization_binding_id: None,
+            }
+        } else if let Some((source, _, _, _)) = quality_origins.pop() {
+            source
+        } else {
+            return Ok(None);
+        };
+        let idempotency_key = format!(
+            "auto-integration:v1:{}:{}:{}:{}",
+            source.kind, source.id, unit.id, execution_id
+        );
+        Ok(Some(db::AdmitWorkUnitAutoIntegration {
+            receipt_id: new_uuid_v4(),
+            task_id: task.id,
+            work_unit_id: unit.id,
+            work_unit_version: unit.version,
+            execution_id,
+            idempotency_key,
+            authorization_version: coordination.authorization_version,
+            team_digest: coordination.team_digest,
+            envelope_digest: coordination.envelope_digest,
+            envelope_allows_repository_write: envelope.allow_repository_write,
+            envelope_allows_integration: envelope.allow_integration,
+            caller_user_id,
+            dispatch_version: dispatch.version,
+            lifecycle_version: lifecycle.version,
+            lifecycle_state: lifecycle.state.to_string(),
+            source,
+            created_at: now_rfc3339(),
+        }))
+    }
+
+    async fn integrate_inner(
+        &self,
+        source: CollaborationActorSource,
+        work_unit_id: &str,
+        execution_id: &str,
+        idempotency_key: &str,
+        automatic_admission: Option<db::AdmitWorkUnitAutoIntegration>,
+        recovery_receipt: Option<&db::WorkUnitAutoIntegrationReceipt>,
     ) -> Result<WorkUnitIntegrationBatch> {
         let (task, actor) = self.authorize_work_unit(&source, work_unit_id).await?;
         let unit = WorkUnitRepo::get_by_id(&*self.db, work_unit_id)
@@ -2588,6 +3507,33 @@ impl WorkUnitService {
             .await?;
 
         let result = async {
+            // Recovery may have waited while another process terminalized this
+            // receipt. Revalidate under both canonical locks before any Git
+            // effect. This is the recovery admission point; an operation that
+            // passes it may finish while a later pause waits for its owner.
+            if let Some(recovery) = recovery_receipt {
+                let current = WorkUnitRepo::get_auto_integration_receipt_by_key(
+                    &*self.db,
+                    &task.id,
+                    idempotency_key,
+                )
+                .await?
+                .ok_or_else(|| invalid("automatic recovery receipt is unavailable"))?;
+                if current.id != recovery.id || current.state.is_terminal() {
+                    return Err(ServiceError::Conflict(
+                        "automatic recovery receipt is no longer running".to_owned(),
+                    ));
+                }
+                if !WorkUnitRepo::automatic_integration_receipt_authority_is_current(
+                    &*self.db, &current,
+                )
+                .await?
+                {
+                    return Err(invalid(
+                        "automatic integration recovery authority changed before Git admission",
+                    ));
+                }
+            }
             let existing =
                 WorkUnitRepo::get_integration_by_idempotency(&*self.db, &task.id, idempotency_key)
                     .await?;
@@ -2626,29 +3572,49 @@ impl WorkUnitService {
                     &now,
                     &source,
                 );
-                let write = WorkUnitRepo::begin_integration(
-                    &*self.db,
-                    CreateWorkUnitIntegration {
-                        id: operation_owner.clone(),
-                        task_id: task.id.clone(),
-                        work_unit_id: work_unit_id.to_owned(),
-                        execution_id: execution_id.to_owned(),
-                        source_workspace_id: first.source_workspace.id.clone(),
-                        source_branch: first.source_workspace.branch.clone(),
-                        source_sha: first.source_sha.clone(),
-                        target_workspace_id: first.target_workspace.id.clone(),
-                        target_branch: first.target_workspace.branch.clone(),
-                        target_before_sha,
-                        operation_idempotency_key: idempotency_key.to_owned(),
-                        started_at: now.clone(),
-                        created_at: now,
-                    },
-                    event,
-                )
-                .await?;
-                self.domain_events.publish_committed(&write.event);
-                write.record
+                let integration_input = CreateWorkUnitIntegration {
+                    id: operation_owner.clone(),
+                    task_id: task.id.clone(),
+                    work_unit_id: work_unit_id.to_owned(),
+                    execution_id: execution_id.to_owned(),
+                    source_workspace_id: first.source_workspace.id.clone(),
+                    source_branch: first.source_workspace.branch.clone(),
+                    source_sha: first.source_sha.clone(),
+                    target_workspace_id: first.target_workspace.id.clone(),
+                    target_branch: first.target_workspace.branch.clone(),
+                    target_before_sha,
+                    operation_idempotency_key: idempotency_key.to_owned(),
+                    started_at: now.clone(),
+                    created_at: now,
+                };
+                let write = if let Some(admission) = automatic_admission.as_ref() {
+                    let write = WorkUnitRepo::begin_automatic_integration(
+                        &*self.db,
+                        integration_input,
+                        admission.clone(),
+                        event,
+                    )
+                    .await?;
+                    self.domain_events
+                        .publish_committed(&write.integration.event);
+                    write.integration.record
+                } else {
+                    let write =
+                        WorkUnitRepo::begin_integration(&*self.db, integration_input, event)
+                            .await?;
+                    self.domain_events.publish_committed(&write.event);
+                    write.record
+                };
+                write
             };
+            // The same key may have completed while this request waited for
+            // serialization. Reuse its facts; never merge a terminal parent.
+            if record.outcome != WorkUnitIntegrationOutcome::Running {
+                let items = self
+                    .repository_integration_results(&record.id, work_unit_id, &prepared)
+                    .await?;
+                return Ok((record.clone(), items, Some(record)));
+            }
             let mut items = Vec::with_capacity(prepared.len());
             let mut parent_result = None;
             for item in &prepared {
@@ -2781,6 +3747,9 @@ impl WorkUnitService {
             }
             Ok((_, items, None)) if items.iter().any(|item| item.outcome == "failed") => {
                 db::TaskIntegrationOperationStatus::Failed
+            }
+            Err(ServiceError::Db(db::DbError::WorkUnitIntegrationAlreadySucceeded)) => {
+                db::TaskIntegrationOperationStatus::Succeeded
             }
             Ok(_) | Err(_) => db::TaskIntegrationOperationStatus::Failed,
         };
@@ -3581,6 +4550,44 @@ fn invalid(message: impl Into<String>) -> ServiceError {
     ServiceError::InvalidOperation {
         message: message.into(),
     }
+}
+
+fn auto_integration_parent_state(
+    outcome: WorkUnitIntegrationOutcome,
+) -> (db::WorkUnitAutoIntegrationState, Option<String>) {
+    match outcome {
+        WorkUnitIntegrationOutcome::Success => (db::WorkUnitAutoIntegrationState::Succeeded, None),
+        WorkUnitIntegrationOutcome::Conflict => (
+            db::WorkUnitAutoIntegrationState::Conflict,
+            Some("WorkUnit integration conflicted".to_owned()),
+        ),
+        WorkUnitIntegrationOutcome::Failed | WorkUnitIntegrationOutcome::Rejected => (
+            db::WorkUnitAutoIntegrationState::Failed,
+            Some(format!("WorkUnit integration {outcome}")),
+        ),
+        WorkUnitIntegrationOutcome::Running => (
+            db::WorkUnitAutoIntegrationState::Running,
+            Some("WorkUnit integration is still running".to_owned()),
+        ),
+    }
+}
+
+fn automatic_integration_admission_race(error: &ServiceError) -> bool {
+    matches!(
+        error,
+        ServiceError::Conflict(_)
+            | ServiceError::Coordination { .. }
+            | ServiceError::Db(
+                db::DbError::VersionConflict
+                    | db::DbError::IdempotencyConflict
+                    | db::DbError::TaskVersionConflict { .. }
+                    | db::DbError::ProjectWriteRequired
+                    | db::DbError::TaskDispatchPaused
+                    | db::DbError::TaskDispatchCancelled
+                    | db::DbError::TaskIntegrationOperationBusy
+                    | db::DbError::TaskWorkspaceAuthorityBusy
+            )
+    )
 }
 
 async fn write_workspace_group_instructions(
@@ -5942,5 +6949,615 @@ mod tests {
             .expect("ended allocation readiness");
         assert!(!ended_not_ready.runnable);
         assert!(ended_not_ready.ready_for_allocation);
+    }
+
+    #[tokio::test]
+    async fn automatic_plan_result_integrates_locally_and_schedules_exact_range_review() {
+        let temp = TempDir::new().expect("temporary directory");
+        let pool = create_sqlite_pool("sqlite::memory:").await.expect("pool");
+        run_migrations(&pool).await.expect("migrations");
+        let db = Arc::new(SqliteDb::new(pool));
+        let event_bus = Arc::new(EventBus::new(64));
+        let now = now_rfc3339();
+        let repository_path = temp.path().join("repository");
+        std::fs::create_dir_all(&repository_path).expect("repository directory");
+        git::init(&repository_path).await.expect("git init");
+        run_git(&repository_path, &["checkout", "-B", "main"]).await;
+        std::fs::write(repository_path.join("base.txt"), "base\n").expect("base file");
+        let base_sha = git::commit_all(&repository_path, "initial")
+            .await
+            .expect("base commit");
+
+        let project_id = new_uuid_v4();
+        let task_id = new_uuid_v4();
+        let repo_id = new_uuid_v4();
+        let owner_id = new_uuid_v4();
+        let reviewer_id = new_uuid_v4();
+        let implementer_role_id = new_uuid_v4();
+        let reviewer_role_id = new_uuid_v4();
+        db::UserRepo::create_user(
+            &*db,
+            &db::User {
+                id: owner_id.clone(),
+                email: "auto-plan-owner@example.invalid".to_owned(),
+                password_hash: "unused".to_owned(),
+                display_name: None,
+                is_admin: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("owner");
+        db::UserRepo::create_user(
+            &*db,
+            &db::User {
+                id: reviewer_id.clone(),
+                email: "auto-plan-reviewer@example.invalid".to_owned(),
+                password_hash: "unused".to_owned(),
+                display_name: None,
+                is_admin: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("reviewer");
+        ProjectRepo::create(
+            &*db,
+            CreateProject {
+                id: project_id.clone(),
+                name: "Auto plan".to_owned(),
+                settings: "{}".to_owned(),
+                primary_repo_id: None,
+                owner_id: Some(owner_id.clone()),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("Project");
+        RepoRepo::create(
+            &*db,
+            CreateRepo {
+                id: repo_id.clone(),
+                project_id: project_id.clone(),
+                name: "repository".to_owned(),
+                remote_url: repository_path.to_string_lossy().into_owned(),
+                local_path: Some(repository_path.to_string_lossy().into_owned()),
+                work_mode: WorkMode::DirectMerge,
+                default_branch: "main".to_owned(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("Repo");
+        let task = TaskRepo::create(
+            &*db,
+            CreateTask {
+                id: task_id.clone(),
+                project_id: project_id.clone(),
+                repo_id: Some(repo_id.clone()),
+                parent_task_id: None,
+                title: "Automatic integration".to_owned(),
+                description: None,
+                lifecycle_state: db::TaskLifecycleState::Ready,
+                is_automation: false,
+                priority: 0,
+                repositories: Vec::new(),
+                subtask_order: None,
+                merge_config: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("Task");
+        TaskRoleRepo::create(
+            &*db,
+            CreateTaskRole {
+                id: implementer_role_id.clone(),
+                task_id: task.id.clone(),
+                role: "implementer".to_owned(),
+                coordination_mode: Some(CoordinationMode::Independent),
+                policy_json: "{}".to_owned(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("implementer role");
+        let reviewer_configuration = serde_json::json!({
+            "schema_version": 1,
+            "capabilities": ["formal_review"],
+            "rework": null,
+        })
+        .to_string();
+        TaskRoleRepo::create_with_configuration(
+            &*db,
+            CreateTaskRole {
+                id: reviewer_role_id.clone(),
+                task_id: task.id.clone(),
+                role: "reviewer".to_owned(),
+                coordination_mode: Some(CoordinationMode::Independent),
+                policy_json: "{}".to_owned(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            &reviewer_configuration,
+        )
+        .await
+        .expect("reviewer role");
+        let agent_id = new_uuid_v4();
+        db::AgentRepo::create_identity_with_profile(
+            &*db,
+            CreateAgentIdentity {
+                id: agent_id.clone(),
+                name: "Plan result worker".to_owned(),
+                description: None,
+                max_concurrent_tasks: 4,
+                heartbeat_interval_seconds: 30,
+                max_missed_heartbeats: 3,
+                status: db::AgentStatus::Idle,
+                last_heartbeat_at: None,
+                is_default: false,
+                paused: false,
+                owner_id: Some(owner_id.clone()),
+                visibility: "account".to_owned(),
+                account_permission_ceiling: "{}".to_owned(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            CreateAgentProfile {
+                id: new_uuid_v4(),
+                identity_id: agent_id.clone(),
+                backend_kind: "cli".to_owned(),
+                executor_type: "codex".to_owned(),
+                provider: None,
+                model: None,
+                reasoning_effort: None,
+                permission_policy: None,
+                prompt_template: None,
+                capabilities_json: "[]".to_owned(),
+                tool_policy_json: "{}".to_owned(),
+                config_json: "{}".to_owned(),
+                credential_ref: None,
+                daemon_id: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("result Agent");
+        for (role_id, actor_kind, actor_id) in [
+            (&implementer_role_id, ActorKind::Human, &owner_id),
+            (&implementer_role_id, ActorKind::Agent, &agent_id),
+            (&reviewer_role_id, ActorKind::Human, &reviewer_id),
+        ] {
+            RoleMembershipRepo::add(
+                &*db,
+                CreateRoleMembership {
+                    id: new_uuid_v4(),
+                    task_role_id: role_id.clone(),
+                    actor_kind,
+                    actor_id: actor_id.clone(),
+                    status: RoleMembershipStatus::Active,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+            )
+            .await
+            .expect("membership");
+        }
+        let workspace_root = temp.path().join("workspaces");
+        let manager = WorkspaceManager::new(workspace_root.clone());
+        let integration_path = manager
+            .create_worktree_named(
+                &repository_path.to_string_lossy(),
+                &task.id,
+                "repository",
+                "main",
+            )
+            .await
+            .expect("Task integration worktree");
+        let _integration_workspace = WorkspaceRepo::create(
+            &*db,
+            CreateWorkspace {
+                id: new_uuid_v4(),
+                task_id: task.id.clone(),
+                repo_id: repo_id.clone(),
+                worktree_path: integration_path.to_string_lossy().into_owned(),
+                branch: workspace::task_branch_name(&task.id),
+                status: WorkspaceStatus::Ready,
+                before_sha: Some(base_sha.clone()),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("Task integration Workspace");
+        let plan_content = serde_json::json!({
+            "schema_version": 1,
+            "task_version": task.version,
+            "work_units": [],
+        })
+        .to_string();
+        let plan_artifact_id = new_uuid_v4();
+        let plan_digest = hex::encode(Sha256::digest(plan_content.as_bytes()));
+        let repository_set = RepoCacheLockManager::default();
+        let integration_locks = WorkspaceExecutionLockManager::default();
+        let service = WorkUnitService::new(
+            Arc::clone(&db),
+            Arc::clone(&event_bus),
+            workspace_root.clone(),
+            Arc::new(repository_set),
+            Arc::new(integration_locks),
+        );
+        let unit = service
+            .create(
+                CollaborationActorSource::Human(owner_id.clone()),
+                CreateWorkUnitInput {
+                    task_id: task.id.clone(),
+                    title: "Implement the plan result".to_owned(),
+                    scope: "Create the exact repository result.".to_owned(),
+                    execution_instructions: None,
+                    role: "implementer".to_owned(),
+                    parent_work_unit_id: None,
+                    assigned_actor: Some(ActorRef::Agent(agent_id.clone())),
+                    requires_integration: true,
+                    provenance: None,
+                    review_subject: None,
+                    artifact_inputs: Vec::new(),
+                    review_approval: None,
+                },
+            )
+            .await
+            .expect("plan WorkUnit");
+        let workspace_group_id = new_uuid_v4();
+        let group_root = manager
+            .work_unit_group_path(&task.id, &unit.id, &workspace_group_id)
+            .expect("WorkspaceGroup root");
+        tokio::fs::create_dir_all(&group_root)
+            .await
+            .expect("WorkspaceGroup root");
+        WorkspaceRepo::create_group_for_work_unit(
+            &*db,
+            db::CreateWorkspaceGroup {
+                id: workspace_group_id.clone(),
+                task_id: task.id.clone(),
+                work_unit_id: unit.id.clone(),
+                root_path: group_root.to_string_lossy().into_owned(),
+                created_at: now.clone(),
+            },
+        )
+        .await
+        .expect("WorkspaceGroup");
+        let workspace_id = new_uuid_v4();
+        let (worktree_path, source_branch) = manager
+            .create_group_worktree(
+                &repository_path.to_string_lossy(),
+                workspace::GroupWorktreeIdentity {
+                    task_id: &task.id,
+                    work_unit_id: &unit.id,
+                    group_id: &workspace_group_id,
+                    workspace_id: &workspace_id,
+                    repo_id: &repo_id,
+                },
+                &base_sha,
+                false,
+            )
+            .await
+            .expect("WorkUnit worktree");
+        let source_workspace = WorkUnitWorkspaceRepo::create_for_work_unit(
+            &*db,
+            db::CreateWorkUnitWorkspace {
+                workspace: CreateWorkspace {
+                    id: workspace_id.clone(),
+                    task_id: task.id.clone(),
+                    repo_id: repo_id.clone(),
+                    worktree_path: worktree_path.to_string_lossy().into_owned(),
+                    branch: source_branch,
+                    status: WorkspaceStatus::Ready,
+                    before_sha: Some(base_sha.clone()),
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                },
+                work_unit_id: unit.id.clone(),
+                workspace_group_id: workspace_group_id.clone(),
+            },
+        )
+        .await
+        .expect("WorkUnit Workspace");
+        std::fs::write(worktree_path.join("result.txt"), "exact result\n").expect("result file");
+        let result_sha = git::commit_all(&worktree_path, "Exact plan result")
+            .await
+            .expect("result commit");
+        let execution_id = new_uuid_v4();
+        sqlx::query(
+            "INSERT INTO execution (
+                 id, task_id, agent_id, role, status, workspace_id, before_sha,
+                 created_at, updated_at, actor_kind, actor_id, work_unit_id,
+                 work_unit_version
+             ) VALUES (?, ?, ?, 'implementer', 'running', ?, ?, ?, ?,
+                       'agent', ?, ?, 1)",
+        )
+        .bind(&execution_id)
+        .bind(&task.id)
+        .bind(&agent_id)
+        .bind(&source_workspace.id)
+        .bind(&base_sha)
+        .bind(&now)
+        .bind(&now)
+        .bind(&agent_id)
+        .bind(&unit.id)
+        .execute(db.pool())
+        .await
+        .expect("running result Execution admission");
+        sqlx::query(
+            "UPDATE execution SET status = 'completed', after_sha = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&result_sha)
+        .bind(&now)
+        .bind(&execution_id)
+        .execute(db.pool())
+        .await
+        .expect("completed result Execution");
+        db::CollaborationRepo::create_artifact(
+            &*db,
+            db::CreateArtifact {
+                id: plan_artifact_id.clone(),
+                task_id: task.id.clone(),
+                kind: db::ArtifactKind::WorkUnitPlan,
+                storage_kind: db::ArtifactStorageKind::Inline,
+                content: Some(plan_content),
+                content_ref: None,
+                metadata_json: "{}".to_owned(),
+                digest: Some(plan_digest.clone()),
+                producer_execution_id: execution_id.clone(),
+                created_at: now.clone(),
+            },
+            event(
+                "artifact.created",
+                "artifact",
+                &plan_artifact_id,
+                &task.id,
+                &owner_id,
+            ),
+        )
+        .await
+        .expect("plan Artifact with exact result producer");
+        service
+            .transition_system(&unit.id, unit.version, WorkUnitStatus::Completed, None)
+            .await
+            .expect("technical completion");
+        let request_id = new_uuid_v4();
+        let materialization_id = new_uuid_v4();
+        let receipt_digest = hex::encode(Sha256::digest(b"plan-materialization-receipt"));
+        sqlx::query(
+            "INSERT INTO task_coordination_request (
+                 id, task_id, authorization_version, mode, brief_json, objective_digest,
+                 request_digest, idempotency_key, state, wake_id, execution_id,
+                 plan_artifact_id, failure_code, failure_message, version, created_at,
+                 updated_at, completed_at
+             ) VALUES (?, ?, 4, 'prepare_and_execute', '{}', ?, ?, 'auto-plan-request',
+                       'materialized', NULL, NULL, ?, NULL, NULL, 1, ?, ?, ?)",
+        )
+        .bind(&request_id)
+        .bind(&task.id)
+        .bind(hex::encode(Sha256::digest(b"objective")))
+        .bind(hex::encode(Sha256::digest(b"request")))
+        .bind(&plan_artifact_id)
+        .bind(&now)
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .expect("coordination request");
+        sqlx::query(
+            "INSERT INTO task_coordination_plan (
+                 artifact_id, task_id, request_id, authorization_version, plan_digest,
+                 state, proposal_id, decision_id, version, created_at, updated_at
+             ) VALUES (?, ?, ?, 4, ?, 'materialized', NULL, NULL, 4, ?, ?)",
+        )
+        .bind(&plan_artifact_id)
+        .bind(&task.id)
+        .bind(&request_id)
+        .bind(&plan_digest)
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .expect("coordination plan");
+        sqlx::query(
+            "INSERT INTO task_coordination_materialization (
+                 id, task_id, request_id, plan_artifact_id, plan_digest,
+                 authorization_version, task_version_before, task_version_after,
+                 work_unit_ids_json, receipt_digest, created_by, created_at
+             ) VALUES (?, ?, ?, ?, ?, 4, 1, 1, ?, ?, ?, ?)",
+        )
+        .bind(&materialization_id)
+        .bind(&task.id)
+        .bind(&request_id)
+        .bind(&plan_artifact_id)
+        .bind(&plan_digest)
+        .bind(serde_json::json!([unit.id]).to_string())
+        .bind(&receipt_digest)
+        .bind(&owner_id)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .expect("materialization receipt");
+        sqlx::query(
+            "UPDATE task_coordination
+             SET mode = 'prepare_and_execute', authorization_version = 4,
+                 coordinator_task_role_id = ?, coordinator_actor_kind = 'human',
+                 coordinator_actor_id = ?, revoked_at = NULL, team_stale = 0
+             WHERE task_id = ?",
+        )
+        .bind(&implementer_role_id)
+        .bind(&owner_id)
+        .bind(&task.id)
+        .execute(db.pool())
+        .await
+        .expect("current prepare_and_execute authorization");
+        let current_task = TaskRepo::get_by_id(&*db, &task.id, false)
+            .await
+            .expect("Task lookup")
+            .expect("Task");
+        let lifecycle = db::TaskLifecycleRepo::get_task_lifecycle(&*db, &task.id)
+            .await
+            .expect("TaskLifecycle lookup")
+            .expect("TaskLifecycle");
+        crate::task_lifecycle::TaskLifecycleService::new(Arc::clone(&db), Arc::clone(&event_bus))
+            .launch_task(
+                &task.id,
+                current_task.version,
+                lifecycle.version,
+                &api_types::ActorRef::Human(owner_id.clone()),
+                "auto-plan-launch",
+            )
+            .await
+            .expect("running Task dispatch");
+        let policy = db::ReviewPolicyDocument {
+            schema_version: 1,
+            risk_class: db::ReviewRiskClass::R1,
+            coverage_required: true,
+            trigger_mode: db::ReviewTriggerMode::Auto,
+            reviewer_role: "reviewer".to_owned(),
+            required_reviewers: 1,
+            require_human: true,
+            size_threshold: db::ReviewSizeThreshold {
+                changed_lines: 800,
+                changed_files: 25,
+            },
+            coordinator_may_request: true,
+            max_checkpoints_per_repo: 12,
+        };
+        let policy_digest =
+            crate::review_range::ReviewPolicyService::digest(&policy).expect("policy digest");
+        let current_policy_revision: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM task_review_policy_revision
+             WHERE task_id = ? AND state = 'current'",
+        )
+        .bind(&task.id)
+        .fetch_optional(db.pool())
+        .await
+        .expect("current review policy revision");
+        db::ReviewPolicyRepo::write_task_review_policy(
+            &*db,
+            db::WriteTaskReviewPolicy {
+                task_id: task.id.clone(),
+                expected_revision: current_policy_revision,
+                policy,
+                digest: policy_digest,
+                source: db::ReviewPolicySource::Owner,
+                created_by_user_id: owner_id.clone(),
+                gate_revisions: Vec::new(),
+                initial_bases: Vec::new(),
+                events: Vec::new(),
+                created_at: now.clone(),
+            },
+        )
+        .await
+        .expect("Task review policy");
+        let admission = service
+            .auto_integration_admission(&unit.id)
+            .await
+            .expect("automatic admission preflight")
+            .expect("exact plan result admits");
+        assert_eq!(
+            admission.source.kind,
+            db::WorkUnitAutoIntegrationSourceKind::PlanMaterialization
+        );
+        assert!(service
+            .continue_automatic_integration(&unit.id)
+            .await
+            .expect("automatic local integration"));
+        let parent = WorkUnitRepo::get_integration_by_idempotency(
+            &*db,
+            &task.id,
+            &admission.idempotency_key,
+        )
+        .await
+        .expect("parent integration lookup")
+        .expect("parent integration");
+        assert_eq!(parent.outcome, WorkUnitIntegrationOutcome::Success);
+        let child =
+            WorkUnitRepositoryIntegrationRepo::get_by_parent_and_repo(&*db, &parent.id, &repo_id)
+                .await
+                .expect("child integration lookup")
+                .expect("child integration");
+        assert_eq!(child.outcome, WorkUnitRepositoryIntegrationOutcome::Success);
+        assert_eq!(child.target_after_sha, parent.target_after_sha);
+        let receipt = WorkUnitRepo::get_auto_integration_receipt_by_key(
+            &*db,
+            &task.id,
+            &admission.idempotency_key,
+        )
+        .await
+        .expect("receipt lookup")
+        .expect("receipt");
+        assert_eq!(receipt.state, db::WorkUnitAutoIntegrationState::Succeeded);
+        assert_eq!(
+            receipt.work_unit_integration_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert!(integration_path.join("result.txt").exists());
+        assert!(!service
+            .continue_automatic_integration(&unit.id)
+            .await
+            .expect("terminal receipt replay"));
+        let integration_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM work_unit_integration WHERE task_id = ? AND work_unit_id = ?",
+        )
+        .bind(&task.id)
+        .bind(&unit.id)
+        .fetch_one(db.pool())
+        .await
+        .expect("integration count");
+        assert_eq!(integration_count, 1);
+        let created =
+            crate::review_range::ReviewScheduler::new(Arc::clone(&db), workspace_root.clone())
+                .with_event_bus(Arc::clone(&event_bus))
+                .reconcile_task(&task.id)
+                .await
+                .expect("review scheduler reconciliation");
+        assert!(
+            created >= 1,
+            "integration success must create a range checkpoint"
+        );
+        let checkpoints: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id, head_commit, state FROM review_checkpoint
+             WHERE task_id = ? AND repo_id = ? ORDER BY created_at DESC, id DESC",
+        )
+        .bind(&task.id)
+        .bind(&repo_id)
+        .fetch_all(db.pool())
+        .await
+        .expect("review checkpoints");
+        assert_eq!(checkpoints.len(), 1);
+        assert_eq!(
+            checkpoints[0].1,
+            parent.target_after_sha.clone().expect("integrated head")
+        );
+        let (review_work_unit_id, assigned_actor_id, role): (String, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT range.review_work_unit_id, unit.assigned_actor_id, unit.role
+                 FROM work_unit_review_range range
+                 JOIN work_unit unit ON unit.id = range.review_work_unit_id
+                 WHERE range.checkpoint_id = ?",
+            )
+            .bind(&checkpoints[0].0)
+            .fetch_one(db.pool())
+            .await
+            .expect("exact range reviewer");
+        assert_eq!(role, "reviewer");
+        assert_eq!(assigned_actor_id.as_deref(), Some(reviewer_id.as_str()));
+        assert_eq!(
+            review_work_unit_id,
+            format!("review-{}-1", checkpoints[0].0)
+        );
     }
 }

@@ -52,7 +52,28 @@ const blockerLabels: Record<string, string> = {
     'The Task is paused. Materialization and task launch wait for resume; an already-running read-only turn may finish.',
   'coordination.task_cancelled':
     'The Task is cancelled. No new preparation turn, materialization, or dispatch will be admitted.',
+  'coordination.orchestrator_failure':
+    'A coordinator turn failed and no later durable progress has resolved it.',
+  'integration.pending':
+    'Completed work is waiting for its exact integration into the Task branch.',
+  'integration.running': 'Integration of completed work is running.',
+  'integration.failed':
+    'Integration of completed work failed. Resolve the exact failure before retrying.',
+  'integration.conflict':
+    'Integration of completed work conflicted. Resolve the exact conflict before retrying.',
+  'integration.rejected':
+    'Integration of completed work was rejected. Review the exact reason before retrying.',
 }
+
+const exactCoordinationBlockerCodes = new Set([
+  'review.checkpoint.pending',
+  'coordination.orchestrator_failure',
+  'integration.pending',
+  'integration.running',
+  'integration.failed',
+  'integration.conflict',
+  'integration.rejected',
+])
 
 const dispatchLabels: Record<TaskDispatchIntentResponse['state'], string> = {
   idle: 'No dispatch intent',
@@ -61,7 +82,8 @@ const dispatchLabels: Record<TaskDispatchIntentResponse['state'], string> = {
   cancelled: 'Dispatch cancelled',
 }
 
-export function readableCoordinationCode(code: string): string {
+export function readableCoordinationCode(code: string, message?: string | null): string {
+  if (exactCoordinationBlockerCodes.has(code) && message?.trim()) return message.trim()
   return (
     blockerLabels[code] ??
     (code.replaceAll('.', ' ').replaceAll('_', ' ').trim() || 'Coordination blocker')
@@ -197,6 +219,13 @@ function hasCoordinatorProblem(overview: TaskCoordinationOverviewResponse): bool
       'coordination.coordinator_capability_missing',
     ].includes(blocker.code),
   )
+}
+
+function firstCoordinationBlocker(
+  overview: TaskCoordinationOverviewResponse,
+  codes: string[],
+): TaskCoordinationOverviewResponse['blockers'][number] | undefined {
+  return overview.blockers.find((blocker) => codes.includes(blocker.code))
 }
 
 /**
@@ -520,6 +549,118 @@ export function deriveCoordinationNextAction(
       owner: 'You',
       kind: 'materialize',
       tone: 'action',
+    }
+  }
+
+  const integrationBlocker = firstCoordinationBlocker(overview, [
+    'integration.conflict',
+    'integration.failed',
+    'integration.rejected',
+    'integration.running',
+    'integration.pending',
+  ])
+  const reviewCheckpoint = firstCoordinationBlocker(overview, ['review.checkpoint.pending'])
+  const integrationWait = integrationBlocker
+    ? ['integration.running', 'integration.pending'].includes(integrationBlocker.code)
+    : false
+  const integrationHardFailure = Boolean(integrationBlocker && !integrationWait)
+  const deferredByTaskState =
+    !integrationHardFailure && (integrationWait || Boolean(reviewCheckpoint))
+  const deferredDetail = [integrationBlocker?.message, reviewCheckpoint?.message]
+    .filter((value): value is string => Boolean(value))
+    .join(' ')
+  if (deferredByTaskState && overview.lifecycle.state === 'blocked') {
+    const reason = overview.lifecycle.reason_kind
+      ? ` Recorded reason: ${overview.lifecycle.reason_kind.replaceAll('_', ' ')}${overview.lifecycle.reason_ref ? ` (${overview.lifecycle.reason_ref})` : ''}.`
+      : ''
+    return {
+      summary: 'The Task lifecycle is blocked before integration or review can continue.',
+      detail: `Automatic integration and checkpoint review do not run while the Task lifecycle is blocked.${reason} Resolve the lifecycle block before expecting the pending work to progress.${deferredDetail ? ` ${deferredDetail}` : ''}`,
+      owner: 'You',
+      kind: 'blocked',
+      tone: 'blocked',
+    }
+  }
+  if (deferredByTaskState && overview.dispatch.state === 'paused') {
+    return {
+      summary: 'Integration and checkpoint review are paused with Task dispatch.',
+      detail: `Automatic integration runs only while Task dispatch is running and the lifecycle is not blocked. Resume this Task before Forge can continue the pending integration or checkpoint review.${deferredDetail ? ` ${deferredDetail}` : ''}`,
+      owner: 'You',
+      kind: 'resume',
+      tone: 'action',
+    }
+  }
+  if (integrationBlocker) {
+    const activeExecutionCount =
+      reviewContext.workUnitsState === 'loaded'
+        ? (reviewContext.workUnits ?? []).filter(
+            (unit) =>
+              unit.status === 'open' && (unit.readiness?.active_execution_ids.length ?? 0) > 0,
+          ).length
+        : null
+    if (
+      ['integration.conflict', 'integration.failed', 'integration.rejected'].includes(
+        integrationBlocker.code,
+      )
+    ) {
+      return {
+        summary: 'Task integration needs attention.',
+        detail:
+          activeExecutionCount && activeExecutionCount > 0
+            ? `${integrationBlocker.message} ${activeExecutionCount} other WorkUnit${activeExecutionCount === 1 ? '' : 's'} currently record an active Execution.`
+            : integrationBlocker.message,
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+    }
+    if (activeExecutionCount && activeExecutionCount > 0) {
+      return {
+        summary:
+          integrationBlocker.code === 'integration.running'
+            ? 'Agent work is running while integration is in progress.'
+            : 'Agent work is running while completed work waits for integration.',
+        detail: `${integrationBlocker.message} ${activeExecutionCount} WorkUnit${activeExecutionCount === 1 ? '' : 's'} currently record an active Execution.`,
+        owner: 'Forge',
+        kind: 'wait',
+        tone: 'info',
+      }
+    }
+    return {
+      summary:
+        integrationBlocker.code === 'integration.running'
+          ? 'Integration is in progress.'
+          : 'Completed work is waiting for integration.',
+      detail:
+        activeExecutionCount === 0
+          ? `${integrationBlocker.message} No open WorkUnit currently records an active Execution.`
+          : integrationBlocker.message,
+      owner: 'Forge integration',
+      kind: 'wait',
+      tone: 'wait',
+    }
+  }
+
+  if (reviewCheckpoint) {
+    return {
+      summary: 'Waiting for the prerequisite checkpoint review.',
+      detail: reviewCheckpoint.message,
+      owner: 'Forge review',
+      kind: 'wait',
+      tone: 'wait',
+    }
+  }
+
+  const orchestratorFailure = firstCoordinationBlocker(overview, [
+    'coordination.orchestrator_failure',
+  ])
+  if (orchestratorFailure) {
+    return {
+      summary: 'The last coordinator turn failed.',
+      detail: `${orchestratorFailure.message} Later durable progress clears this status; request another bounded turn after correcting the cause if budget and authority allow.`,
+      owner: 'You',
+      kind: 'blocked',
+      tone: 'blocked',
     }
   }
 

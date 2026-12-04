@@ -608,6 +608,28 @@ impl ReviewScheduler {
         })
     }
 
+    /// An explicit boundary checkpoint must resolve repository membership from
+    /// the WorkUnit's selected writable repos, not by pairing every WorkUnit
+    /// with every declared repository.
+    async fn work_unit_writes_repository(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+        repo_id: &str,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_unit_effective_repository
+                 WHERE task_id = ? AND work_unit_id = ? AND repo_id = ?
+             )",
+        )
+        .bind(task_id)
+        .bind(work_unit_id)
+        .bind(repo_id)
+        .fetch_one(self.db.pool())
+        .await?)
+    }
+
     async fn automatic_trigger(
         &self,
         task_id: &str,
@@ -639,38 +661,93 @@ impl ReviewScheduler {
             return Ok(None);
         };
 
-        if policy.policy.risk_class == db::ReviewRiskClass::R2 {
-            for checkpoint in self.db.list_active_review_plan_checkpoints(task_id).await? {
+        let plan_checkpoints = self.db.list_active_review_plan_checkpoints(task_id).await?;
+        if !plan_checkpoints.is_empty() {
+            for checkpoint in plan_checkpoints {
                 if !checkpoint.repository_ids.iter().any(|id| id == repo_id) {
                     continue;
                 }
-                let mut head = None;
+                let mut relevant_units = 0_usize;
                 let mut all_integrated = true;
+                let mut head: Option<(String, String, String)> = None;
                 for work_unit_id in &checkpoint.work_unit_ids {
+                    if !self
+                        .work_unit_writes_repository(task_id, work_unit_id, repo_id)
+                        .await?
+                    {
+                        continue;
+                    }
+                    relevant_units += 1;
                     let integration = rows
                         .integrations
                         .iter()
                         .filter(|row| {
                             row.work_unit_id == *work_unit_id
-                                && row.outcome == WorkUnitRepositoryIntegrationOutcome::Success
+                                && matches!(
+                                    row.outcome,
+                                    WorkUnitRepositoryIntegrationOutcome::Success
+                                        | WorkUnitRepositoryIntegrationOutcome::Unchanged
+                                )
                                 && row.target_after_sha.is_some()
                         })
                         .max_by(|left, right| {
                             (&left.started_at, &left.id).cmp(&(&right.started_at, &right.id))
                         });
                     if let Some(integration) = integration {
-                        head = integration.target_after_sha.as_deref();
+                        let after_sha = integration
+                            .target_after_sha
+                            .clone()
+                            .expect("successful integration has a target SHA");
+                        let order = (integration.started_at.clone(), integration.id.clone());
+                        if head
+                            .as_ref()
+                            .is_none_or(|current| (&order.0, &order.1) > (&current.0, &current.1))
+                        {
+                            head = Some((order.0, order.1, after_sha));
+                        }
                     } else {
                         all_integrated = false;
                         break;
                     }
                 }
-                if all_integrated {
-                    if let Some(head) = head.filter(|head| *head != frontier) {
-                        return Ok(Some((
-                            ReviewCheckpointReason::AfterWorkUnit,
-                            head.to_owned(),
-                        )));
+                if relevant_units > 0 && all_integrated {
+                    if let Some((_, _, mut head)) = head {
+                        // A ready consumer is prepared from the current
+                        // integrated repository. Independent later commits
+                        // cannot leave it waiting for coverage the scheduler
+                        // would otherwise defer until Task completion.
+                        if head != latest_head {
+                            let candidates: Vec<String> = sqlx::query_scalar(
+                                "SELECT DISTINCT work_unit_id
+                                 FROM review_plan_checkpoint_candidate_barrier
+                                 WHERE task_id = ? AND plan_artifact_id = ?
+                                   AND plan_key = ? AND repo_id = ? AND reviewed_pass = 0",
+                            )
+                            .bind(task_id)
+                            .bind(&checkpoint.plan_artifact_id)
+                            .bind(&checkpoint.plan_key)
+                            .bind(repo_id)
+                            .fetch_all(self.db.pool())
+                            .await?;
+                            for candidate in candidates {
+                                if db::WorkUnitRepo::list_active_execution_ids(
+                                    &*self.db, &candidate,
+                                )
+                                .await?
+                                .is_empty()
+                                    && db::WorkUnitRepo::list_dependencies(&*self.db, &candidate)
+                                        .await?
+                                        .iter()
+                                        .all(|dependency| dependency.satisfied)
+                                {
+                                    head = latest_head.to_owned();
+                                    break;
+                                }
+                            }
+                        }
+                        if head != frontier {
+                            return Ok(Some((ReviewCheckpointReason::AfterWorkUnit, head)));
+                        }
                     }
                 }
             }
