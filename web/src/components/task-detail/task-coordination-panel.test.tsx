@@ -12,8 +12,8 @@ import type {
 const mocks = vi.hoisted(() => ({
   state: {
     overview: null as unknown as TaskCoordinationOverviewResponse,
-    plan: null as unknown as TaskCoordinationPlanResponse,
-    request: null as unknown as TaskCoordinationRequestResponse,
+    plan: null as TaskCoordinationPlanResponse | null,
+    request: null as TaskCoordinationRequestResponse | null,
     workUnits: [] as WorkUnitResponse[],
     workUnitsState: 'loaded' as 'loaded' | 'loading' | 'error',
   },
@@ -356,7 +356,7 @@ function renderPanel() {
   mocks.execute.mockResolvedValue({
     plan: mocks.state.plan,
     request: mocks.state.request,
-    materialization: mocks.state.plan.materialization,
+    materialization: mocks.state.plan?.materialization ?? null,
     replayed: false,
     launch_intent_accepted: true,
     launch_blockers: [],
@@ -588,6 +588,99 @@ describe('Task coordination plan execution', () => {
     expect(screen.queryByRole('button', { name: 'Retry execution preparation' })).toBeNull()
     expect(mocks.execute).not.toHaveBeenCalled()
     expect(screen.getByText(/The Project batch owns this plan/)).toBeTruthy()
+  })
+
+  it('keeps the initial prepare-plan form available before any plan or typed flow exists', () => {
+    mocks.state.overview = overview({ can_request: true })
+    mocks.state.plan = null
+    mocks.state.request = null
+    renderPanel()
+
+    expect(screen.getByText('Prepare a plan from the Task objective')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Prepare plan' })).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Advanced plan preparation' })).toBeNull()
+  })
+
+  it('keeps plan approval visible while collapsing an unrelated prepare-plan form', () => {
+    mocks.state.overview = overview({ can_request: true })
+    mocks.state.plan = plan()
+    mocks.state.request = request()
+    renderPanel()
+
+    expect(screen.getByRole('button', { name: 'Approve and execute' })).toBeTruthy()
+    expect(screen.queryByText('Prepare a plan from the Task objective')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced plan preparation' }))
+    expect(screen.getByText('Prepare a plan from the Task objective')).toBeTruthy()
+  })
+
+  it('shows a typed Human decision continuation as queued instead of a new plan', () => {
+    const resume = request({
+      id: 'resume-1',
+      kind: 'human_decision_resume',
+      state: 'requested',
+      resumes_request_id: 'request-0',
+      source_subject_id: 'decision-1',
+      source_subject_kind: 'human_decision',
+      plan_artifact_id: null,
+    })
+    mocks.state.overview = overview({ can_request: true, latest_request: resume })
+    mocks.state.plan = null
+    mocks.state.request = resume
+    renderPanel()
+
+    expect(screen.getAllByText('Human decision continuation').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('Queued').length).toBeGreaterThan(0)
+    expect(
+      screen.getAllByText(/no coordinator Agent Execution is recorded/i).length,
+    ).toBeGreaterThan(0)
+    expect(screen.queryByText(/preparing a plan/i)).toBeNull()
+    expect(screen.queryByText('Prepare a plan from the Task objective')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced plan preparation' }))
+    expect(screen.getByText('Prepare a plan from the Task objective')).toBeTruthy()
+  })
+
+  it('does not expose a plan approval while a Human continuation owns the flow', () => {
+    const resume = request({
+      id: 'resume-1',
+      kind: 'human_decision_resume',
+      state: 'requested',
+      resumes_request_id: 'request-0',
+      source_subject_id: 'decision-1',
+      source_subject_kind: 'human_decision',
+    })
+    mocks.state.overview = overview({ can_request: true, latest_request: resume })
+    mocks.state.plan = plan()
+    mocks.state.request = resume
+    renderPanel()
+
+    expect(screen.queryByRole('button', { name: 'Approve and execute' })).toBeNull()
+    expect(screen.queryByText('Prepare a plan from the Task objective')).toBeNull()
+    expect(screen.getAllByText(/continuation is queued/i).length).toBeGreaterThan(0)
+  })
+
+  it.each([
+    ['requested' as const, /queued/i, /no coordinator Agent Execution/i],
+    ['running' as const, /running/i, /not a queued request/i],
+    ['failed' as const, /failed/i, /existing plans, WorkUnits/i],
+  ])('distinguishes %s typed continuation from actual Agent Execution', (state, label, detail) => {
+    const resume = request({
+      id: 'resume-1',
+      kind: 'human_decision_resume',
+      state,
+      resumes_request_id: 'request-0',
+      source_subject_id: 'decision-1',
+      source_subject_kind: 'human_decision',
+      execution_id: state === 'running' ? 'execution-1' : null,
+      failure_message: state === 'failed' ? 'provider failed' : null,
+    })
+    mocks.state.overview = overview({ can_request: false, latest_request: resume })
+    mocks.state.plan = null
+    mocks.state.request = resume
+    renderPanel()
+
+    expect(screen.getAllByText(label).length).toBeGreaterThan(0)
+    expect(screen.getAllByText(detail).length).toBeGreaterThan(0)
+    expect(screen.queryByText('WorkUnit plan')).toBeNull()
   })
 
   it('hides generic execution for a stale batch-owned proposed plan', () => {

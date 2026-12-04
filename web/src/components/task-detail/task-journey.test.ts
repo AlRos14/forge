@@ -5,6 +5,7 @@ import type {
   ReviewLineResponse,
   Task,
   TaskCoordinationOverviewResponse,
+  TaskCoordinationRequestResponse,
   TaskQualityRequestResponse,
   WorkUnitResponse,
 } from '@/types/generated'
@@ -124,6 +125,39 @@ function workUnit(overrides: Partial<WorkUnitResponse> = {}): WorkUnitResponse {
       awaiting_acceptance: false,
       awaiting_review_approval: false,
     },
+    ...overrides,
+  }
+}
+
+function requestBase(
+  overrides: Partial<TaskCoordinationRequestResponse> = {},
+): TaskCoordinationRequestResponse {
+  return {
+    id: 'request-1',
+    task_id: 'task-1',
+    kind: 'work_unit_plan',
+    review_report_artifact_id: null,
+    review_report_digest: null,
+    review_producer_execution_id: null,
+    source_subject_kind: null,
+    source_subject_id: null,
+    source_subject_digest: null,
+    resumes_request_id: null,
+    mode: 'proposal',
+    state: 'requested',
+    authorization_version: 2,
+    objective_digest: 'c'.repeat(64),
+    request_digest: 'd'.repeat(64),
+    brief: { objective: 'Deliver', constraints: null, acceptance_criteria: [], context: null },
+    wake_id: null,
+    execution_id: null,
+    plan_artifact_id: null,
+    failure_code: null,
+    failure_message: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
+    completed_at: null,
     ...overrides,
   }
 }
@@ -748,6 +782,47 @@ describe('guided journey projection', () => {
     expect(journey.nextOwner).toBe('Nobody')
     expect(journey.escalatedToHuman).toBe(false)
     expect(journey.nextSummary).toMatch(/Task is done/i)
+  })
+
+  it.each([
+    ['loading' as const, /Loading WorkUnits/, /does not infer that work is missing/i],
+    ['error' as const, /could not be loaded/, /Retry the WorkUnit query/i],
+  ])('does not project an empty Task while WorkUnits are %s', (state, summary, detail) => {
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview(),
+      workUnitsState: state,
+    })
+    const execution = journey.stages.find((stage) => stage.id === 'execution')
+    const quality = journey.stages.find((stage) => stage.id === 'quality')
+    const delivery = journey.stages.find((stage) => stage.id === 'delivery')
+
+    expect(execution?.summary).toMatch(summary)
+    expect(execution?.summary).not.toMatch(/No (current )?WorkUnit exists/i)
+    expect(execution?.detail).toMatch(detail)
+    expect(quality?.summary).not.toMatch(/Nothing to review yet/i)
+    expect(delivery?.summary).toMatch(/waits for WorkUnits/i)
+  })
+
+  it('keeps a typed continuation out of the WorkUnit-plan narrative', () => {
+    const resume = {
+      ...requestBase(),
+      kind: 'human_decision_resume' as const,
+      state: 'requested' as const,
+      resumes_request_id: 'request-0',
+    }
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({ latest_request: resume }),
+      workUnitsState: 'loaded',
+    })
+    const plan = journey.stages.find((stage) => stage.id === 'plan')
+    expect(plan?.summary).toMatch(/continuation is queued/i)
+    expect(plan?.detail).toMatch(/does not prepare a new WorkUnit plan/i)
+    expect(plan?.summary).not.toMatch(/preparing a plan/i)
+    expect(journey.nextSummary).toMatch(/continuation is queued/i)
   })
 
   it('keeps ready-to-merge lifecycle ahead of stale quality escalation', () => {

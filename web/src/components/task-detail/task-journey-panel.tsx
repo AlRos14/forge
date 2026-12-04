@@ -22,10 +22,10 @@ import type {
 } from '@/types/generated'
 import { deriveJourney, type JourneyStage, type JourneyStageStatus } from './task-journey'
 import {
-  deriveReviewFindingsProjection,
-  isReviewFindingsRequest,
-  type ReviewFindingsDataState,
-} from './task-review-triage'
+  coordinationRequestKindLabel,
+  deriveTypedCoordinationProjection,
+} from './task-coordination-status'
+import { deriveReviewFindingsProjection, type ReviewFindingsDataState } from './task-review-triage'
 
 const statusLabels: Record<JourneyStageStatus, string> = {
   done: 'Complete',
@@ -139,10 +139,9 @@ export function TaskJourneyPanel({
     workUnitsState,
   })
   const currentRequest = coordination.latest_request
-  const requestKindLabel = isReviewFindingsRequest(currentRequest)
-    ? 'Review findings'
-    : 'WorkUnit plan'
-  const blockers = [...new Set([...journey.blockers, ...(reviewFindings?.blockers ?? [])])]
+  const requestKindLabel = coordinationRequestKindLabel(currentRequest)
+  const typedRequest = deriveTypedCoordinationProjection(coordination, currentRequest)
+  const blockers = journey.blockerDetails
 
   return (
     <section
@@ -206,7 +205,9 @@ export function TaskJourneyPanel({
               Current request · {requestKindLabel}
             </p>
             <Badge variant="outline">
-              {reviewFindings?.stateLabel ?? currentRequest.state.replaceAll('_', ' ')}
+              {reviewFindings?.stateLabel ??
+                typedRequest?.stateLabel ??
+                currentRequest.state.replaceAll('_', ' ')}
             </Badge>
           </div>
           {reviewFindings ? (
@@ -246,13 +247,34 @@ export function TaskJourneyPanel({
                 </div>
               </details>
             </>
+          ) : typedRequest ? (
+            <>
+              <p className="text-sm font-medium">{typedRequest.action.summary}</p>
+              <p className="text-sm text-muted-foreground">{typedRequest.action.detail}</p>
+              <details className="text-xs text-muted-foreground">
+                <summary className="w-fit cursor-pointer">Evidence</summary>
+                <div className="mt-2 space-y-1 break-all">
+                  <p>Request ID: {currentRequest.id}</p>
+                  {currentRequest.resumes_request_id ? (
+                    <p>Paused request: {currentRequest.resumes_request_id}</p>
+                  ) : null}
+                  {currentRequest.source_subject_id ? (
+                    <p>Source: {currentRequest.source_subject_id}</p>
+                  ) : null}
+                  {currentRequest.execution_id ? (
+                    <p>Coordinator Execution: {currentRequest.execution_id}</p>
+                  ) : null}
+                </div>
+              </details>
+            </>
           ) : (
             <details className="text-xs text-muted-foreground">
               <summary className="w-fit cursor-pointer">Evidence</summary>
               <p className="mt-2 break-all">Request ID: {currentRequest.id}</p>
             </details>
           )}
-          {reviewFindings && (automationIntentsState === 'error' || workUnitsState === 'error') ? (
+          {(reviewFindings || typedRequest) &&
+          (automationIntentsState === 'error' || workUnitsState === 'error') ? (
             <Button
               size="sm"
               variant="outline"
@@ -277,9 +299,15 @@ export function TaskJourneyPanel({
             Why Forge is stopped or waiting
           </h3>
           <ul className="mt-1 list-disc space-y-1 pl-5">
-            {blockers.slice(0, 4).map((blocker) => (
-              <li key={blocker} className="break-words">
-                {blocker}
+            {blockers.slice(0, 4).map((blocker, index) => (
+              <li key={`${blocker.summary}:${index}`} className="break-words">
+                <span>{blocker.summary}</span>
+                {blocker.detail && blocker.detail !== blocker.summary ? (
+                  <details className="mt-1 text-xs">
+                    <summary className="w-fit cursor-pointer">Technical details</summary>
+                    <p className="mt-1 break-all opacity-90">{blocker.detail}</p>
+                  </details>
+                ) : null}
               </li>
             ))}
           </ul>

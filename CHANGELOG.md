@@ -65,6 +65,14 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Route answered Human decisions to the exact coordination-request event entity.
+  Recover already-pending continuations with one canonical event, preserving
+  the original event, answer, authorization, request and charged turn.
+- Keep Task Overview focused on the current decision and continuation; distinguish
+  queued resumes from running Agents and new planning. Hide unrelated setup and
+  intervention forms behind advanced controls, and keep loading/error states
+  distinct from empty work.
+
 - Commit-range ReviewFindings prompts now select schema 3 from the persisted
   report subject and read the exact nested runtime context. A coordinator that
   follows the prompt can complete finding-level triage and create linked,

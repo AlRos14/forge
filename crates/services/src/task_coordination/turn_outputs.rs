@@ -28,6 +28,47 @@ use crate::{
 
 const MAX_TURN_BYTES: usize = 64 * 1024;
 
+const HUMAN_RESUME_EVENT_RECOVERY_SQL: &str =
+    "SELECT request.id AS request_id, event.id AS event_id
+             FROM task_coordination_request request
+             JOIN human_decision_request decision
+               ON decision.resume_request_id=request.id
+              AND decision.id=request.source_subject_id
+              AND decision.task_id=request.task_id AND decision.state='answered'
+              AND json_extract(CASE WHEN json_valid(decision.resume_binding_json)
+                    THEN decision.resume_binding_json ELSE '{}' END, '$.request_id')
+                  =request.resumes_request_id
+             JOIN task_coordination c ON c.task_id=request.task_id
+              AND c.authorization_version=request.authorization_version
+              AND c.revoked_at IS NULL AND c.team_stale=0 AND c.mode!='manual'
+             JOIN task_dispatch dispatch ON dispatch.task_id=request.task_id
+              AND dispatch.state!='paused' AND dispatch.state!='cancelled'
+             JOIN task_lifecycle lifecycle ON lifecycle.task_id=request.task_id
+              AND lifecycle.state NOT IN ('cancelled','done','merging')
+             JOIN domain_event event ON event.entity_id=request.id
+              AND event.event_type='task.coordination_requested'
+              AND event.entity_type='human_decision_request'
+              AND event.scope_type='task' AND event.scope_id=request.task_id
+              AND event.causation_depth < 16
+              AND event.sequence=(
+                  SELECT MIN(first.sequence) FROM domain_event first
+                  WHERE first.event_type=event.event_type
+                    AND first.entity_type=event.entity_type
+                    AND first.entity_id=request.id
+                    AND first.scope_type='task' AND first.scope_id=request.task_id
+                    AND first.causation_depth < 16
+              )
+             WHERE request.kind='human_decision_resume'
+               AND request.source_subject_kind='human_decision'
+               AND request.state='requested' AND request.wake_id IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM domain_event canonical
+                   WHERE canonical.event_type='task.coordination_requested'
+                     AND canonical.entity_type='task_coordination_request'
+                     AND canonical.entity_id=request.id
+               )
+             ORDER BY event.sequence LIMIT ?";
+
 pub(crate) fn output_not_permitted(message: impl Into<String>) -> ServiceError {
     coordination_error("coordination.output_not_permitted", message)
 }
@@ -887,6 +928,8 @@ Context: {context}",
     /// transaction) and its durable event wakes the coordinator. Batch-bound
     /// Tasks resume through the exact `human_decision_resume` batch origin.
     pub async fn process_pending_human_decision_resumes(&self, limit: i64) -> Result<usize> {
+        self.recover_misclassified_human_resume_events(limit)
+            .await?;
         let ids: Vec<String> = sqlx::query_scalar(
             "SELECT d.id FROM human_decision_request d
              JOIN task_coordination c ON c.task_id=d.task_id
@@ -920,6 +963,62 @@ Context: {context}",
             }
         }
         Ok(created)
+    }
+
+    /// Preserve the incorrectly typed historical event and append one canonical
+    /// notification for its exact already-bound request. Normal admission still
+    /// revalidates current authority, dispatch, context and provider Start.
+    async fn recover_misclassified_human_resume_events(&self, limit: i64) -> Result<usize> {
+        let rows = sqlx::query(HUMAN_RESUME_EVENT_RECOVERY_SQL)
+            .bind(limit.clamp(1, 100))
+            .fetch_all(self.db.pool())
+            .await?;
+        let events = crate::domain_event_service::DomainEventService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.event_bus),
+        );
+        let mut recovered = 0;
+        for row in rows {
+            let request_id: String = row.try_get("request_id")?;
+            let event_id: String = row.try_get("event_id")?;
+            let result: Result<()> = async {
+                let request =
+                    TaskCoordinationRepo::get_task_coordination_request(&*self.db, &request_id)
+                        .await?
+                        .ok_or_else(|| invalid_plan("resume recovery request disappeared"))?;
+                self.exact_human_decision_resume_context(&request).await?;
+                let original = events
+                    .get(&event_id)
+                    .await?
+                    .ok_or_else(|| invalid_plan("resume recovery event disappeared"))?;
+                events
+                    .append(db::CreateDomainEvent {
+                        id: new_uuid_v4(),
+                        event_type: "task.coordination_requested".to_owned(),
+                        entity_type: "task_coordination_request".to_owned(),
+                        entity_id: request.id,
+                        actor_type: "system".to_owned(),
+                        actor_id: None,
+                        scope_type: "task".to_owned(),
+                        scope_id: request.task_id,
+                        correlation_id: original.correlation_id,
+                        causation_id: Some(original.id),
+                        causation_depth: original.causation_depth + 1,
+                        dedupe_key: Some(format!("human-resume-event-recovery:{request_id}")),
+                        payload_json: original.payload_json,
+                        created_at: now_rfc3339(),
+                    })
+                    .await?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => recovered += 1,
+                Err(error) => tracing::warn!(request_id, %error,
+                    "Human decision continuation event recovery remains pending"),
+            }
+        }
+        Ok(recovered)
     }
 
     async fn resume_batch_decision(
@@ -1098,5 +1197,87 @@ mod rt_tests {
         let mut missing = valid;
         missing.as_object_mut().unwrap().remove("human_decision_id");
         assert!(serde_json::from_value::<HumanDecisionResumeTurn>(missing).is_err());
+    }
+    #[tokio::test]
+    async fn human_resume_recovery_selects_binding_not_source_identity() {
+        // Exercise selection independently of source-specific context loading:
+        // validation-run and replan IDs intentionally differ from paused request IDs.
+        let pool = db::create_sqlite_pool("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("CREATE TABLE task_coordination_request (
+            id TEXT,task_id TEXT,authorization_version INTEGER,source_subject_id TEXT,
+            resumes_request_id TEXT,source_subject_kind TEXT,kind TEXT,state TEXT,wake_id TEXT);
+            CREATE TABLE human_decision_request (id TEXT,resume_request_id TEXT,task_id TEXT,
+                state TEXT,resume_binding_json TEXT,source_id TEXT);
+            CREATE TABLE task_coordination (task_id TEXT,authorization_version INTEGER,
+                revoked_at TEXT,team_stale INTEGER,mode TEXT);
+            CREATE TABLE task_dispatch (task_id TEXT,state TEXT);
+            CREATE TABLE task_lifecycle (task_id TEXT,state TEXT);
+            CREATE TABLE domain_event (sequence INTEGER PRIMARY KEY,id TEXT,event_type TEXT,
+                entity_type TEXT,entity_id TEXT,scope_type TEXT,scope_id TEXT,causation_depth INTEGER);
+            INSERT INTO task_coordination VALUES ('t',1,NULL,0,'prepare_and_execute');
+            INSERT INTO task_dispatch VALUES ('t','running');
+            INSERT INTO task_lifecycle VALUES ('t','active');")
+            .execute(&pool).await.unwrap();
+        for (index, source) in ["p0", "validation-run", "coordinator-replan"]
+            .iter()
+            .enumerate()
+        {
+            let request = format!("r{index}");
+            let decision = format!("d{index}");
+            let paused = format!("p{index}");
+            sqlx::query("INSERT INTO task_coordination_request VALUES (?, 't',1,?,?,'human_decision','human_decision_resume','requested',NULL)")
+                .bind(&request).bind(&decision).bind(&paused).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO human_decision_request VALUES (?,?,'t','answered',?,?)")
+                .bind(&decision)
+                .bind(&request)
+                .bind(json!({"request_id":paused}).to_string())
+                .bind(source)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO domain_event VALUES (?,?,'task.coordination_requested','human_decision_request',?,'task','t',0)")
+                .bind(index as i64).bind(format!("e{index}")).bind(&request)
+                .execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO domain_event VALUES (10,'duplicate','task.coordination_requested','human_decision_request','r0','task','t',0)")
+            .execute(&pool).await.unwrap();
+        let selected = sqlx::query(HUMAN_RESUME_EVENT_RECOVERY_SQL)
+            .bind(10)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.len(),
+            3,
+            "all three bound source kinds, once per request"
+        );
+        assert_eq!(selected[0].get::<String, _>("event_id"), "e0");
+        sqlx::query("UPDATE human_decision_request SET resume_binding_json=? WHERE id='d1'")
+            .bind(json!({"request_id":"unrelated"}).to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE domain_event SET causation_depth=16 WHERE entity_id='r2'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let selected = sqlx::query(HUMAN_RESUME_EVENT_RECOVERY_SQL)
+            .bind(10)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            selected.len(),
+            1,
+            "wrong bindings and exhausted causation are excluded"
+        );
+        sqlx::query("INSERT INTO domain_event VALUES (11,'canonical','task.coordination_requested','task_coordination_request','r0','task','t',1)")
+            .execute(&pool).await.unwrap();
+        assert!(sqlx::query(HUMAN_RESUME_EVENT_RECOVERY_SQL)
+            .bind(10)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

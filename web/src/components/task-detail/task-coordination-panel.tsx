@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import { toast } from 'sonner'
 import { useAuthStore } from '@/stores/auth'
@@ -16,6 +16,7 @@ import {
 } from '@/api/hooks'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { CollapsibleSection } from '@/components/ui/collapsible-section'
 import { CopyReferenceButton } from '@/components/ui/copy-reference-button'
 import {
   Dialog,
@@ -42,20 +43,22 @@ import type {
 } from '@/types/generated'
 import {
   canEditTaskCoordinationAuthorization,
+  conciseCoordinationBlocker,
+  coordinationRequestKindLabel,
   coordinationRoleLabel,
   deriveCoordinationNextAction,
   derivePlanExecutionAction,
+  deriveTypedCoordinationProjection,
   dispatchStateLabel,
   isProjectBatchScopedCoordination,
   isTurnBudgetExhausted,
+  isTypedCoordinationRequest,
   planExecutionGuideLabel,
-  readableCoordinationCode,
 } from './task-coordination-status'
-import { deriveReviewFindingsProjection, isReviewFindingsRequest } from './task-review-triage'
+import { deriveReviewFindingsProjection } from './task-review-triage'
 import { TaskInterventionsPanel } from './task-interventions-panel'
 import { TaskAutonomyLimitsPanel } from './task-autonomy-limits'
 import { TaskQualityRequestsPanel } from './task-quality-requests-panel'
-import { TaskHumanDecisionsPanel } from './task-human-decisions-panel'
 import { TaskPrActionsPanel } from './task-pr-actions-panel'
 import { TaskPrFeedbackPanel } from './task-pr-feedback-panel'
 import { TaskCoordinationProfileGrants } from './task-coordination-profile-grants'
@@ -129,6 +132,23 @@ function shortDigest(value: string) {
   return value.length > 16 ? `${value.slice(0, 12)}…${value.slice(-4)}` : value
 }
 
+function AdvancedOrInline({
+  advanced,
+  title,
+  children,
+}: {
+  advanced: boolean
+  title: string
+  children: ReactNode
+}) {
+  if (!advanced) return <>{children}</>
+  return (
+    <CollapsibleSection title={title} className="border-t pt-3">
+      {children}
+    </CollapsibleSection>
+  )
+}
+
 function getCoordinatorChoices(
   overview: TaskCoordinationOverviewResponse,
   agents: AgentResponse[],
@@ -177,7 +197,7 @@ export function TaskCoordinationPanel({
   )
   const query = useTaskCoordinationQuery(task.id)
   const overview = query.data
-  const latestRequestIsReviewFindings = isReviewFindingsRequest(overview?.latest_request)
+  const latestRequestIsTyped = isTypedCoordinationRequest(overview?.latest_request)
   const planQuery = useTaskCoordinationPlanQuery(
     task.id,
     overview?.latest_plan?.artifact_id ?? null,
@@ -190,7 +210,7 @@ export function TaskCoordinationPanel({
     }
     return planQuery.data.version >= overviewPlan.version ? planQuery.data : overviewPlan
   }, [overviewPlan, planQuery.data])
-  const requestId = latestRequestIsReviewFindings
+  const requestId = latestRequestIsTyped
     ? (overview?.latest_request?.id ?? null)
     : (plan?.request_id ?? overview?.latest_request?.id ?? null)
   const requestQuery = useTaskCoordinationRequestQuery(task.id, requestId)
@@ -207,12 +227,12 @@ export function TaskCoordinationPanel({
     }
     if (
       overviewRequest &&
-      (latestRequestIsReviewFindings || !plan || overviewRequest.id === plan.request_id)
+      (latestRequestIsTyped || !plan || overviewRequest.id === plan.request_id)
     ) {
       return overviewRequest
     }
     return null
-  }, [latestRequestIsReviewFindings, overview?.latest_request, plan, requestQuery.data])
+  }, [latestRequestIsTyped, overview?.latest_request, plan, requestQuery.data])
   const planRequest = useMemo(() => {
     const overviewRequest = overview?.latest_request ?? null
     if (planRequestQuery.data) {
@@ -359,6 +379,21 @@ export function TaskCoordinationPanel({
         workUnitsState,
       })
     : null
+  const typedRequestProjection = overview
+    ? deriveTypedCoordinationProjection(overview, request)
+    : null
+  const authorizationStale = Boolean(
+    overview?.blockers.some((blocker) => blocker.code === 'coordination.authorization_stale'),
+  )
+  const advancedFlowExists = Boolean(overview && (plan || latestRequestIsTyped))
+  const authorizationNeedsAttention = Boolean(overview?.revoked_at || authorizationStale)
+  const preparePlanAvailable = Boolean(
+    overview &&
+    (overview.can_request || (overview.can_authorize && selectedCoordinator)) &&
+    !batchScopedCoordination &&
+    !turnBudgetExhausted &&
+    coordinatorAvailable,
+  )
   const baseNextAction =
     overview?.mode === 'manual' &&
     canEditCoordinationAuthorization &&
@@ -411,6 +446,19 @@ export function TaskCoordinationPanel({
               }
             : baseNextAction
     : null
+  const nextActionHasControls = Boolean(
+    nextAction &&
+    (nextAction.kind === 'resume' ||
+      nextAction.kind === 'approve' ||
+      nextAction.kind === 'materialize' ||
+      batchScopedCoordination ||
+      (!batchScopedCoordination &&
+        (nextAction.kind === 'manual' ||
+          nextAction.kind === 'blocked' ||
+          nextAction.kind === 'authorize')) ||
+      ((reviewFindingsProjection || typedRequestProjection) &&
+        (reworkAutomationQuery.isError || workUnitsQuery.isError))),
+  )
 
   async function authorizeCoordination() {
     if (!overview || !canEditCoordinationAuthorization || !selectedCoordinator) return
@@ -720,7 +768,7 @@ export function TaskCoordinationPanel({
             <span>{dispatchStateLabel(overview.dispatch.state)}</span>
           </div>
         </div>
-        {nextAction ? (
+        {nextAction && nextActionHasControls ? (
           <div
             role="status"
             aria-live="polite"
@@ -732,17 +780,6 @@ export function TaskCoordinationPanel({
             <p className="mt-1 break-words text-sm font-semibold">{nextAction.summary}</p>
             <p className="mt-1 break-words text-sm opacity-90">{nextAction.detail}</p>
             <div className="mt-3 flex flex-wrap gap-2">
-              {nextAction.kind === 'request' && coordinatorAvailable && !batchScopedCoordination ? (
-                <Button
-                  size="sm"
-                  disabled={authorize.isPending || requestTurn.isPending || !objective.trim()}
-                  onClick={() => void requestPlan()}
-                >
-                  {authorize.isPending || requestTurn.isPending
-                    ? 'Preparing plan…'
-                    : 'Prepare plan'}
-                </Button>
-              ) : null}
               {nextAction.kind === 'resume' ? (
                 <Button
                   size="sm"
@@ -775,7 +812,7 @@ export function TaskCoordinationPanel({
                   Open Advanced work
                 </Button>
               ) : null}
-              {latestRequestIsReviewFindings &&
+              {(reviewFindingsProjection || typedRequestProjection) &&
               (reworkAutomationQuery.isError || workUnitsQuery.isError) ? (
                 <Button
                   size="sm"
@@ -795,20 +832,25 @@ export function TaskCoordinationPanel({
       </header>
 
       {overview.mode !== 'manual' && !overview.revoked_at && overview.can_authorize ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-muted/20 p-3">
-          <p className="min-w-0 text-sm text-muted-foreground">
-            Revoking stops automatic preparation and task dispatch under this authorization.
-            Existing plans, WorkUnits, reviews, and running Executions are preserved.
-          </p>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={createIntervention.isPending}
-            onClick={() => setRevokeOpen(true)}
-          >
-            Revoke authorization…
-          </Button>
-        </div>
+        <AdvancedOrInline
+          advanced={advancedFlowExists}
+          title="Advanced authorization and revoke controls"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border-subtle bg-muted/20 p-3">
+            <p className="min-w-0 text-sm text-muted-foreground">
+              Revoking stops automatic preparation and task dispatch under this authorization.
+              Existing plans, WorkUnits, reviews, and running Executions are preserved.
+            </p>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={createIntervention.isPending}
+              onClick={() => setRevokeOpen(true)}
+            >
+              Revoke authorization…
+            </Button>
+          </div>
+        </AdvancedOrInline>
       ) : null}
 
       {overview.coordinator ? (
@@ -852,7 +894,7 @@ export function TaskCoordinationPanel({
                 : undefined
               return (
                 <li key={`${blocker.code}:${index}`} className="min-w-0 break-words">
-                  {readableCoordinationCode(blocker.code, blocker.message)}
+                  {conciseCoordinationBlocker(blocker.code, blocker.message)}
                   {blocker.actor_ref ? (
                     <div className="mt-1">
                       <ActorIdentity
@@ -962,139 +1004,144 @@ export function TaskCoordinationPanel({
       ) : null}
 
       {canEditCoordinationAuthorization ? (
-        <div className="space-y-4 rounded-md border p-3">
-          <div>
-            <h3 className="font-medium">
-              {overview.mode === 'manual' || overview.revoked_at
-                ? 'Authorize a Task coordinator'
-                : 'Change Task coordination authorization'}
-            </h3>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Choose a current Agent member of a role that has the orchestration capability. The
-              current turn runtime supports the Codex CLI path; Forge checks the selected Agent and
-              host again before admission.
-            </p>
-          </div>
-          {choices.length ? (
-            <div className="space-y-2">
-              <Label htmlFor="coordination-coordinator">
-                Coordinator (name · harness · host · role)
-              </Label>
-              <select
-                id="coordination-coordinator"
-                value={coordinatorKey}
-                onChange={(event) => setCoordinatorKey(event.target.value)}
-                className="flex h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                {choices.map((choice) => (
-                  <option key={choice.value} value={choice.value}>
-                    {choice.label}
-                  </option>
-                ))}
-              </select>
-              {selectedCoordinator ? (
-                <div
-                  role="status"
-                  className="flex flex-wrap items-center gap-2 rounded-md bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
-                >
-                  <span>
-                    {coordinatorAvailability.isLoading
-                      ? 'Checking the selected Agent and host…'
-                      : coordinatorAvailability.isError
-                        ? 'Current availability could not be checked.'
-                        : coordinatorAvailability.data?.available
-                          ? `Available on ${daemons.find((daemon) => daemon.id === coordinatorAvailability.data.resolved_daemon_id)?.hostname ?? 'the resolved host'}.`
-                          : `Not currently available (${coordinatorAvailability.data?.effective_status ?? 'status unavailable'}). ${coordinatorAvailability.data?.reason ?? ''}`}
-                  </span>
-                  {coordinatorAvailability.isError ? (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void coordinatorAvailability.refetch()}
-                    >
-                      Retry status
-                    </Button>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-          ) : (
-            <div className="rounded-md border border-dashed p-3">
-              <p className="text-sm font-medium">
-                No eligible coordinator is available in this Task team.
-              </p>
+        <AdvancedOrInline
+          advanced={advancedFlowExists && !authorizationNeedsAttention}
+          title="Advanced authorization controls"
+        >
+          <div className="space-y-4 rounded-md border p-3">
+            <div>
+              <h3 className="font-medium">
+                {overview.mode === 'manual' || overview.revoked_at
+                  ? 'Authorize a Task coordinator'
+                  : 'Change Task coordination authorization'}
+              </h3>
               <p className="mt-1 text-sm text-muted-foreground">
-                Automatic coordination requires an active Codex CLI Agent in a Task role with
-                orchestration capability. You can change this Task&apos;s roles in Advanced work, or
-                reuse a Project team template so new Tasks start with eligible members.
+                Choose a current Agent member of a role that has the orchestration capability. The
+                current turn runtime supports the Codex CLI path; Forge checks the selected Agent
+                and host again before admission.
               </p>
-              <div className="mt-3 flex flex-wrap gap-2">
-                <Button size="sm" variant="outline" onClick={onOpenAdvancedWork}>
-                  Open Advanced work
-                </Button>
-                <Link
-                  to="/projects/$projectId/settings/$tab"
-                  params={{ projectId: task.project_id, tab: 'workers' }}
-                  className="inline-flex h-8 items-center justify-center rounded-md px-[9px] text-xs font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            </div>
+            {choices.length ? (
+              <div className="space-y-2">
+                <Label htmlFor="coordination-coordinator">
+                  Coordinator (name · harness · host · role)
+                </Label>
+                <select
+                  id="coordination-coordinator"
+                  value={coordinatorKey}
+                  onChange={(event) => setCoordinatorKey(event.target.value)}
+                  className="flex h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  Manage Project team &amp; templates
-                </Link>
+                  {choices.map((choice) => (
+                    <option key={choice.value} value={choice.value}>
+                      {choice.label}
+                    </option>
+                  ))}
+                </select>
+                {selectedCoordinator ? (
+                  <div
+                    role="status"
+                    className="flex flex-wrap items-center gap-2 rounded-md bg-muted/30 px-3 py-2 text-xs text-muted-foreground"
+                  >
+                    <span>
+                      {coordinatorAvailability.isLoading
+                        ? 'Checking the selected Agent and host…'
+                        : coordinatorAvailability.isError
+                          ? 'Current availability could not be checked.'
+                          : coordinatorAvailability.data?.available
+                            ? `Available on ${daemons.find((daemon) => daemon.id === coordinatorAvailability.data.resolved_daemon_id)?.hostname ?? 'the resolved host'}.`
+                            : `Not currently available (${coordinatorAvailability.data?.effective_status ?? 'status unavailable'}). ${coordinatorAvailability.data?.reason ?? ''}`}
+                    </span>
+                    {coordinatorAvailability.isError ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void coordinatorAvailability.refetch()}
+                      >
+                        Retry status
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
-            </div>
-          )}
-          <fieldset className="space-y-3" disabled={!choices.length}>
-            <legend className="text-sm font-medium">How much autonomy do you authorize?</legend>
-            {modeOptions.map((option) => (
-              <label
-                key={option.value}
-                className={`flex min-w-0 cursor-pointer gap-3 rounded-md border p-3 ${mode === option.value ? 'border-primary bg-primary/5' : ''}`}
-              >
-                <input
-                  type="radio"
-                  name="coordination-mode"
-                  value={option.value}
-                  checked={mode === option.value}
-                  onChange={() => setMode(option.value)}
-                  className="mt-1 accent-primary"
-                />
-                <span className="min-w-0">
-                  <span className="block text-sm font-medium">{option.title}</span>
-                  <span className="mt-1 block text-sm text-muted-foreground">
-                    {option.description}
+            ) : (
+              <div className="rounded-md border border-dashed p-3">
+                <p className="text-sm font-medium">
+                  No eligible coordinator is available in this Task team.
+                </p>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Automatic coordination requires an active Codex CLI Agent in a Task role with
+                  orchestration capability. You can change this Task&apos;s roles in Advanced work,
+                  or reuse a Project team template so new Tasks start with eligible members.
+                </p>
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <Button size="sm" variant="outline" onClick={onOpenAdvancedWork}>
+                    Open Advanced work
+                  </Button>
+                  <Link
+                    to="/projects/$projectId/settings/$tab"
+                    params={{ projectId: task.project_id, tab: 'workers' }}
+                    className="inline-flex h-8 items-center justify-center rounded-md px-[9px] text-xs font-medium text-primary underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    Manage Project team &amp; templates
+                  </Link>
+                </div>
+              </div>
+            )}
+            <fieldset className="space-y-3" disabled={!choices.length}>
+              <legend className="text-sm font-medium">How much autonomy do you authorize?</legend>
+              {modeOptions.map((option) => (
+                <label
+                  key={option.value}
+                  className={`flex min-w-0 cursor-pointer gap-3 rounded-md border p-3 ${mode === option.value ? 'border-primary bg-primary/5' : ''}`}
+                >
+                  <input
+                    type="radio"
+                    name="coordination-mode"
+                    value={option.value}
+                    checked={mode === option.value}
+                    onChange={() => setMode(option.value)}
+                    className="mt-1 accent-primary"
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-sm font-medium">{option.title}</span>
+                    <span className="mt-1 block text-sm text-muted-foreground">
+                      {option.description}
+                    </span>
                   </span>
-                </span>
-              </label>
-            ))}
-          </fieldset>
-          <details className="text-xs text-muted-foreground">
-            <summary className="w-fit cursor-pointer">
-              Current coordination limits and team snapshot
-            </summary>
-            <div className="mt-2 space-y-2">
-              <p>
-                Team digest: <code className="break-all">{overview.team_digest}</code>
-              </p>
-              <p>
-                Limits digest: <code className="break-all">{overview.envelope_digest}</code>
-              </p>
-              <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2">
-                {JSON.stringify(overview.envelope, null, 2)}
-              </pre>
-              <p>
-                Authorization version {overview.authorization_version} · Task version{' '}
-                {overview.task_version}
-              </p>
-            </div>
-          </details>
-          <Button
-            size="sm"
-            onClick={() => void authorizeCoordination()}
-            disabled={!selectedCoordinator || authorize.isPending}
-            className={overview.mode === 'manual' ? 'hidden' : undefined}
-          >
-            {authorize.isPending ? 'Saving authorization…' : 'Save authorization'}
-          </Button>
-        </div>
+                </label>
+              ))}
+            </fieldset>
+            <details className="text-xs text-muted-foreground">
+              <summary className="w-fit cursor-pointer">
+                Current coordination limits and team snapshot
+              </summary>
+              <div className="mt-2 space-y-2">
+                <p>
+                  Team digest: <code className="break-all">{overview.team_digest}</code>
+                </p>
+                <p>
+                  Limits digest: <code className="break-all">{overview.envelope_digest}</code>
+                </p>
+                <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded bg-muted p-2">
+                  {JSON.stringify(overview.envelope, null, 2)}
+                </pre>
+                <p>
+                  Authorization version {overview.authorization_version} · Task version{' '}
+                  {overview.task_version}
+                </p>
+              </div>
+            </details>
+            <Button
+              size="sm"
+              onClick={() => void authorizeCoordination()}
+              disabled={!selectedCoordinator || authorize.isPending}
+              className={overview.mode === 'manual' ? 'hidden' : undefined}
+            >
+              {authorize.isPending ? 'Saving authorization…' : 'Save authorization'}
+            </Button>
+          </div>
+        </AdvancedOrInline>
       ) : null}
 
       {plannedModeIsAuthorized && turnBudgetExhausted ? (
@@ -1122,71 +1169,70 @@ export function TaskCoordinationPanel({
         </div>
       ) : null}
 
-      {(overview.can_request || (overview.can_authorize && selectedCoordinator)) &&
-      !batchScopedCoordination &&
-      !turnBudgetExhausted &&
-      coordinatorAvailable ? (
-        <form
-          id="coordination-start-form"
-          onSubmit={(event) => void requestPlan(event)}
-          className="space-y-4 rounded-md border p-3"
-        >
-          <div>
-            <h3 className="font-medium">Prepare a plan from the Task objective</h3>
-            <p className="mt-1 text-sm text-muted-foreground">
-              Preparing a plan authorizes this coordinator and the selected mode for this Task. The
-              coordinator creates the work breakdown, including its proposed WorkUnits. Forge may
-              execute it automatically only when the saved authorization and envelope allow it;
-              otherwise you review and approve the exact plan.
-            </p>
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="coordination-objective">Outcome</Label>
-            <Textarea
-              id="coordination-objective"
-              value={objective}
-              onChange={(event) => setObjective(event.target.value)}
-              required
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="coordination-constraints">Constraints and boundaries</Label>
-            <Textarea
-              id="coordination-constraints"
-              value={constraints}
-              onChange={(event) => setConstraints(event.target.value)}
-              placeholder="Scope, read/write boundaries, and actions that remain out of scope…"
-            />
-            <p className="text-xs text-muted-foreground">
-              This context does not grant new permissions. Forge checks the Task team’s current
-              authority and the selected host before acting.
-            </p>
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="coordination-acceptance">Acceptance criteria</Label>
-            <Textarea
-              id="coordination-acceptance"
-              value={acceptanceCriteria}
-              onChange={(event) => setAcceptanceCriteria(event.target.value)}
-              placeholder="One criterion per line"
-            />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="coordination-context">Additional context</Label>
-            <Textarea
-              id="coordination-context"
-              value={context}
-              onChange={(event) => setContext(event.target.value)}
-            />
-          </div>
-          <Button
-            size="sm"
-            type="submit"
-            disabled={!objective.trim() || requestTurn.isPending || authorize.isPending}
+      {preparePlanAvailable ? (
+        <AdvancedOrInline advanced={advancedFlowExists} title="Advanced plan preparation">
+          <form
+            id="coordination-start-form"
+            onSubmit={(event) => void requestPlan(event)}
+            className="space-y-4 rounded-md border p-3"
           >
-            {requestTurn.isPending || authorize.isPending ? 'Preparing plan…' : 'Prepare plan'}
-          </Button>
-        </form>
+            <div>
+              <h3 className="font-medium">Prepare a plan from the Task objective</h3>
+              <p className="mt-1 text-sm text-muted-foreground">
+                Preparing a plan authorizes this coordinator and the selected mode for this Task.
+                The coordinator creates the work breakdown, including its proposed WorkUnits. Forge
+                may execute it automatically only when the saved authorization and envelope allow
+                it; otherwise you review and approve the exact plan.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="coordination-objective">Outcome</Label>
+              <Textarea
+                id="coordination-objective"
+                value={objective}
+                onChange={(event) => setObjective(event.target.value)}
+                required
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="coordination-constraints">Constraints and boundaries</Label>
+              <Textarea
+                id="coordination-constraints"
+                value={constraints}
+                onChange={(event) => setConstraints(event.target.value)}
+                placeholder="Scope, read/write boundaries, and actions that remain out of scope…"
+              />
+              <p className="text-xs text-muted-foreground">
+                This context does not grant new permissions. Forge checks the Task team’s current
+                authority and the selected host before acting.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="coordination-acceptance">Acceptance criteria</Label>
+              <Textarea
+                id="coordination-acceptance"
+                value={acceptanceCriteria}
+                onChange={(event) => setAcceptanceCriteria(event.target.value)}
+                placeholder="One criterion per line"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="coordination-context">Additional context</Label>
+              <Textarea
+                id="coordination-context"
+                value={context}
+                onChange={(event) => setContext(event.target.value)}
+              />
+            </div>
+            <Button
+              size="sm"
+              type="submit"
+              disabled={!objective.trim() || requestTurn.isPending || authorize.isPending}
+            >
+              {requestTurn.isPending || authorize.isPending ? 'Preparing plan…' : 'Prepare plan'}
+            </Button>
+          </form>
+        </AdvancedOrInline>
       ) : null}
 
       {plannedModeIsAuthorized &&
@@ -1240,13 +1286,11 @@ export function TaskCoordinationPanel({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 id="coordination-request-title" className="font-medium">
-              {reviewFindingsProjection
-                ? 'Latest review-findings request'
+              {latestRequestIsTyped
+                ? `Latest ${coordinationRequestKindLabel(request).toLowerCase()} request`
                 : 'Latest preparation request'}
             </h3>
-            <Badge variant="outline">
-              {reviewFindingsProjection ? 'Review findings' : 'WorkUnit plan'}
-            </Badge>
+            <Badge variant="outline">{coordinationRequestKindLabel(request)}</Badge>
             <Badge
               variant={
                 request.state === 'failed' || request.state === 'uncertain'
@@ -1254,7 +1298,9 @@ export function TaskCoordinationPanel({
                   : 'outline'
               }
             >
-              {reviewFindingsProjection?.stateLabel ?? requestStateLabels[request.state]}
+              {reviewFindingsProjection?.stateLabel ??
+                typedRequestProjection?.stateLabel ??
+                requestStateLabels[request.state]}
             </Badge>
           </div>
           {reviewFindingsProjection ? (
@@ -1318,15 +1364,44 @@ export function TaskCoordinationPanel({
                 </div>
               </details>
             </div>
+          ) : typedRequestProjection ? (
+            <div className="mt-2 space-y-2 rounded-md border bg-background/60 p-3 text-sm">
+              <p className="font-medium">
+                Request kind · {typedRequestProjection.kindLabel} ·{' '}
+                {typedRequestProjection.stateLabel}
+              </p>
+              <p>{typedRequestProjection.action.summary}</p>
+              <p className="text-sm text-muted-foreground">
+                {typedRequestProjection.action.detail}
+              </p>
+              <details className="text-xs text-muted-foreground">
+                <summary className="w-fit cursor-pointer">Full immutable source references</summary>
+                <div className="mt-2 space-y-1 break-all">
+                  <p>Request ID: {request.id}</p>
+                  {request.resumes_request_id ? (
+                    <p>Paused request: {request.resumes_request_id}</p>
+                  ) : null}
+                  {request.source_subject_id ? <p>Source: {request.source_subject_id}</p> : null}
+                  {request.execution_id ? (
+                    <p>Coordinator Execution: {request.execution_id}</p>
+                  ) : null}
+                  {request.failure_message ? (
+                    <p role="alert">Recorded failure: {request.failure_message}</p>
+                  ) : null}
+                </div>
+              </details>
+            </div>
           ) : (
             <p className="mt-2 break-words text-sm">{request.brief.objective}</p>
           )}
-          {!reviewFindingsProjection && request.brief.constraints ? (
+          {!reviewFindingsProjection && !typedRequestProjection && request.brief.constraints ? (
             <p className="mt-1 whitespace-pre-wrap break-words text-sm text-muted-foreground">
               Constraints: {request.brief.constraints}
             </p>
           ) : null}
-          {!reviewFindingsProjection && request.brief.acceptance_criteria.length ? (
+          {!reviewFindingsProjection &&
+          !typedRequestProjection &&
+          request.brief.acceptance_criteria.length ? (
             <ul className="mt-2 list-disc space-y-1 pl-5 text-sm text-muted-foreground">
               {request.brief.acceptance_criteria.map((criterion, index) => (
                 <li key={`${index}:${criterion}`} className="break-words">
@@ -1341,7 +1416,7 @@ export function TaskCoordinationPanel({
               start.
             </p>
           ) : null}
-          {request.failure_message ? (
+          {!typedRequestProjection && request.failure_message ? (
             <p role="alert" className="mt-2 break-words text-sm text-destructive">
               {request.failure_message}
             </p>
@@ -1550,7 +1625,7 @@ export function TaskCoordinationPanel({
             </p>
           )}
 
-          {plan.state === 'proposed' && plan.proposal_id ? (
+          {plan.state === 'proposed' && plan.proposal_id && !latestRequestIsTyped ? (
             <div className="space-y-3 rounded-md bg-muted/20 p-3">
               <p className="text-sm">
                 {batchScopedCoordination
@@ -1837,18 +1912,22 @@ export function TaskCoordinationPanel({
           ))}
         </section>
       ) : null}
-      <TaskHumanDecisionsPanel task={task} members={members} />
       <TaskValidationPanel task={task} />
       <TaskPrFeedbackPanel task={task} />
       <TaskPrActionsPanel task={task} members={members} />
-      <TaskQualityRequestsPanel
-        task={task}
-        coordination={overview}
-        agents={agents}
-        members={members}
-        daemons={daemons}
-      />
-      <TaskInterventionsPanel task={task} coordination={overview} />
+      <AdvancedOrInline
+        advanced={advancedFlowExists}
+        title="Advanced quality and intervention controls"
+      >
+        <TaskQualityRequestsPanel
+          task={task}
+          coordination={overview}
+          agents={agents}
+          members={members}
+          daemons={daemons}
+        />
+        <TaskInterventionsPanel task={task} coordination={overview} />
+      </AdvancedOrInline>
       <TaskAutonomyLimitsPanel taskId={task.id} canManage={canManageLimits} />
 
       <Dialog open={revokeOpen} onOpenChange={setRevokeOpen}>

@@ -9,6 +9,7 @@ import {
   canEditTaskCoordinationAuthorization,
   deriveCoordinationNextAction,
   derivePlanExecutionAction,
+  deriveTypedCoordinationProjection,
   hasOpenAgentWorkUnit,
   isQualityBudgetExhausted,
   isTurnBudgetExhausted,
@@ -867,9 +868,7 @@ describe('coordination next action', () => {
           created_at: '',
           updated_at: '',
         },
-        blockers: [
-          { code: 'integration.pending', message, task_role_id: null, actor_ref: null },
-        ],
+        blockers: [{ code: 'integration.pending', message, task_role_id: null, actor_ref: null }],
       }),
       request({ state: 'materialized' }),
       plan({ state: 'materialized', materialization: materialization() }),
@@ -895,9 +894,7 @@ describe('coordination next action', () => {
           created_at: '',
           updated_at: '',
         },
-        blockers: [
-          { code: 'integration.running', message, task_role_id: null, actor_ref: null },
-        ],
+        blockers: [{ code: 'integration.running', message, task_role_id: null, actor_ref: null }],
       }),
       request({ state: 'materialized' }),
       plan({ state: 'materialized', materialization: materialization() }),
@@ -923,9 +920,7 @@ describe('coordination next action', () => {
           created_at: '',
           updated_at: '',
         },
-        blockers: [
-          { code: 'integration.conflict', message, task_role_id: null, actor_ref: null },
-        ],
+        blockers: [{ code: 'integration.conflict', message, task_role_id: null, actor_ref: null }],
       }),
       request({ state: 'materialized' }),
       plan({ state: 'materialized', materialization: materialization() }),
@@ -998,5 +993,40 @@ describe('coordination next action', () => {
     )
     expect(next.kind).toBe('blocked')
     expect(next.detail).toMatch(/linked Human decision/)
+  })
+
+  it.each([
+    ['requested' as const, /queued/i, /no coordinator Agent Execution/i],
+    ['running' as const, /continuing/i, /coordinator Agent Execution is running/i],
+    ['failed' as const, /failed/i, /exact recorded failure/i],
+  ])(
+    'labels a %s Human decision continuation without claiming a new plan',
+    (state, summary, detail) => {
+      const resume = request({
+        kind: 'human_decision_resume',
+        state,
+        resumes_request_id: 'request-0',
+        execution_id: state === 'running' ? 'execution-1' : null,
+        failure_message: state === 'failed' ? 'provider failed' : null,
+      })
+      const projection = deriveTypedCoordinationProjection(overview(), resume)
+      expect(projection?.kindLabel).toBe('Human decision continuation')
+      expect(projection?.action.summary).toMatch(summary)
+      expect(projection?.action.detail).toMatch(detail)
+      expect(`${projection?.action.summary} ${projection?.action.detail}`).not.toMatch(
+        /preparing a plan/i,
+      )
+
+      const next = deriveCoordinationNextAction(overview(), resume, null)
+      expect(next.summary).toBe(projection?.action.summary)
+      expect(next.kind).toBe(state === 'failed' ? 'blocked' : 'wait')
+    },
+  )
+
+  it('does not offer generic plan execution while a typed continuation owns the flow', () => {
+    const resume = request({ kind: 'human_decision_resume', state: 'requested' })
+    expect(
+      derivePlanExecutionAction(overview({ latest_request: resume }), plan({ state: 'proposed' })),
+    ).toBeNull()
   })
 })

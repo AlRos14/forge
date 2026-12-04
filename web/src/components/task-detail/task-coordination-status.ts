@@ -1,6 +1,7 @@
 import type {
   TaskCoordinationOverviewResponse,
   TaskCoordinationPlanResponse,
+  TaskCoordinationRequestKind,
   TaskCoordinationRequestResponse,
   TaskCoordinationTeamRoleResponse,
   TaskDispatchIntentResponse,
@@ -90,6 +91,53 @@ export function readableCoordinationCode(code: string, message?: string | null):
   )
 }
 
+const conciseBlockerLabels: Record<string, string> = {
+  'coordination.authorization_revoked':
+    'Coordination authorization is revoked; existing plans and work are preserved.',
+  'coordination.authorization_stale':
+    'The saved Task team changed; coordination needs reauthorization.',
+  'coordination.budget_exhausted': 'The preparation-turn limit is reached.',
+  'coordination.coordinator_capability_missing':
+    'The coordinator role no longer has orchestration capability.',
+  'coordination.coordinator_missing': 'No Agent coordinator is saved for this Task.',
+  'coordination.coordinator_not_member':
+    'The saved coordinator is no longer an active Task member.',
+  'coordination.not_authorized': 'Your Project role cannot change this coordination.',
+  'coordination.paused': 'Task dispatch is paused; new work waits for resume.',
+  'coordination.task_cancelled': 'The Task is cancelled; no new work is admitted.',
+  'coordination.orchestrator_failure': 'The last coordinator turn failed.',
+  'review.checkpoint.pending': 'Waiting for prerequisite range checkpoints to be reviewed.',
+  'integration.pending': 'Completed work is waiting for integration.',
+  'integration.running': 'Integration of completed work is running.',
+  'integration.failed': 'Integration of completed work failed.',
+  'integration.conflict': 'Integration of completed work conflicted.',
+  'integration.rejected': 'Integration of completed work was rejected.',
+}
+
+const uuidPattern = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
+
+function firstSentence(value: string): string {
+  const normalized = value
+    .replaceAll(uuidPattern, 'a recorded reference')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const sentence = normalized.split(/(?<=[.!?])\s+/)[0] ?? normalized
+  return sentence.length > 180 ? `${sentence.slice(0, 177).trimEnd()}…` : sentence
+}
+
+/** Short, non-technical blocker text for the current-action area. */
+export function conciseCoordinationBlocker(code: string, message?: string | null): string {
+  const known = conciseBlockerLabels[code]
+  if (known) return known
+  if (message?.trim()) return firstSentence(message)
+  return readableCoordinationCode(code)
+}
+
+/** Short blocker text for projections that only carry a message string. */
+export function conciseBlockerText(message: string): string {
+  return firstSentence(message)
+}
+
 export function coordinationRoleLabel(role: TaskCoordinationTeamRoleResponse): string {
   return role.display_label?.trim() || role.role.replaceAll('_', ' ')
 }
@@ -109,6 +157,171 @@ export function isProjectBatchScopedCoordination(
 }
 
 export type PlanExecutionAction = 'approve' | 'execute' | 'retry'
+
+export type TypedCoordinationRequestKind = Exclude<TaskCoordinationRequestKind, 'work_unit_plan'>
+
+export const coordinationRequestKindLabels: Record<TaskCoordinationRequestKind, string> = {
+  work_unit_plan: 'WorkUnit plan',
+  review_findings: 'Review findings',
+  validation_findings: 'Validation findings',
+  external_feedback: 'External PR feedback',
+  human_decision_resume: 'Human decision continuation',
+}
+
+export function isTypedCoordinationRequest(
+  request: TaskCoordinationRequestResponse | null | undefined,
+): request is TaskCoordinationRequestResponse & { kind: TypedCoordinationRequestKind } {
+  return Boolean(request && request.kind !== 'work_unit_plan')
+}
+
+export function coordinationRequestKindLabel(
+  request: TaskCoordinationRequestResponse | null | undefined,
+): string {
+  if (!request) return 'Coordination request'
+  return coordinationRequestKindLabels[request.kind]
+}
+
+function typedRequestStateLabel(state: TaskCoordinationRequestResponse['state']): string {
+  switch (state) {
+    case 'requested':
+      return 'Queued'
+    case 'running':
+      return 'Coordinator running'
+    case 'triaged':
+    case 'plan_ready':
+    case 'awaiting_approval':
+    case 'materialized':
+      return 'Continuation recorded'
+    case 'failed':
+      return 'Continuation failed'
+    case 'cancelled':
+      return 'Continuation cancelled'
+    case 'uncertain':
+      return 'Outcome uncertain'
+  }
+}
+
+export type TypedCoordinationProjection = {
+  request: TaskCoordinationRequestResponse & { kind: TypedCoordinationRequestKind }
+  kindLabel: string
+  stateLabel: string
+  queued: boolean
+  running: boolean
+  failed: boolean
+  action: CoordinationNextAction
+}
+
+/**
+ * Presentation projection for coordinator requests that are not WorkUnit-plan
+ * preparation. These requests continue an exact existing flow (review,
+ * validation, external feedback, or an answered Human decision); they never
+ * prepare a replacement plan.
+ */
+export function deriveTypedCoordinationProjection(
+  _overview: TaskCoordinationOverviewResponse,
+  request: TaskCoordinationRequestResponse | null,
+): TypedCoordinationProjection | null {
+  if (!isTypedCoordinationRequest(request) || request.kind === 'review_findings') return null
+
+  const kindLabel = coordinationRequestKindLabels[request.kind]
+  const stateLabel = typedRequestStateLabel(request.state)
+  const humanContinuation = request.kind === 'human_decision_resume'
+  const preserved =
+    'Existing plans, WorkUnits, and recorded evidence are preserved; this request does not prepare a new WorkUnit plan.'
+  let action: CoordinationNextAction
+
+  switch (request.state) {
+    case 'requested':
+      action = {
+        summary: humanContinuation
+          ? 'The Human decision continuation is queued.'
+          : `${kindLabel} is queued.`,
+        detail: humanContinuation
+          ? `The answer is recorded, but no coordinator Agent Execution is recorded for this continuation yet. ${preserved}`
+          : `The request is durable, but no coordinator Agent Execution is recorded yet. ${preserved}`,
+        owner: 'Forge scheduler',
+        kind: 'wait',
+        tone: 'wait',
+      }
+      break
+    case 'running':
+      action = {
+        summary: humanContinuation
+          ? 'The coordinator is continuing from the Human decision.'
+          : `The coordinator is processing ${kindLabel.toLowerCase()}.`,
+        detail: humanContinuation
+          ? `A coordinator Agent Execution is running for the recorded answer. It applies that answer to the existing flow; it is not a queued request and does not prepare a new WorkUnit plan. ${preserved}`
+          : `A coordinator Agent Execution is running for this exact request. It continues the existing flow and does not prepare a new WorkUnit plan. ${preserved}`,
+        owner: 'Coordinator Agent',
+        kind: 'wait',
+        tone: 'wait',
+      }
+      break
+    case 'failed': {
+      const failure = request.failure_message
+        ? conciseBlockerText(request.failure_message)
+        : `Forge recorded a failure for this ${kindLabel.toLowerCase()} continuation.`
+      action = {
+        summary: failure,
+        detail: `The coordinator continuation failed. ${preserved} The exact recorded failure is available in the current request details.`,
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+      break
+    }
+    case 'uncertain':
+      action = {
+        summary: 'The coordinator continuation outcome is uncertain.',
+        detail: `Forge will not repeat the external start automatically. Inspect the exact request before deciding whether another bounded turn is allowed. ${preserved}`,
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+      break
+    case 'cancelled':
+      action = {
+        summary: `${kindLabel} continuation was cancelled.`,
+        detail: `No new plan or correction is inferred from the cancelled request. ${preserved}`,
+        owner: 'You',
+        kind: 'manual',
+        tone: 'info',
+      }
+      break
+    case 'triaged':
+    case 'plan_ready':
+    case 'awaiting_approval':
+    case 'materialized':
+      action = {
+        summary: humanContinuation
+          ? 'The Human decision continuation is recorded.'
+          : `${kindLabel} is recorded.`,
+        detail: `The recorded disposition and its linked durable records govern the next step. The answer or request alone creates no correction, review pass, or new plan. ${preserved}`,
+        owner: 'Forge',
+        kind: 'wait',
+        tone: 'info',
+      }
+      break
+    default:
+      action = {
+        summary: 'The coordinator continuation has an unexpected state.',
+        detail: `Recorded state: ${request.state}. Inspect the exact request before continuing. ${preserved}`,
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+  }
+
+  return {
+    request,
+    kindLabel,
+    stateLabel,
+    queued: request.state === 'requested',
+    running: request.state === 'running',
+    failed: request.state === 'failed',
+    action,
+  }
+}
 
 export function hasOpenAgentWorkUnit(
   workUnits: WorkUnitResponse[],
@@ -139,7 +352,8 @@ export function derivePlanExecutionAction(
     !plan ||
     overview.revoked_at ||
     overview.mode === 'manual' ||
-    overview.project_plan_batch_scope !== null
+    overview.project_plan_batch_scope !== null ||
+    isTypedCoordinationRequest(overview.latest_request)
   ) {
     return null
   }
@@ -340,6 +554,9 @@ export function deriveCoordinationNextAction(
       tone: 'blocked',
     }
   }
+
+  const typedRequest = deriveTypedCoordinationProjection(overview, request)
+  if (typedRequest) return typedRequest.action
 
   if (isTurnBudgetExhausted(overview)) {
     const batchScope = overview.project_plan_batch_scope

@@ -680,6 +680,8 @@ impl HumanDecisionService {
             }),
             &now,
         );
+        // This event addresses the new coordination request, not the decision.
+        event.entity_type = "task_coordination_request".to_owned();
         event.dedupe_key = Some(format!(
             "human-decision-resume-request:{}:{}",
             coordination.authorization_version, decision.id

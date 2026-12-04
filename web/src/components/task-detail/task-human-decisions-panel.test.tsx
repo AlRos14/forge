@@ -1,14 +1,25 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
-import type { HumanDecisionResponse, Task } from '@/types/generated'
-import { TaskHumanDecisionCard } from './task-human-decisions-panel'
+import type {
+  HumanDecisionResponse,
+  TaskCoordinationRequestResponse,
+  Task,
+} from '@/types/generated'
+import { TaskHumanDecisionCard, describeDecisionContinuation } from './task-human-decisions-panel'
 
 const answer = vi.hoisted(() => ({ mutateAsync: vi.fn(), isPending: false }))
 
 vi.mock('@/api/hooks', () => ({
   useAnswerHumanDecision: () => answer,
   useTaskHumanDecisionsQuery: () => ({ data: { items: [] }, isLoading: false, isError: false }),
+  useTaskCoordinationRequestQuery: () => ({
+    data: null,
+    isLoading: false,
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
 }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
@@ -65,6 +76,39 @@ function decision(overrides: Partial<HumanDecisionResponse> = {}): HumanDecision
   }
 }
 
+function continuationRequest(
+  overrides: Partial<TaskCoordinationRequestResponse> = {},
+): TaskCoordinationRequestResponse {
+  return {
+    id: 'resume-1',
+    task_id: 'task-1',
+    kind: 'human_decision_resume',
+    review_report_artifact_id: null,
+    review_report_digest: null,
+    review_producer_execution_id: null,
+    source_subject_kind: 'human_decision',
+    source_subject_id: 'decision-1',
+    source_subject_digest: 'd'.repeat(64),
+    resumes_request_id: 'request-1',
+    mode: 'proposal',
+    state: 'requested',
+    authorization_version: 1,
+    objective_digest: 'c'.repeat(64),
+    request_digest: 'e'.repeat(64),
+    brief: { objective: 'Continue', constraints: null, acceptance_criteria: [], context: null },
+    wake_id: null,
+    execution_id: null,
+    plan_artifact_id: null,
+    failure_code: null,
+    failure_message: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
+    completed_at: null,
+    ...overrides,
+  }
+}
+
 describe('TaskHumanDecisionCard', () => {
   beforeEach(() => {
     answer.mutateAsync.mockReset()
@@ -110,5 +154,80 @@ describe('TaskHumanDecisionCard', () => {
     )
     expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
     expect(screen.getByText('Chosen')).toBeTruthy()
+  })
+
+  it.each([
+    ['requested' as const, 'Continuation queued', /not preparing a new plan/i],
+    ['running' as const, 'Coordinator continuation running', /not merely a queued request/i],
+    ['failed' as const, 'Continuation failed', /Existing plan and WorkUnits are preserved/i],
+  ])('shows the exact %s continuation state for an answered decision', (state, label, detail) => {
+    const answered = decision({
+      state: 'answered',
+      answered_option_id: 'b',
+      resume_request_id: 'resume-1',
+    })
+    const continuation = describeDecisionContinuation(
+      answered,
+      continuationRequest({
+        state,
+        failure_message: state === 'failed' ? 'provider failed' : null,
+      }),
+    )
+    render(
+      <TaskHumanDecisionCard
+        task={task}
+        decision={answered}
+        canAuthority
+        continuation={continuation}
+      />,
+    )
+
+    expect(screen.getByText(label)).toBeTruthy()
+    expect(screen.getByText(detail)).toBeTruthy()
+    expect(screen.getByText('Chosen')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Approve and execute' })).toBeNull()
+  })
+
+  it('explains Keep them open without claiming a correction or new plan', () => {
+    const answered = decision({
+      state: 'answered',
+      answered_option_id: 'b',
+      resume_request_id: 'resume-1',
+      options: [
+        {
+          id: 'a',
+          label: 'Create corrections',
+          description: 'Create corrections',
+          consequence: 'New WorkUnits',
+          authority_effect: 'none',
+        },
+        {
+          id: 'b',
+          label: 'Keep them open',
+          description: 'Leave findings open',
+          consequence: 'Open findings continue to block coverage',
+          authority_effect: 'none',
+        },
+      ],
+    })
+    const continuation = describeDecisionContinuation(
+      answered,
+      continuationRequest({ state: 'triaged' }),
+    )
+    render(
+      <TaskHumanDecisionCard
+        task={task}
+        decision={answered}
+        canAuthority
+        continuation={continuation}
+      />,
+    )
+
+    expect(screen.getAllByText('Keep them open').length).toBeGreaterThan(0)
+    expect(screen.getByText('Continuation recorded')).toBeTruthy()
+    expect(screen.getByText(/this answer alone does not create it/i)).toBeTruthy()
+    expect(screen.queryByText(/correction WorkUnit was created/i)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
   })
 })

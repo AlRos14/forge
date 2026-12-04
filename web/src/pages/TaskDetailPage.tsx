@@ -44,6 +44,7 @@ import { MarkdownEditor, MarkdownView } from '@/components/ui/markdown-editor'
 import { getApiErrorMessage } from '@/lib/api-error'
 import { useAuthStore } from '@/stores/auth'
 import { TaskTerminalPanel } from '@/components/task-detail/task-terminal-panel'
+import { TaskHumanDecisionsPanel } from '@/components/task-detail/task-human-decisions-panel'
 import { TaskWorkManagement } from '@/components/task-detail/task-work-management'
 import { TaskRepositoryPanel } from '@/components/task-detail/task-repository-panel'
 import { TaskReworkPanel } from '@/components/task-detail/task-rework-panel'
@@ -210,8 +211,11 @@ export function TaskDetailPage({
     workUnits.length > 0 && !workUnits.some((unit) => unit.status !== 'cancelled')
   const batchScopedCoordination = Boolean(coordination?.project_plan_batch_scope)
   const hasOpenAgentUnit = hasOpenAgentWorkUnit(workUnits, workUnitsState)
+  const dispatchHasReadyUnit = Boolean(dispatch?.work_units.some((unit) => unit.state === 'ready'))
   const showStartReadyWork = Boolean(
     dispatch?.can_launch &&
+    dispatch.dispatch.state !== 'running' &&
+    dispatchHasReadyUnit &&
     !planExecutionAction &&
     !onlyCancelledWorkUnitHistory &&
     !batchScopedCoordination &&
@@ -700,7 +704,8 @@ export function TaskDetailPage({
 
       {activeTab === 'overview' ? (
         <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-          <div className="min-w-0 lg:col-span-2">
+          <div className="min-w-0 space-y-4 lg:col-span-2">
+            <TaskHumanDecisionsPanel task={task} members={members} />
             {coordinationQuery.data ? (
               <TaskJourneyPanel
                 task={task}
@@ -871,7 +876,30 @@ export function TaskDetailPage({
                 Open advanced work setup
               </Button>
             </div>
-            {!workUnits.length ? (
+            {workUnitsState === 'loading' ? (
+              <div role="status" className="rounded-md border border-dashed p-4">
+                <h3 className="text-sm font-medium">Loading work items…</h3>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Forge will not treat the Task as empty while its WorkUnits are loading.
+                </p>
+              </div>
+            ) : workUnitsState === 'error' ? (
+              <div role="alert" className="rounded-md border border-destructive/40 p-4 text-sm">
+                <h3 className="font-medium">Work items could not be loaded</h3>
+                <p className="mt-1 text-muted-foreground">
+                  The Task may still have recorded work. Retry before assuming that no WorkUnit
+                  exists.
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="mt-2"
+                  onClick={() => void workUnitsQuery.refetch()}
+                >
+                  Retry WorkUnits
+                </Button>
+              </div>
+            ) : !workUnits.length ? (
               <div className="rounded-md border border-dashed p-4">
                 <h3 className="text-sm font-medium">No work items prepared</h3>
                 <p className="mt-1 text-sm text-muted-foreground">
@@ -1166,7 +1194,17 @@ export function TaskDetailPage({
                 View results
               </Button>
             </div>
-            {workUnits.filter((unit) => unit.status === 'completed').length ? (
+            {workUnitsState === 'loading' ? (
+              <p className="text-sm text-muted-foreground">Loading work results…</p>
+            ) : workUnitsState === 'error' ? (
+              <div role="alert" className="rounded-md border border-destructive/40 p-3 text-sm">
+                Work item results could not be loaded, so Forge does not claim that no work is
+                complete.{' '}
+                <Button size="sm" variant="outline" onClick={() => void workUnitsQuery.refetch()}>
+                  Retry WorkUnits
+                </Button>
+              </div>
+            ) : workUnits.filter((unit) => unit.status === 'completed').length ? (
               <p className="text-sm">
                 {workUnits.filter((unit) => unit.status === 'completed').length} of{' '}
                 {workUnits.length} work items are marked complete.

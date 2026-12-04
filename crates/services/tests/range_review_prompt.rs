@@ -1753,3 +1753,172 @@ async fn range_review_retry_race_charges_one_turn_and_writes_one_ledger() {
         turns_before + 1
     );
 }
+
+#[tokio::test]
+async fn answered_range_decision_routes_and_recovers_exact_resume_without_new_turn() {
+    use db::{DomainEventRepo, HumanDecisionRepo, TaskCoordinationRepo};
+    use services::human_decision_service::{AnswerDecisionInput, HumanDecisionService};
+    let fixture = fixture().await;
+    let bus = Arc::new(EventBus::new(32));
+    let service = TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::clone(&bus));
+    let original_request = request(&fixture).await;
+    let output = json!({
+        "schema_version":3,"request_id":original_request.id,
+        "task_id":fixture.task_id,"authorization_version":original_request.authorization_version,
+        "range_review":{"review_report_artifact_id":fixture.report_id,
+            "report_digest":fixture.report_digest,"findings":[{
+                "finding_id":fixture.finding_id,"disposition":"human",
+                "rationale":"Provider evidence requires an explicit Human decision",
+                "instructions":"Keep the finding open without inventing evidence"
+            }]},"outputs":[]
+    })
+    .to_string();
+    sqlx::query("UPDATE execution SET status='completed',summary=? WHERE id=?")
+        .bind(output)
+        .bind(&fixture.coordinator_execution_id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let execution = ExecutionRepo::get_by_id(&*fixture.db, &fixture.coordinator_execution_id)
+        .await
+        .unwrap()
+        .unwrap();
+    service
+        .complete_turn(&original_request, &execution)
+        .await
+        .unwrap();
+    let decision_id: String = sqlx::query_scalar(
+        "SELECT id FROM human_decision_request WHERE task_id=? AND state='open'",
+    )
+    .bind(&fixture.task_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    let decision = HumanDecisionRepo::get_human_decision_request(&*fixture.db, &decision_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let coordination = TaskCoordinationRepo::get_task_coordination(&*fixture.db, &fixture.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let human = HumanDecisionService::new(Arc::clone(&fixture.db), bus);
+    let answered = human
+        .answer(AnswerDecisionInput {
+            task_id: fixture.task_id.clone(),
+            decision_id: decision_id.clone(),
+            expected_version: decision.version,
+            option_id: "keep_open".to_owned(),
+            user_id: coordination.requested_by.clone().unwrap(),
+            note: None,
+        })
+        .await
+        .unwrap();
+    let resume_id = answered.decision.resume_request_id.clone().unwrap();
+    let canonical = sqlx::query("SELECT id,entity_type FROM domain_event WHERE event_type='task.coordination_requested' AND entity_id=?")
+        .bind(&resume_id).fetch_one(fixture.db.pool()).await.unwrap();
+    assert_eq!(
+        canonical.get::<String, _>("entity_type"),
+        "task_coordination_request"
+    );
+    let event_id: String = canonical.get("id");
+    // Reproduce the historical producer defect, then freeze this evidence.
+    sqlx::query("UPDATE domain_event SET entity_type='human_decision_request' WHERE id=?")
+        .bind(&event_id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let historical = DomainEventRepo::get_event(&*fixture.db, &event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let before = TaskCoordinationRepo::get_task_coordination(&*fixture.db, &fixture.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    // Paused dispatch must not repair or admit work.
+    set_dispatch_paused(
+        &fixture,
+        true,
+        coordination.requested_by.as_deref().unwrap(),
+    )
+    .await;
+    service
+        .process_pending_human_decision_resumes(10)
+        .await
+        .unwrap();
+    let repair_key = format!("human-resume-event-recovery:{resume_id}");
+    assert!(
+        DomainEventRepo::get_event_by_dedupe(&*fixture.db, &repair_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    set_dispatch_paused(
+        &fixture,
+        false,
+        coordination.requested_by.as_deref().unwrap(),
+    )
+    .await;
+    // A changed authorization must also leave the old request untouched.
+    sqlx::query("UPDATE task_coordination SET team_stale=1 WHERE task_id=?")
+        .bind(&fixture.task_id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    service
+        .process_pending_human_decision_resumes(10)
+        .await
+        .unwrap();
+    assert!(
+        DomainEventRepo::get_event_by_dedupe(&*fixture.db, &repair_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE task_coordination SET team_stale=0 WHERE task_id=?")
+        .bind(&fixture.task_id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    service
+        .process_pending_human_decision_resumes(10)
+        .await
+        .unwrap();
+    service
+        .process_pending_human_decision_resumes(10)
+        .await
+        .unwrap();
+    let repaired = DomainEventRepo::get_event_by_dedupe(&*fixture.db, &repair_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(repaired.entity_type, "task_coordination_request");
+    assert_eq!(repaired.entity_id, resume_id);
+    assert_eq!(repaired.causation_id.as_deref(), Some(event_id.as_str()));
+    assert_eq!(repaired.payload_json, historical.payload_json);
+    let preserved = DomainEventRepo::get_event(&*fixture.db, &event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(preserved, historical);
+    let after = TaskCoordinationRepo::get_task_coordination(&*fixture.db, &fixture.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.turn_count, before.turn_count);
+    let bound = HumanDecisionRepo::get_human_decision_request(&*fixture.db, &decision_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.answered_option_id.as_deref(), Some("keep_open"));
+    assert_eq!(bound.resume_request_id.as_deref(), Some(resume_id.as_str()));
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_coordination_request WHERE resumes_request_id=?",
+    )
+    .bind(&original_request.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(count, 1);
+}

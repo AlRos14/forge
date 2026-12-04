@@ -12,10 +12,13 @@ import type {
   WorkUnitResponse,
 } from '@/types/generated'
 import {
+  conciseBlockerText,
+  conciseCoordinationBlocker,
   coordinationRoleLabel,
   derivePlanExecutionAction,
   dispatchStateLabel,
   deriveCoordinationNextAction,
+  deriveTypedCoordinationProjection,
   isTurnBudgetExhausted,
   readableCoordinationCode,
 } from './task-coordination-status'
@@ -56,6 +59,7 @@ export type JourneyProjection = {
   nextDetail: string
   escalatedToHuman: boolean
   blockers: string[]
+  blockerDetails: Array<{ summary: string; detail: string | null }>
   activeActors: Array<NonNullable<WorkUnitResponse['assigned_actor']>>
 }
 
@@ -74,6 +78,8 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     qualityRequests,
     interventions,
   } = input
+  const workUnitsUnavailable =
+    input.workUnitsState === 'loading' || input.workUnitsState === 'error'
   const currentUnits = workUnits.filter((unit) => unit.status !== 'cancelled')
   const cancelledUnitIds = new Set(
     workUnits.filter((unit) => unit.status === 'cancelled').map((unit) => unit.id),
@@ -123,6 +129,7 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     workUnits,
     workUnitsState: input.workUnitsState,
   })
+  const typedRequest = deriveTypedCoordinationProjection(coordination, request)
   const next = deriveCoordinationNextAction(coordination, request, plan, {
     automationIntents: reviewAutomationIntents,
     automationIntentsState: input.reviewAutomationIntentsState,
@@ -202,6 +209,34 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       detail:
         'Generic Task approve, execute, and retry actions are unavailable for a batch-minted authorization. Continue through the Project batch controls.',
     }
+  } else if (reviewFindings) {
+    const triaged = request?.state === 'triaged' && reviewFindings.triage !== null
+    const inProgress = request?.state === 'requested' || request?.state === 'running'
+    planStage = {
+      id: 'plan',
+      title: 'Plan',
+      status: triaged ? 'done' : inProgress ? 'waiting' : 'blocked',
+      summary: triaged
+        ? 'Review triage recorded'
+        : inProgress
+          ? 'Coordinator is triaging review findings'
+          : 'Review-findings request needs attention',
+      detail: triaged
+        ? 'The exact disposition and its durable continuation records are shown in Current request. Triage does not approve a ReviewReport or satisfy a Gate.'
+        : 'This request is bound to an exact ReviewReport; it is not preparing a WorkUnit plan. Its status and evidence are shown in Current request.',
+    }
+  } else if (typedRequest) {
+    planStage = {
+      id: 'plan',
+      title: 'Plan',
+      status: typedRequest.failed
+        ? 'blocked'
+        : typedRequest.queued || typedRequest.running
+          ? 'waiting'
+          : 'done',
+      summary: typedRequest.action.summary,
+      detail: typedRequest.action.detail,
+    }
   } else if (plan?.materialization) {
     planStage = {
       id: 'plan',
@@ -235,22 +270,6 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       detail: paused
         ? 'Forge will not execute the approved plan while the Task is paused.'
         : 'Execute the exact approved plan to create its WorkUnits and request normal Task dispatch.',
-    }
-  } else if (reviewFindings) {
-    const triaged = request?.state === 'triaged' && reviewFindings.triage !== null
-    const inProgress = request?.state === 'requested' || request?.state === 'running'
-    planStage = {
-      id: 'plan',
-      title: 'Plan',
-      status: triaged ? 'done' : inProgress ? 'waiting' : 'blocked',
-      summary: triaged
-        ? 'Review triage recorded'
-        : inProgress
-          ? 'Coordinator is triaging review findings'
-          : 'Review-findings request needs attention',
-      detail: triaged
-        ? 'The exact disposition and its durable continuation records are shown in Current request. Triage does not approve a ReviewReport or satisfy a Gate.'
-        : 'This request is bound to an exact ReviewReport; it is not preparing a WorkUnit plan. Its status and evidence are shown in Current request.',
     }
   } else if (isTurnBudgetExhausted(coordination)) {
     planStage = {
@@ -307,7 +326,19 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       : `${dispatchStateLabel(coordination.dispatch.state)}. No open WorkUnit records an active Execution.`
 
   let executionStage: JourneyStage
-  if (!currentUnits.length && !paused && !cancelled) {
+  if (workUnitsUnavailable) {
+    executionStage = {
+      id: 'execution',
+      title: 'Execution',
+      status: input.workUnitsState === 'error' ? 'blocked' : 'waiting',
+      summary:
+        input.workUnitsState === 'error' ? 'WorkUnits could not be loaded' : 'Loading WorkUnits…',
+      detail:
+        input.workUnitsState === 'error'
+          ? 'Forge does not infer that work is missing. Retry the WorkUnit query before deciding that no work exists.'
+          : 'Forge does not infer that work is missing while the WorkUnit projection is loading. Existing work may still be recorded.',
+    }
+  } else if (!currentUnits.length && !paused && !cancelled) {
     executionStage = {
       id: 'execution',
       title: 'Execution',
@@ -414,8 +445,7 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     )
     .join('; ')
   const rangeCheckpointSummary = `Range checkpoints: ${rangeCheckpoints.length} recorded, ${reviewedRangeCheckpoints.length} reviewed${planReviewCheckpoints.length ? `, ${planReviewCheckpoints.length} planned` : ''}.`
-  const rangeStateUnavailable =
-    rangeCheckpointState !== 'loaded' || rangeCoverageState !== 'loaded'
+  const rangeStateUnavailable = rangeCheckpointState !== 'loaded' || rangeCoverageState !== 'loaded'
   const rangeReviewerRoles = coordination.team.filter((role) =>
     role.capabilities.includes('formal_review'),
   )
@@ -425,7 +455,9 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   const rangeReviewerContext = rangeReviewerRoles.length
     ? `Range reviewer role${rangeReviewerRoles.length === 1 ? '' : 's'}: ${rangeReviewerRoles
         .map(coordinationRoleLabel)
-        .join(', ')} (${activeRangeReviewMembers.length} active member${activeRangeReviewMembers.length === 1 ? '' : 's'}).`
+        .join(
+          ', ',
+        )} (${activeRangeReviewMembers.length} active member${activeRangeReviewMembers.length === 1 ? '' : 's'}).`
     : 'No formal-review role is currently configured on the Task team.'
   const rangeCheckpointKeys = planReviewCheckpoints.map((checkpoint) => checkpoint.key)
   const rangeCheckpointContext = rangeCheckpointKeys.length
@@ -515,6 +547,18 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
         summary: 'Automatic range review is pending',
         detail: `${rangePlanContext} ${rangeCheckpointSummary} ${rangeReviewerContext} Forge is waiting for the exact integrated commit range; the automatic independent checkpoint review will start from that durable range. No additional manual reviewer subject is required.${rangeCoverageSummary ? ` Current coverage: ${rangeCoverageSummary}.` : ' No durable checkpoint or coverage row is recorded yet.'}`,
       }
+    }
+  } else if (workUnitsUnavailable && !currentReviewLines.length) {
+    qualityStage = {
+      id: 'quality',
+      title: 'Quality and correction',
+      status: input.workUnitsState === 'error' ? 'blocked' : 'waiting',
+      summary:
+        input.workUnitsState === 'error'
+          ? 'Review state waits for WorkUnits'
+          : 'Loading WorkUnits for review state…',
+      detail:
+        'Forge does not infer that there is nothing to review while the WorkUnit projection is loading or unavailable. Retry the exact WorkUnit query before expecting review progress.',
     }
   } else if (!currentUnits.length && !currentReviewLines.length) {
     qualityStage = {
@@ -613,6 +657,15 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
         integrationStatus?.message ??
         `${plural(awaitingIntegrationUnits.length, 'completed WorkUnit')} require integration and have no successful integration yet.`,
     }
+  } else if (workUnitsUnavailable && !gates.length) {
+    deliveryStage = {
+      id: 'delivery',
+      title: 'Delivery',
+      status: 'waiting',
+      summary: 'Delivery state waits for WorkUnits',
+      detail:
+        'Forge does not infer missing work, completed work, or delivery readiness while the WorkUnit projection is loading or unavailable.',
+    }
   } else if (gates.length) {
     deliveryStage = {
       id: 'delivery',
@@ -633,6 +686,34 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     }
   }
 
+  const blockerDetails = [
+    ...coordination.blockers.map((blocker) => ({
+      summary: conciseCoordinationBlocker(blocker.code, blocker.message),
+      detail: blocker.message?.trim() || null,
+    })),
+    ...(reviewFindings?.blockers ?? []).map((blocker) => ({
+      summary: conciseBlockerText(blocker),
+      detail: blocker,
+    })),
+    ...(paused
+      ? [{ summary: 'Task dispatch is paused; new work waits for resume.', detail: null }]
+      : []),
+    ...(!lifecycleOverridesCoordination && escalatedQuality.length
+      ? [
+          {
+            summary: routeEscalation
+              ? conciseBlockerText(routeEscalation.reason)
+              : `${plural(escalatedQuality.length, 'quality request')} escalated to a human.`,
+            detail: routeEscalation?.reason ?? null,
+          },
+        ]
+      : []),
+  ]
+  const uniqueBlockerDetails = [
+    ...new Map(
+      blockerDetails.map((blocker) => [`${blocker.summary}:${blocker.detail ?? ''}`, blocker]),
+    ).values(),
+  ]
   const blockers = [
     ...coordination.blockers.map((blocker) =>
       readableCoordinationCode(blocker.code, blocker.message),
@@ -671,6 +752,7 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     nextDetail: humanEscalation?.nextDetail ?? next.detail,
     escalatedToHuman,
     blockers: uniqueBlockers,
+    blockerDetails: uniqueBlockerDetails,
     activeActors,
   }
 }
