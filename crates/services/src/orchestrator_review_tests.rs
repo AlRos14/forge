@@ -26,11 +26,11 @@ async fn create_review_request(
     task_id: &str,
     report_id: &str,
 ) -> db::TaskCoordinationRequest {
-    let (request, created) = coordination
-        .request_review_findings_for_report(task_id, report_id)
-        .await
-        .unwrap()
-        .expect("current ReviewReport creates an exact typed request");
+    let (request, created) =
+        Box::pin(coordination.request_review_findings_for_report(task_id, report_id))
+            .await
+            .unwrap()
+            .expect("current ReviewReport creates an exact typed request");
     assert!(created);
     request
 }
@@ -60,15 +60,88 @@ async fn submit_review_findings(
 ) -> crate::Result<()> {
     let mut completed = execution.clone();
     completed.summary = Some(review_findings_output(request, decision));
-    coordination.complete_turn(request, &completed).await
+    Box::pin(coordination.complete_turn(request, &completed)).await
+}
+
+async fn assert_failed_triage_owns_source(
+    fixture: &super::tests::Pr6CompletedExecutionFixture,
+    coordination: &crate::TaskCoordinationService,
+    request: &db::TaskCoordinationRequest,
+    task: &db::Task,
+    unit_completion: &db::DomainEvent,
+) {
+    let db = &fixture.database;
+    coordination
+        .mark_request_failed(
+            request,
+            "coordination.plan_invalid",
+            "range ReviewFindings requires its schema 3 typed JSON envelope",
+        )
+        .await
+        .unwrap();
+    assert!(Box::pin(fixture.runtime.classify_event(unit_completion))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(Box::pin(
+        fixture
+            .runtime
+            .ensure_generic_work_creation_has_no_review_owner(&fixture.wake)
+    )
+    .await
+    .is_err());
+    let actor = fixture.execution.actor_ref().unwrap();
+    let orphan_id = new_uuid_v4();
+    let creation_event = db::CreateDomainEvent {
+        id: new_uuid_v4(),
+        event_type: "work_unit.created".into(),
+        entity_type: "work_unit".into(),
+        entity_id: orphan_id.clone(),
+        actor_type: actor.kind().to_string(),
+        actor_id: Some(actor.id().to_owned()),
+        scope_type: "task".into(),
+        scope_id: task.id.clone(),
+        correlation_id: new_uuid_v4(),
+        causation_id: None,
+        causation_depth: 0,
+        dedupe_key: None,
+        payload_json: "{}".into(),
+        created_at: now_rfc3339(),
+    };
+    let error = WorkUnitRepo::create(
+        &**db,
+        db::CreateWorkUnit {
+            id: orphan_id,
+            task_id: task.id.clone(),
+            parent_work_unit_id: None,
+            title: "Unlinked generic correction".into(),
+            scope: "Must be refused by the typed review owner".into(),
+            execution_instructions: None,
+            role: "implementer".into(),
+            assigned_actor: None,
+            requires_integration: false,
+            provenance: Some(db::WorkUnitProvenance::Actor(actor.clone())),
+            artifact_input_ids: vec![],
+            repository_ids: vec![],
+            review_approval_gate_id: None,
+            review_approval_line_id: None,
+            created_by: actor,
+            created_at: now_rfc3339(),
+        },
+        creation_event,
+    )
+    .await
+    .expect_err("DB admission closes the preflight race");
+    assert!(matches!(error, db::DbError::VersionConflict), "{error}");
 }
 
 async fn triage_fixture(
     disposition: api_types::TaskReviewDisposition,
     extra_rechecks: usize,
     pause_before_provider_start: bool,
+    fail_before_triage: bool,
 ) {
-    let mut fixture = completed_pr6_execution_fixture(Vec::new()).await;
+    let mut fixture = Box::pin(completed_pr6_execution_fixture(Vec::new())).await;
     let pre_start_barriers = if pause_before_provider_start {
         let reached = Arc::new(tokio::sync::Barrier::new(2));
         let release = Arc::new(tokio::sync::Barrier::new(2));
@@ -286,6 +359,41 @@ async fn triage_fixture(
         .await
         .unwrap()
         .is_none());
+    // The WorkUnit completion emitted beside the report must not create a
+    // second generic coordinator turn, even before the typed turn finishes.
+    let mut unit_completion = event.clone();
+    unit_completion.event_type = "work_unit.completed".to_owned();
+    unit_completion.entity_type = "work_unit".to_owned();
+    unit_completion.entity_id = review.id.clone();
+    assert!(Box::pin(fixture.runtime.classify_event(&unit_completion))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(Box::pin(
+        fixture
+            .runtime
+            .work_unit_has_typed_review_source(&task.id, &review.id)
+    )
+    .await
+    .unwrap());
+    assert!(Box::pin(
+        fixture
+            .runtime
+            .ensure_generic_work_creation_has_no_review_owner(&fixture.wake)
+    )
+    .await
+    .is_err());
+    if fail_before_triage {
+        Box::pin(assert_failed_triage_owns_source(
+            &fixture,
+            &coordination,
+            &request,
+            &task,
+            &unit_completion,
+        ))
+        .await;
+        return;
+    }
     let exact_context = rework
         .exact_review_findings_context(&request)
         .await
@@ -925,25 +1033,66 @@ async fn triage_fixture(
 
 #[tokio::test]
 async fn confirmed_review_findings_create_one_exact_correction_pair() {
-    triage_fixture(api_types::TaskReviewDisposition::Correct, 0, false).await;
+    Box::pin(triage_fixture(
+        api_types::TaskReviewDisposition::Correct,
+        0,
+        false,
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn disputed_review_findings_create_a_new_review_of_the_same_result() {
-    triage_fixture(api_types::TaskReviewDisposition::Recheck, 0, false).await;
+    Box::pin(triage_fixture(
+        api_types::TaskReviewDisposition::Recheck,
+        0,
+        false,
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn coordinator_can_request_human_help_without_approving_the_result() {
-    triage_fixture(api_types::TaskReviewDisposition::Human, 0, false).await;
+    Box::pin(triage_fixture(
+        api_types::TaskReviewDisposition::Human,
+        0,
+        false,
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn correction_round_ten_is_persisted_after_nine_independent_reassessments() {
-    triage_fixture(api_types::TaskReviewDisposition::Correct, 9, false).await;
+    Box::pin(triage_fixture(
+        api_types::TaskReviewDisposition::Correct,
+        9,
+        false,
+        false,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn standalone_review_findings_pause_before_start_defers_same_request_and_wake() {
-    triage_fixture(api_types::TaskReviewDisposition::Human, 0, true).await;
+    Box::pin(triage_fixture(
+        api_types::TaskReviewDisposition::Human,
+        0,
+        true,
+        false,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn failed_review_triage_keeps_generic_completion_suppressed() {
+    Box::pin(triage_fixture(
+        api_types::TaskReviewDisposition::Correct,
+        0,
+        false,
+        true,
+    ))
+    .await;
 }

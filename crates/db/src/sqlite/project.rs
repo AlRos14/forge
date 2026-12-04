@@ -369,6 +369,10 @@ impl ProjectRepo for SqliteDb {
             .await?;
 
         for statement in [
+            "DELETE FROM task_coordination_request_retry WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM work_unit_range_correction_source WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM task_coordination_plan_authorization_binding WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM task_coordination_materialization WHERE task_id IN

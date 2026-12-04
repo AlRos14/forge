@@ -1287,6 +1287,7 @@ async fn persisted_pre_admission_auto_integration_failure_is_visible_until_succe
             plan_artifact_id: None,
             plan_digest: None,
             authorization_binding_id: None,
+            range_correction: None,
         },
         created_at: "2000-01-01T00:00:00Z".to_owned(),
     };

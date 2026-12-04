@@ -105,6 +105,8 @@ use std::{
 // successful receipts constrained to their exact successful parent.
 // V190 enforces declared plan review checkpoints before dependent consumption,
 // including successful unchanged results and current reviewed coverage.
+// V191 adds immutable provenance for range-review corrections and admits their
+// exact results through the existing automatic local-integration receipt.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

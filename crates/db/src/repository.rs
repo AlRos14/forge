@@ -133,6 +133,21 @@ pub trait TaskLifecycleRepo: Send + Sync {
     ) -> Result<TaskDispatchWrite>;
 }
 
+/// Exact known range ReviewFindings prompt/validator mismatch. Automatic repair
+/// is deliberately limited to these persisted failures.
+pub const REVIEW_FINDINGS_SCHEMA3_PROMPT_FAILURE_CODE: &str = "coordination.plan_invalid";
+pub const REVIEW_FINDINGS_SCHEMA3_PROMPT_FAILURE_MESSAGES: [&str; 2] = [
+    "coordination coordination.invalid_plan: range ReviewFindings requires its schema 3 typed JSON envelope",
+    "coordination coordination.invalid_plan: range ReviewFindings requires schema 3 for its exact request and authorization",
+];
+
+/// Exact failed request that one bounded range ReviewFindings retry repairs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFindingsRetryBinding {
+    pub failed_request_id: String,
+    pub expected_failed_version: i64,
+}
+
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait TaskCoordinationRepo: Send + Sync {
@@ -193,6 +208,24 @@ pub trait TaskCoordinationRepo: Send + Sync {
         binding: Option<ProjectPlanBatchRequestBinding>,
         entries: Vec<ExternalFeedbackSetEntry>,
     ) -> Result<(TaskCoordinationRequest, Option<DomainEvent>)>;
+    /// Create one explicit successor for a known failed range ReviewFindings
+    /// request. The writer validates the failed terminal request, current source,
+    /// authority, turn budget and one-repair ledger in the same transaction.
+    async fn create_review_findings_retry_request(
+        &self,
+        input: CreateTaskCoordinationRequestInput,
+        binding: ReviewFindingsRetryBinding,
+    ) -> Result<(TaskCoordinationRequest, Option<DomainEvent>)>;
+    async fn get_review_findings_retry_by_failed_request(
+        &self,
+        failed_request_id: &str,
+    ) -> Result<Option<TaskCoordinationRequest>>;
+    async fn get_review_findings_retry_by_source(
+        &self,
+        task_id: &str,
+        authorization_version: i64,
+        review_report_artifact_id: &str,
+    ) -> Result<Option<TaskCoordinationRequest>>;
     async fn get_task_coordination_request(
         &self,
         id: &str,

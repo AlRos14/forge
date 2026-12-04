@@ -1687,6 +1687,9 @@ impl WorkUnitService {
                    OR EXISTS (SELECT 1 FROM task_rework_automation_intent rework
                               WHERE rework.task_id = unit.task_id AND rework.correction_work_unit_id = unit.id
                                 AND rework.state = 'completed')
+                   OR EXISTS (SELECT 1 FROM review_correction_link correction
+                              WHERE correction.task_id = unit.task_id
+                                AND correction.correction_work_unit_id = unit.id)
                )
                AND NOT EXISTS (SELECT 1 FROM task_dispatch WHERE task_id = unit.task_id AND state IN ('paused', 'cancelled'))
                AND NOT EXISTS (SELECT 1 FROM task_lifecycle WHERE task_id = unit.task_id AND state IN ('cancelled', 'done', 'merging'))
@@ -2915,10 +2918,218 @@ impl WorkUnitService {
         Ok(())
     }
 
+    /// Build the exact immutable provenance of a range-review correction from
+    /// its persisted links, triage, rework round and primary attribution.
+    /// Ambiguous provenance yields no automatic continuation.
+    async fn range_correction_source_for_result(
+        &self,
+        task_id: &str,
+        unit: &db::WorkUnit,
+    ) -> Result<Option<db::WorkUnitRangeCorrectionSource>> {
+        type RangeCorrectionLinkRow = (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+            String,
+            String,
+            String,
+        );
+        let links: Vec<RangeCorrectionLinkRow> = sqlx::query_as(
+            "SELECT link.finding_id, link.repo_id, link.report_artifact_id,
+                        link.base_commit, round.round, round.idempotency_key,
+                        report.report_digest, report.checkpoint_id, report.range_id
+                 FROM review_correction_link link
+                 JOIN review_rework_round round
+                   ON round.report_artifact_id = link.report_artifact_id
+                  AND round.task_id = link.task_id
+                 JOIN review_range_report report
+                   ON report.report_artifact_id = link.report_artifact_id
+                  AND report.task_id = link.task_id
+                 WHERE link.task_id = ? AND link.correction_work_unit_id = ?
+                 ORDER BY link.finding_id",
+        )
+        .bind(task_id)
+        .bind(&unit.id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let Some((
+            _,
+            repo_id,
+            report_artifact_id,
+            base_commit,
+            rework_round,
+            rework_idempotency_key,
+            report_digest,
+            checkpoint_id,
+            range_id,
+        )) = links.first()
+        else {
+            return Ok(None);
+        };
+        if links.iter().any(
+            |(
+                _,
+                link_repo,
+                link_report,
+                link_base,
+                link_round,
+                link_key,
+                link_digest,
+                link_checkpoint,
+                link_range,
+            )| {
+                link_repo != repo_id
+                    || link_report != report_artifact_id
+                    || link_base != base_commit
+                    || link_round != rework_round
+                    || link_key != rework_idempotency_key
+                    || link_digest != report_digest
+                    || link_checkpoint != checkpoint_id
+                    || link_range != range_id
+            },
+        ) {
+            tracing::warn!(
+                task_id = %task_id,
+                work_unit_id = %unit.id,
+                "automatic WorkUnit integration found inconsistent range-correction links"
+            );
+            return Ok(None);
+        }
+        let finding_ids = links
+            .iter()
+            .map(|(finding_id, _, _, _, _, _, _, _, _)| finding_id.clone())
+            .collect::<Vec<_>>();
+        let triage: Option<(String, String, i64)> = sqlx::query_as(
+            "SELECT decision_digest, execution_id, authorization_version
+             FROM task_review_triage
+             WHERE review_report_artifact_id = ? AND task_id = ?",
+        )
+        .bind(report_artifact_id)
+        .bind(task_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if let Some((_, triage_execution_id, triage_authorization_version)) = triage.as_ref() {
+            let triaged_findings: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT finding_id)
+                 FROM review_finding_triage
+                 WHERE report_artifact_id = ? AND task_id = ?
+                   AND execution_id = ? AND authorization_version = ?
+                   AND finding_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(report_artifact_id)
+            .bind(task_id)
+            .bind(triage_execution_id)
+            .bind(triage_authorization_version)
+            .bind(serde_json::to_string(&finding_ids).map_err(|error| {
+                ServiceError::invalid_operation(format!(
+                    "range correction findings could not be encoded: {error}"
+                ))
+            })?)
+            .fetch_one(self.db.pool())
+            .await?;
+            if triaged_findings != finding_ids.len() as i64 {
+                tracing::warn!(
+                    task_id = %task_id,
+                    work_unit_id = %unit.id,
+                    "automatic WorkUnit integration found incomplete range triage"
+                );
+                return Ok(None);
+            }
+        }
+        let mut authors = std::collections::BTreeSet::new();
+        for finding_id in &finding_ids {
+            type AttributedAuthor = (String, Option<String>, Option<String>, Option<String>);
+            let author: Option<AttributedAuthor> = sqlx::query_as(
+                "SELECT location.attributed_work_unit_id,
+                            location.attributed_execution_id,
+                            location.attributed_actor_kind,
+                            location.attributed_actor_id
+                     FROM review_finding_location location
+                     LEFT JOIN work_unit_repository_integration integration
+                       ON integration.id = location.attributed_integration_id
+                      AND integration.task_id = location.task_id
+                     WHERE location.finding_id = ? AND location.task_id = ?
+                       AND location.attribution_kind = 'work_unit'
+                       AND location.attributed_work_unit_id IS NOT NULL
+                     ORDER BY location.attributed_line_count DESC,
+                              COALESCE(integration.started_at, '') DESC,
+                              COALESCE(location.attributed_integration_id, '') DESC,
+                              location.ordinal
+                     LIMIT 1",
+            )
+            .bind(finding_id)
+            .bind(task_id)
+            .fetch_optional(self.db.pool())
+            .await?;
+            if let Some(author) = author {
+                authors.insert(author);
+            }
+        }
+        if authors.len() > 1 {
+            tracing::warn!(
+                task_id = %task_id,
+                work_unit_id = %unit.id,
+                "automatic WorkUnit integration found multiple range-correction authors"
+            );
+            return Ok(None);
+        }
+        let (author_work_unit_id, author_execution_id, author_actor_kind, author_actor_id) =
+            authors
+                .into_iter()
+                .next()
+                .map(|(work_unit_id, execution_id, actor_kind, actor_id)| {
+                    (Some(work_unit_id), execution_id, actor_kind, actor_id)
+                })
+                .unwrap_or((None, None, None, None));
+        let (triage_decision_digest, triage_execution_id, triage_authorization_version) = triage
+            .map(|(digest, execution_id, authorization_version)| {
+                (
+                    Some(digest),
+                    Some(execution_id),
+                    Some(authorization_version),
+                )
+            })
+            .unwrap_or((None, None, None));
+        let mut source = db::WorkUnitRangeCorrectionSource {
+            id: format!("range-correction:{task_id}:{}", unit.id),
+            task_id: task_id.to_owned(),
+            work_unit_id: unit.id.clone(),
+            work_unit_version: unit.version,
+            report_artifact_id: report_artifact_id.clone(),
+            report_digest: report_digest.clone(),
+            checkpoint_id: checkpoint_id.clone(),
+            range_id: range_id.clone(),
+            triage_decision_digest,
+            triage_execution_id,
+            triage_authorization_version,
+            rework_round: *rework_round,
+            rework_idempotency_key: rework_idempotency_key.clone(),
+            author_work_unit_id,
+            author_execution_id,
+            author_actor_kind,
+            author_actor_id,
+            repo_id: repo_id.clone(),
+            base_commit: base_commit.clone(),
+            finding_ids,
+            source_digest: String::new(),
+            created_at: now_rfc3339(),
+        };
+        source.source_digest = source.canonical_digest().map_err(|error| {
+            ServiceError::invalid_operation(format!(
+                "range correction source digest could not be encoded: {error}"
+            ))
+        })?;
+        Ok(Some(source))
+    }
+
     /// Resolve the one exact current source for an automatic continuation, or
-    /// `None` when this WorkUnit is not a plan/quality/rework result under the
-    /// current `prepare_and_execute` authorization. This preflight is repeated
-    /// under the repository admission transaction before any Git effect.
+    /// `None` when this WorkUnit is not a plan/quality/rework/range-correction
+    /// result under the current `prepare_and_execute` authorization. This
+    /// preflight is repeated under the repository admission transaction before
+    /// any Git effect.
     pub(crate) async fn auto_integration_admission(
         &self,
         work_unit_id: &str,
@@ -3098,6 +3309,7 @@ impl WorkUnitService {
                 plan_artifact_id: Some(plan_artifact_id),
                 plan_digest: Some(plan_digest),
                 authorization_binding_id,
+                range_correction: None,
             });
         }
         let quality_requests: Vec<(String, i64, String, String, String, String)> = sqlx::query_as(
@@ -3122,6 +3334,7 @@ impl WorkUnitService {
                     plan_artifact_id: None,
                     plan_digest: None,
                     authorization_binding_id: None,
+                    range_correction: None,
                 },
                 source_kind,
                 source_id,
@@ -3163,9 +3376,27 @@ impl WorkUnitService {
                 correction_work_unit_id,
             });
         }
+        let range_sources = self
+            .range_correction_source_for_result(&task.id, &unit)
+            .await?
+            .into_iter()
+            .collect::<Vec<_>>();
+        if !range_sources.is_empty()
+            && (!plan_sources.is_empty()
+                || !quality_origins.is_empty()
+                || !rework_origins.is_empty())
+        {
+            tracing::warn!(
+                task_id = %task.id,
+                work_unit_id = %unit.id,
+                "automatic WorkUnit integration refused unrelated range-correction provenance"
+            );
+            return Ok(None);
+        }
         let source = if plan_sources.len() > 1
             || quality_origins.len() > 1
             || rework_origins.len() > 1
+            || range_sources.len() > 1
         {
             tracing::warn!(
                 task_id = %task.id,
@@ -3173,6 +3404,7 @@ impl WorkUnitService {
                 plan_sources = plan_sources.len(),
                 quality_sources = quality_origins.len(),
                 rework_sources = rework_origins.len(),
+                range_sources = range_sources.len(),
                 "automatic WorkUnit integration refused multiple origins of one kind"
             );
             return Ok(None);
@@ -3231,6 +3463,18 @@ impl WorkUnitService {
                 plan_artifact_id: None,
                 plan_digest: None,
                 authorization_binding_id: None,
+                range_correction: None,
+            }
+        } else if let Some(range) = range_sources.into_iter().next() {
+            db::WorkUnitAutoIntegrationSource {
+                kind: db::WorkUnitAutoIntegrationSourceKind::RangeCorrection,
+                id: range.id.clone(),
+                version: Some(range.rework_round),
+                digest: range.source_digest.clone(),
+                plan_artifact_id: None,
+                plan_digest: None,
+                authorization_binding_id: None,
+                range_correction: Some(range),
             }
         } else if let Some((source, _, _, _)) = quality_origins.pop() {
             source

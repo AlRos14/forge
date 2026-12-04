@@ -282,3 +282,27 @@ line, Human contributor checks, and Agent role-session isolation.
 ## Related delivery concepts
 
 See the [coordinator orchestration contract](orchestration.md), [Gate policy](gates.md), and [PR feedback loop](pr-feedback-loop.md).
+
+## Autonomous correction continuation
+
+A commit-range ReviewFindings turn uses schema 3 with one disposition per
+required finding. Prompt selection and completion resolve the same persisted
+report subject; the runtime supplies its exact context under `review_findings`.
+The accepted triage creates Artifact-bound corrections with exact finding links,
+repository scope, and eligible contributor allocation. Generic coordinator
+WorkUnit creation cannot substitute for that operation while triage is pending.
+
+A running `prepare_and_execute` Task prepares those allocated corrections and
+integrates their completed results through exact current-authority admission.
+The integration receipt binds an immutable range-correction source. Replay
+preserves the same result and operation. The scheduler reviews the corrected
+integrated head from the required review baseline. A passing report must also
+explicitly resolve earlier P0/P1 findings before checkpoint consumers run.
+
+One narrowly bounded recovery applies to the historical schema-2 prompt supplied
+for a schema-3 range turn. A new request retains the same current authorization,
+report, digest, and reviewer producer; the failed request and its response remain
+historical evidence. Its retry ledger allows one repair per source, uses the
+normal turn budget, and excludes stale, paused, revoked, superseded, already
+triaged, and Project batch sources. It never interprets the rejected aggregate
+response as finding-level decisions.

@@ -65,6 +65,24 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Commit-range ReviewFindings prompts now select schema 3 from the persisted
+  report subject and read the exact nested runtime context. A coordinator that
+  follows the prompt can complete finding-level triage and create linked,
+  allocated corrections. Result-review prompts retain their own schema.
+- Running authorized Tasks prepare and locally integrate exact range-correction
+  results through the same admission and recovery fences as other authorized
+  work. V191 pins immutable correction provenance and preserves existing receipts.
+- The known historical range-prompt/schema failure can create one fresh,
+  source-bound coordinator request under the current authorization and normal
+  turn budget. V192 records the retry relationship and preserves the failed
+  request, wake, Execution, and response. Paused, revoked, stale, superseded,
+  batch-bound, or already repaired sources remain ineligible.
+- Formal review WorkUnit completion stays in its typed triage circuit. Generic
+  coordinator actions cannot race that circuit to create unlinked corrections;
+  V193 also checks the WorkUnit insertion transaction. A later pass releases a
+  checkpoint consumer only after blocking findings have explicit resolutions
+  valid for the integrated head.
+
 - Generic Task execution no longer consumes Project-batch grants or approves
   scope-changing replans awaiting their exact Human decision. Ready-to-merge
   Tasks reject new plan materialization. Receipt replay remains scoped to its

@@ -738,6 +738,66 @@ impl OrchestratorRuntime {
         Ok(recovered)
     }
 
+    /// A formal review completion belongs to its exact typed triage circuit,
+    /// including when that circuit failed. Do not admit a parallel generic turn.
+    async fn work_unit_has_typed_review_source(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM execution reviewer
+                JOIN artifact_execution_producer producer
+                  ON producer.execution_id=reviewer.id AND producer.task_id=reviewer.task_id
+                JOIN artifact report ON report.id=producer.artifact_id
+                  AND report.task_id=reviewer.task_id
+                WHERE reviewer.task_id=? AND reviewer.work_unit_id=?
+                  AND report.kind='review_report'
+                  AND json_extract(report.content,'$.verdict')='request_changes'
+                  AND (EXISTS(SELECT 1 FROM task_coordination_request request
+                              WHERE request.task_id=report.task_id
+                                AND request.kind='review_findings'
+                                AND request.review_report_artifact_id=report.id)
+                    OR EXISTS(SELECT 1 FROM task_review_coordination_source_current source
+                              WHERE source.task_id=report.task_id AND source.report_id=report.id))
+            )",
+        )
+        .bind(task_id)
+        .bind(work_unit_id)
+        .fetch_one(self.db.pool())
+        .await?)
+    }
+
+    async fn ensure_generic_work_creation_has_no_review_owner(
+        &self,
+        wake: &OrchestratorWake,
+    ) -> Result<()> {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM task_review_coordination_source_current WHERE task_id=?)",
+        )
+        .bind(&wake.task_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        let source = DomainEventRepo::get_event(&*self.db, &wake.event_id).await?;
+        let owned_completion = match source {
+            Some(event)
+                if event.event_type == "work_unit.completed"
+                    && event.entity_type == "work_unit" =>
+            {
+                self.work_unit_has_typed_review_source(&wake.task_id, &event.entity_id)
+                    .await?
+            }
+            _ => false,
+        };
+        if pending || owned_completion {
+            return Err(crate::task_coordination::output_not_permitted(
+                "the exact ReviewFindings circuit owns this report; generic WorkUnit creation cannot replace its triage or linked corrections",
+            ));
+        }
+        Ok(())
+    }
+
     async fn classify_event(&self, event: &DomainEvent) -> Result<Option<WakeSignal>> {
         if event.scope_type != "task" || !wake_depth_allowed(event.causation_depth) {
             return Ok(None);
@@ -773,6 +833,12 @@ impl OrchestratorRuntime {
             return Ok(None);
         };
         if task.id != event.scope_id {
+            return Ok(None);
+        }
+        if event.event_type == "work_unit.completed"
+            && event.entity_type == "work_unit"
+            && Box::pin(self.work_unit_has_typed_review_source(task_id, &event.entity_id)).await?
+        {
             return Ok(None);
         }
         if event.event_type == "task.review_triaged" {
@@ -3436,6 +3502,9 @@ impl OrchestratorRuntime {
             {
                 continue;
             }
+            if matches!(action, OrchestratorAction::CreateWorkUnit { .. }) {
+                Box::pin(self.ensure_generic_work_creation_has_no_review_owner(wake)).await?;
+            }
             let current_policy = match self.validate_current_role_policy(wake).await {
                 Ok(policy) => policy,
                 Err(error) => {
@@ -3610,6 +3679,7 @@ impl OrchestratorRuntime {
                             "WorkUnit creation requires bounded title, scope, role, parent, and Actor fields",
                         ));
                     }
+                    Box::pin(self.ensure_generic_work_creation_has_no_review_owner(wake)).await?;
                     work_units
                         .create_with_id(
                             source,

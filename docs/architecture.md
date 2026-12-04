@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
+This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190), and exact range-correction continuation and recovery (V191–V193). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
 
 > The Orchestrator owns work boundaries. The harness owns cognition.
 
@@ -146,6 +146,27 @@ The rework/reassessment round limit remains separate (eight for historical
 Tasks, sixteen by default for new Tasks). Migration V161
 backfills route accounting for existing quality requests without changing their
 states or replaying them.
+
+Range ReviewFindings uses the persisted range report to select its schema-3
+prompt and finding-level completion contract. The exact context is nested under
+`review_findings` in the runtime envelope. Typed review completion owns both
+its Execution and WorkUnit completion events, preventing a second generic turn
+from fabricating an unlinked correction. The WorkUnit writer also rejects such
+coordinator Actor-provenance inserts while the exact report awaits triage.
+
+Canonical range corrections carry Artifact provenance, exact finding links,
+repository scope, and explicit Actor allocation. V191 pins their report,
+triage, round, finding set, author attribution, base, and result version before
+automatic local integration. Their correction scope remains eligible while
+checkpoint consumers wait. A subsequent review covers the corrected integrated
+head; blocking findings need explicit resolution at that head or an integrated
+ancestor before consumers become eligible.
+
+V192 allows one fresh coordinator turn to repair the historical range schema-3
+prompt failure while the exact source and current authorization remain valid.
+The immutable retry ledger preserves the failed request, wake, Execution, and
+response. Normal turn accounting applies. This recovery excludes Project batch
+origins, which require their existing batch-specific authorization path.
 
 Materialization prepares runnable, assigned Agent repository scopes through the
 existing WorkUnit workspace service before requesting launch. The running

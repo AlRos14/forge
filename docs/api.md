@@ -1025,3 +1025,20 @@ and resolves each within its registered filesystem root. OpenCode's separate
 `external_directory` gate is limited to those exact roots; edit, shell and MCP
 permissions remain denied. Server and daemon must be updated together for this
 review capability.
+
+### Range correction recovery semantics
+
+Commit-range ReviewFindings coordinator turns use the schema-3 finding-level
+contract. The rejected historical schema-2 range-prompt response can receive one
+fresh coordinator request under the same current authorization and exact report
+source. The retry relationship is durable; the original failed request, wake,
+Execution, and response remain queryable. This is a bounded internal recovery,
+uses the normal turn budget, and excludes Project batch origins.
+
+A generic coordinator WorkUnit creation cannot replace a pending typed review
+triage. Runtime rejection uses `coordination.output_not_permitted`; a concurrent
+source change rejected by the WorkUnit writer maps to the existing version
+conflict. Range-correction workspace preparation, local integration, and review
+use the normal Task dispatch and WorkUnit contracts. Checkpoint release requires
+a current passing integrated range and explicit valid resolutions for blocking
+findings; technical completion alone leaves the consumer pending.

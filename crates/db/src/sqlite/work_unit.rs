@@ -3,7 +3,7 @@ use crate::CreateWorkUnitReviewSubject;
 use crate::FollowUpExecutionReceipt;
 use sha2::{Digest, Sha256};
 use sqlx::Column;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 async fn task_role_has_capability_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
@@ -1710,6 +1710,11 @@ impl WorkUnitRepo for SqliteDb {
             tx.commit().await?;
             return Ok(existing);
         }
+        if admission.source.kind == WorkUnitAutoIntegrationSourceKind::RangeCorrection
+            && !validate_range_correction_source(&mut tx, &admission).await?
+        {
+            return Err(DbError::VersionConflict);
+        }
         insert_auto_integration_receipt_row(
             &mut tx,
             &admission,
@@ -1957,6 +1962,271 @@ async fn insert_auto_integration_receipt_row(
     Ok(())
 }
 
+type RangeCorrectionAuthor = (String, Option<String>, Option<String>, Option<String>);
+
+async fn range_correction_primary_author(
+    tx: &mut Transaction<'_, Sqlite>,
+    task_id: &str,
+    finding_id: &str,
+) -> Result<Option<RangeCorrectionAuthor>> {
+    sqlx::query_as(
+        "SELECT location.attributed_work_unit_id,
+                location.attributed_execution_id,
+                location.attributed_actor_kind,
+                location.attributed_actor_id
+         FROM review_finding_location location
+         LEFT JOIN work_unit_repository_integration integration
+           ON integration.id = location.attributed_integration_id
+          AND integration.task_id = location.task_id
+         WHERE location.finding_id = ? AND location.task_id = ?
+           AND location.attribution_kind = 'work_unit'
+           AND location.attributed_work_unit_id IS NOT NULL
+         ORDER BY location.attributed_line_count DESC,
+                  COALESCE(integration.started_at, '') DESC,
+                  COALESCE(location.attributed_integration_id, '') DESC,
+                  location.ordinal
+         LIMIT 1",
+    )
+    .bind(finding_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(DbError::from)
+}
+
+/// Persist or revalidate one exact range-correction source inside the same
+/// `BEGIN IMMEDIATE` transaction that admits its automatic integration. The
+/// source is never inferred from the latest Execution: report, triage, rework
+/// round, links, primary attributed author, repository and base are all read
+/// back from their immutable rows.
+async fn validate_range_correction_source(
+    tx: &mut Transaction<'_, Sqlite>,
+    admission: &AdmitWorkUnitAutoIntegration,
+) -> Result<bool> {
+    let Some(source) = admission.source.range_correction.as_ref() else {
+        return Ok(false);
+    };
+    if source.id != admission.source.id
+        || source.task_id != admission.task_id
+        || source.work_unit_id != admission.work_unit_id
+        || source.work_unit_version != admission.work_unit_version
+        || Some(source.rework_round) != admission.source.version
+        || source.source_digest != admission.source.digest
+        || source.canonical_digest().map_err(DbError::Check)? != source.source_digest
+    {
+        return Ok(false);
+    }
+    let report: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT task_id, repo_id, report_digest, checkpoint_id, range_id
+         FROM review_range_report WHERE report_artifact_id = ?",
+    )
+    .bind(&source.report_artifact_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if report
+        != Some((
+            source.task_id.clone(),
+            source.repo_id.clone(),
+            source.report_digest.clone(),
+            source.checkpoint_id.clone(),
+            source.range_id.clone(),
+        ))
+    {
+        return Ok(false);
+    }
+    let round: Option<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT task_id, report_artifact_id, round, idempotency_key
+         FROM review_rework_round WHERE report_artifact_id = ?",
+    )
+    .bind(&source.report_artifact_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if round
+        != Some((
+            source.task_id.clone(),
+            source.report_artifact_id.clone(),
+            source.rework_round,
+            source.rework_idempotency_key.clone(),
+        ))
+    {
+        return Ok(false);
+    }
+    let mut expected_findings = source.finding_ids.clone();
+    expected_findings.sort();
+    expected_findings.dedup();
+    if expected_findings.is_empty() || expected_findings != source.finding_ids {
+        return Ok(false);
+    }
+    let links: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT finding_id, repo_id, report_artifact_id, base_commit
+         FROM review_correction_link
+         WHERE task_id = ? AND correction_work_unit_id = ?
+         ORDER BY finding_id",
+    )
+    .bind(&source.task_id)
+    .bind(&source.work_unit_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    if links.len() != expected_findings.len()
+        || links.iter().zip(expected_findings.iter()).any(
+            |((finding_id, repo_id, report_id, base_commit), expected)| {
+                finding_id != expected
+                    || repo_id != &source.repo_id
+                    || report_id != &source.report_artifact_id
+                    || base_commit != &source.base_commit
+            },
+        )
+    {
+        return Ok(false);
+    }
+    let triage: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT decision_digest, execution_id, authorization_version
+         FROM task_review_triage
+         WHERE review_report_artifact_id = ? AND task_id = ?",
+    )
+    .bind(&source.report_artifact_id)
+    .bind(&source.task_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match (triage, source.triage_decision_digest.as_ref()) {
+        (None, None) => {}
+        (Some((decision_digest, execution_id, authorization_version)), Some(expected_digest))
+            if decision_digest == *expected_digest
+                && source.triage_execution_id.as_deref() == Some(execution_id.as_str())
+                && Some(authorization_version) == source.triage_authorization_version =>
+        {
+            let triaged: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT finding_id)
+                 FROM review_finding_triage
+                 WHERE report_artifact_id = ? AND task_id = ?
+                   AND execution_id = ? AND authorization_version = ?
+                   AND finding_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(&source.report_artifact_id)
+            .bind(&source.task_id)
+            .bind(source.triage_execution_id.as_deref())
+            .bind(source.triage_authorization_version)
+            .bind(serde_json::to_string(&expected_findings).map_err(|error| {
+                DbError::Check(format!(
+                    "range correction source findings could not be encoded: {error}"
+                ))
+            })?)
+            .fetch_one(&mut **tx)
+            .await?;
+            if triaged != expected_findings.len() as i64 {
+                return Ok(false);
+            }
+        }
+        _ => return Ok(false),
+    }
+    let mut authors = BTreeSet::new();
+    for finding_id in &expected_findings {
+        if let Some(author) =
+            range_correction_primary_author(tx, &source.task_id, finding_id).await?
+        {
+            authors.insert(author);
+        }
+    }
+    if authors.len() > 1 {
+        return Ok(false);
+    }
+    let expected_author = authors
+        .into_iter()
+        .next()
+        .unwrap_or((String::new(), None, None, None));
+    let actual_author = (
+        source.author_work_unit_id.clone().unwrap_or_default(),
+        source.author_execution_id.clone(),
+        source.author_actor_kind.clone(),
+        source.author_actor_id.clone(),
+    );
+    if expected_author != actual_author {
+        return Ok(false);
+    }
+    let finding_ids_json = serde_json::to_string(&expected_findings).map_err(|error| {
+        DbError::Check(format!(
+            "range correction source findings could not be encoded: {error}"
+        ))
+    })?;
+    let existing = sqlx::query(
+        "SELECT id, task_id, work_unit_version, report_artifact_id, report_digest,
+                checkpoint_id, range_id, triage_decision_digest, triage_execution_id,
+                triage_authorization_version, rework_round, rework_idempotency_key,
+                author_work_unit_id, author_execution_id, author_actor_kind,
+                author_actor_id, repo_id, base_commit, finding_ids_json, source_digest
+         FROM work_unit_range_correction_source
+         WHERE task_id = ? AND work_unit_id = ?",
+    )
+    .bind(&source.task_id)
+    .bind(&source.work_unit_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(row) = existing {
+        return Ok(row.try_get::<String, _>("id")? == source.id
+            && row.try_get::<String, _>("task_id")? == source.task_id
+            && row.try_get::<i64, _>("work_unit_version")? == source.work_unit_version
+            && row.try_get::<String, _>("report_artifact_id")? == source.report_artifact_id
+            && row.try_get::<String, _>("report_digest")? == source.report_digest
+            && row.try_get::<String, _>("checkpoint_id")? == source.checkpoint_id
+            && row.try_get::<String, _>("range_id")? == source.range_id
+            && row.try_get::<Option<String>, _>("triage_decision_digest")?
+                == source.triage_decision_digest
+            && row.try_get::<Option<String>, _>("triage_execution_id")?
+                == source.triage_execution_id
+            && row.try_get::<Option<i64>, _>("triage_authorization_version")?
+                == source.triage_authorization_version
+            && row.try_get::<i64, _>("rework_round")? == source.rework_round
+            && row.try_get::<String, _>("rework_idempotency_key")?
+                == source.rework_idempotency_key
+            && row.try_get::<Option<String>, _>("author_work_unit_id")?
+                == source.author_work_unit_id
+            && row.try_get::<Option<String>, _>("author_execution_id")?
+                == source.author_execution_id
+            && row.try_get::<Option<String>, _>("author_actor_kind")? == source.author_actor_kind
+            && row.try_get::<Option<String>, _>("author_actor_id")? == source.author_actor_id
+            && row.try_get::<String, _>("repo_id")? == source.repo_id
+            && row.try_get::<String, _>("base_commit")? == source.base_commit
+            && row.try_get::<String, _>("finding_ids_json")? == finding_ids_json
+            && row.try_get::<String, _>("source_digest")? == source.source_digest);
+    }
+    sqlx::query(
+        "INSERT INTO work_unit_range_correction_source (
+             id, task_id, work_unit_id, work_unit_version, report_artifact_id,
+             report_digest, checkpoint_id, range_id, triage_decision_digest,
+             triage_execution_id, triage_authorization_version, rework_round,
+             rework_idempotency_key, author_work_unit_id, author_execution_id,
+             author_actor_kind, author_actor_id, repo_id, base_commit,
+             finding_ids_json, source_digest, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&source.id)
+    .bind(&source.task_id)
+    .bind(&source.work_unit_id)
+    .bind(source.work_unit_version)
+    .bind(&source.report_artifact_id)
+    .bind(&source.report_digest)
+    .bind(&source.checkpoint_id)
+    .bind(&source.range_id)
+    .bind(source.triage_decision_digest.as_deref())
+    .bind(source.triage_execution_id.as_deref())
+    .bind(source.triage_authorization_version)
+    .bind(source.rework_round)
+    .bind(&source.rework_idempotency_key)
+    .bind(source.author_work_unit_id.as_deref())
+    .bind(source.author_execution_id.as_deref())
+    .bind(source.author_actor_kind.as_deref())
+    .bind(source.author_actor_id.as_deref())
+    .bind(&source.repo_id)
+    .bind(&source.base_commit)
+    .bind(finding_ids_json)
+    .bind(&source.source_digest)
+    .bind(&source.created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(work_unit_write_error)?;
+    Ok(true)
+}
+
 async fn validate_auto_integration_admission(
     tx: &mut Transaction<'_, Sqlite>,
     input: &CreateWorkUnitIntegration,
@@ -2143,6 +2413,9 @@ async fn validate_auto_integration_admission(
             .fetch_one(&mut **tx)
             .await?
         }
+        WorkUnitAutoIntegrationSourceKind::RangeCorrection => {
+            validate_range_correction_source(tx, admission).await?
+        }
     };
     if !source_matches {
         return Err(DbError::VersionConflict);
@@ -2270,6 +2543,26 @@ async fn validate_auto_integration_admission(
                 })?,
             ));
             if expected_digest != admission.source.digest {
+                return Err(DbError::VersionConflict);
+            }
+        }
+        WorkUnitAutoIntegrationSourceKind::RangeCorrection => {
+            if !linked_quality.is_empty() || completed_rework_count != 0 {
+                return Err(DbError::VersionConflict);
+            }
+            let plan_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM task_coordination_materialization materialization
+                 WHERE materialization.task_id = ?
+                   AND EXISTS (
+                       SELECT 1 FROM json_each(materialization.work_unit_ids_json) member
+                       WHERE member.value = ?
+                   )",
+            )
+            .bind(&admission.task_id)
+            .bind(&admission.work_unit_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            if plan_count != 0 {
                 return Err(DbError::VersionConflict);
             }
         }

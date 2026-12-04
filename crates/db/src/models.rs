@@ -2,6 +2,7 @@ use std::{fmt, str::FromStr};
 
 use crate::CreateDomainEvent;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
@@ -931,6 +932,7 @@ pub enum WorkUnitAutoIntegrationSourceKind {
     PlanMaterialization,
     QualityRequest,
     ReworkIntent,
+    RangeCorrection,
 }
 
 impl fmt::Display for WorkUnitAutoIntegrationSourceKind {
@@ -939,6 +941,7 @@ impl fmt::Display for WorkUnitAutoIntegrationSourceKind {
             Self::PlanMaterialization => "plan_materialization",
             Self::QualityRequest => "quality_request",
             Self::ReworkIntent => "rework_intent",
+            Self::RangeCorrection => "range_correction",
         })
     }
 }
@@ -951,10 +954,75 @@ impl FromStr for WorkUnitAutoIntegrationSourceKind {
             "plan_materialization" => Ok(Self::PlanMaterialization),
             "quality_request" => Ok(Self::QualityRequest),
             "rework_intent" => Ok(Self::ReworkIntent),
+            "range_correction" => Ok(Self::RangeCorrection),
             other => Err(format!(
                 "unknown WorkUnit auto-integration source kind: {other}"
             )),
         }
+    }
+}
+
+/// Exact immutable provenance of one range-review correction WorkUnit.
+///
+/// The row is created inside the automatic-integration admission transaction,
+/// after the current report, triage, rework round, finding links, author
+/// attribution and repository have been revalidated. It is never rewritten;
+/// a restart reuses the same deterministic id and digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnitRangeCorrectionSource {
+    pub id: String,
+    pub task_id: String,
+    pub work_unit_id: String,
+    pub work_unit_version: i64,
+    pub report_artifact_id: String,
+    pub report_digest: String,
+    pub checkpoint_id: String,
+    pub range_id: String,
+    pub triage_decision_digest: Option<String>,
+    pub triage_execution_id: Option<String>,
+    pub triage_authorization_version: Option<i64>,
+    pub rework_round: i64,
+    pub rework_idempotency_key: String,
+    pub author_work_unit_id: Option<String>,
+    pub author_execution_id: Option<String>,
+    pub author_actor_kind: Option<String>,
+    pub author_actor_id: Option<String>,
+    pub repo_id: String,
+    pub base_commit: String,
+    pub finding_ids: Vec<String>,
+    pub source_digest: String,
+    pub created_at: String,
+}
+
+impl WorkUnitRangeCorrectionSource {
+    /// Canonical source identity. `created_at` and the stored digest are not
+    /// inputs, so a restart derives the same value before it reads the row.
+    pub fn canonical_digest(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "source_kind": "range_correction",
+            "source_id": self.id,
+            "task_id": self.task_id,
+            "work_unit_id": self.work_unit_id,
+            "work_unit_version": self.work_unit_version,
+            "report_artifact_id": self.report_artifact_id,
+            "report_digest": self.report_digest,
+            "checkpoint_id": self.checkpoint_id,
+            "range_id": self.range_id,
+            "triage_decision_digest": self.triage_decision_digest,
+            "triage_execution_id": self.triage_execution_id,
+            "triage_authorization_version": self.triage_authorization_version,
+            "rework_round": self.rework_round,
+            "rework_idempotency_key": self.rework_idempotency_key,
+            "author_work_unit_id": self.author_work_unit_id,
+            "author_execution_id": self.author_execution_id,
+            "author_actor_kind": self.author_actor_kind,
+            "author_actor_id": self.author_actor_id,
+            "repo_id": self.repo_id,
+            "base_commit": self.base_commit,
+            "finding_ids": self.finding_ids,
+        }))
+        .map_err(|error| format!("range correction source could not be encoded: {error}"))?;
+        Ok(hex::encode(Sha256::digest(bytes)))
     }
 }
 
@@ -963,12 +1031,16 @@ pub struct WorkUnitAutoIntegrationSource {
     pub kind: WorkUnitAutoIntegrationSourceKind,
     pub id: String,
     /// Exact row version: materialization plan version, quality-request
-    /// version, or rework round.
+    /// version, rework round, or range rework round.
     pub version: Option<i64>,
     pub digest: String,
     pub plan_artifact_id: Option<String>,
     pub plan_digest: Option<String>,
     pub authorization_binding_id: Option<String>,
+    /// Present only for a range correction. The receipt stores the same id,
+    /// version and digest, while the repository revalidates every binding
+    /// inside its admission transaction.
+    pub range_correction: Option<WorkUnitRangeCorrectionSource>,
 }
 
 /// The durable authority snapshot read immediately before automatic local

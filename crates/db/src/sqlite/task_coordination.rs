@@ -540,7 +540,14 @@ async fn create_task_coordination_request_write(
     input: CreateTaskCoordinationRequestInput,
     batch_binding: Option<ProjectPlanBatchRequestBinding>,
     feedback_set: Option<&[ExternalFeedbackSetEntry]>,
+    retry_binding: Option<&crate::ReviewFindingsRetryBinding>,
 ) -> Result<(TaskCoordinationRequest, Option<DomainEvent>)> {
+    if retry_binding.is_some() && (batch_binding.is_some() || feedback_set.is_some()) {
+        return Err(DbError::Check(
+            "a ReviewFindings retry cannot carry a Project batch binding or feedback set"
+                .to_owned(),
+        ));
+    }
     let mut tx = db.pool().begin_with("BEGIN IMMEDIATE").await?;
     if let Some(existing) = sqlx::query(
         "SELECT * FROM task_coordination_request
@@ -572,6 +579,37 @@ async fn create_task_coordination_request_write(
         .bind(&existing.id)
         .fetch_one(&mut *tx)
         .await?;
+        let existing_is_retry = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM task_coordination_request_retry
+                           WHERE retry_request_id=?)",
+        )
+        .bind(&existing.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        match retry_binding {
+            Some(binding) => {
+                let exact_retry: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM task_coordination_request_retry retry
+                        WHERE retry.retry_request_id=?
+                          AND retry.failed_request_id=?
+                          AND retry.task_id=?
+                          AND retry.authorization_version=?
+                    )",
+                )
+                .bind(&existing.id)
+                .bind(&binding.failed_request_id)
+                .bind(&input.task_id)
+                .bind(input.authorization_version)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !exact_retry || !existing_is_retry {
+                    return Err(DbError::IdempotencyConflict);
+                }
+            }
+            None if existing_is_retry => return Err(DbError::IdempotencyConflict),
+            None => {}
+        }
         match batch_binding.as_ref() {
             None if existing_is_batch_bound => return Err(DbError::ProjectPlanBatchInactive),
             Some(binding) => {
@@ -717,6 +755,10 @@ async fn create_task_coordination_request_write(
         }
     }
 
+    if let Some(binding) = retry_binding {
+        validate_and_insert_review_findings_retry(&mut tx, &input, binding).await?;
+    }
+
     let budget = sqlx::query(
         "UPDATE task_coordination SET turn_count=turn_count+1,updated_at=?
          WHERE task_id=? AND authorization_version=? AND mode=? AND requested_by=?
@@ -824,6 +866,233 @@ async fn create_task_coordination_request_write(
         .and_then(map_task_coordination_request)?;
     tx.commit().await?;
     Ok((request, Some(event)))
+}
+
+async fn validate_and_insert_review_findings_retry(
+    tx: &mut Transaction<'_, Sqlite>,
+    input: &CreateTaskCoordinationRequestInput,
+    binding: &crate::ReviewFindingsRetryBinding,
+) -> Result<()> {
+    if input.kind != crate::TaskCoordinationRequestKind::ReviewFindings
+        || input.resumes_request_id.is_some()
+        || input.source_subject_kind.is_some()
+        || input.source_subject_id.is_some()
+        || input.source_subject_digest.is_some()
+    {
+        return Err(DbError::Check(
+            "ReviewFindings retry must be a new review_findings request without a resume or subject source"
+                .to_owned(),
+        ));
+    }
+    if input.idempotency_key != format!("review-findings-retry:{}", binding.failed_request_id) {
+        return Err(DbError::Check(
+            "ReviewFindings retry idempotency key must name its failed request".to_owned(),
+        ));
+    }
+    let expected_dedupe = format!(
+        "review-findings-retry-request:{}",
+        binding.failed_request_id
+    );
+    if input.event.event_type != "task.coordination_requested"
+        || input.event.entity_type != "task_coordination_request"
+        || input.event.entity_id.as_str() != input.id.as_str()
+        || input.event.dedupe_key.as_deref() != Some(expected_dedupe.as_str())
+    {
+        return Err(DbError::Check(
+            "ReviewFindings retry event must be its exact new request event".to_owned(),
+        ));
+    }
+
+    type FailedReviewRequestRow = (
+        i64,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let failed: Option<FailedReviewRequestRow> = sqlx::query_as(
+        "SELECT version,state,kind,authorization_version,review_report_artifact_id,
+                review_report_digest,review_producer_execution_id,failure_code,failure_message
+         FROM task_coordination_request WHERE id=? AND task_id=?",
+    )
+    .bind(&binding.failed_request_id)
+    .bind(&input.task_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((
+        failed_version,
+        failed_state,
+        failed_kind,
+        failed_authorization_version,
+        failed_report_id,
+        failed_report_digest,
+        failed_producer_execution_id,
+        failed_code,
+        failed_message,
+    )) = failed
+    else {
+        return Err(DbError::NotFound);
+    };
+    if failed_version != binding.expected_failed_version {
+        return Err(DbError::VersionConflict);
+    }
+    if failed_state != "failed"
+        || failed_kind != "review_findings"
+        || failed_authorization_version != input.authorization_version
+        || failed_report_id.as_deref() != input.review_report_artifact_id.as_deref()
+        || failed_report_digest.as_deref() != input.review_report_digest.as_deref()
+        || failed_producer_execution_id.as_deref() != input.review_producer_execution_id.as_deref()
+    {
+        return Err(DbError::VersionConflict);
+    }
+    if failed_code.as_deref() != Some(crate::REVIEW_FINDINGS_SCHEMA3_PROMPT_FAILURE_CODE)
+        || !failed_message.as_deref().is_some_and(|message| {
+            crate::REVIEW_FINDINGS_SCHEMA3_PROMPT_FAILURE_MESSAGES.contains(&message)
+        })
+    {
+        return Err(DbError::Check(
+            "ReviewFindings retry is limited to the known range schema-3 prompt mismatch"
+                .to_owned(),
+        ));
+    }
+
+    let chained: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_coordination_request_retry
+                       WHERE retry_request_id=?)",
+    )
+    .bind(&binding.failed_request_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if chained {
+        return Err(DbError::Check(
+            "a ReviewFindings retry request cannot itself be retried".to_owned(),
+        ));
+    }
+    let already_retried: Option<String> = sqlx::query_scalar(
+        "SELECT retry_request_id FROM task_coordination_request_retry
+         WHERE failed_request_id=?",
+    )
+    .bind(&binding.failed_request_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if already_retried.is_some() {
+        return Err(DbError::IdempotencyConflict);
+    }
+    let source_retried: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM task_coordination_request_retry
+                       WHERE task_id=? AND authorization_version=?
+                         AND review_report_artifact_id=?)",
+    )
+    .bind(&input.task_id)
+    .bind(input.authorization_version)
+    .bind(
+        input
+            .review_report_artifact_id
+            .as_deref()
+            .unwrap_or_default(),
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if source_retried {
+        return Err(DbError::IdempotencyConflict);
+    }
+    let batch_bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM project_plan_batch_coordination_request
+                       WHERE request_id=?)",
+    )
+    .bind(&binding.failed_request_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if batch_bound {
+        return Err(DbError::ProjectPlanBatchInactive);
+    }
+    let source_current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM task_review_coordination_source_current source
+            WHERE source.report_id=? AND source.task_id=?
+              AND source.report_digest=? AND source.producer_execution_id=?
+              AND source.authorization_version=?
+        )",
+    )
+    .bind(
+        input
+            .review_report_artifact_id
+            .as_deref()
+            .unwrap_or_default(),
+    )
+    .bind(&input.task_id)
+    .bind(input.review_report_digest.as_deref().unwrap_or_default())
+    .bind(
+        input
+            .review_producer_execution_id
+            .as_deref()
+            .unwrap_or_default(),
+    )
+    .bind(input.authorization_version)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !source_current {
+        return Err(DbError::VersionConflict);
+    }
+    let authority_matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM task_coordination coordination
+            JOIN task task ON task.id=coordination.task_id AND task.deleted_at IS NULL
+            JOIN project_member caller ON caller.project_id=task.project_id
+              AND caller.user_id=coordination.requested_by
+              AND caller.role IN ('owner','admin','member')
+            JOIN task_coordination_request failed
+              ON failed.id=? AND failed.task_id=coordination.task_id
+            WHERE coordination.authorization_version=?
+              AND coordination.team_digest=
+                  json_extract(json_extract(failed.brief_json,'$.context'),'$.team_digest')
+              AND coordination.envelope_digest=
+                  json_extract(json_extract(failed.brief_json,'$.context'),'$.envelope_digest')
+        )",
+    )
+    .bind(&binding.failed_request_id)
+    .bind(input.authorization_version)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !authority_matches {
+        return Err(DbError::VersionConflict);
+    }
+
+    sqlx::query(
+        "INSERT INTO task_coordination_request_retry (
+            failed_request_id,retry_request_id,task_id,authorization_version,
+            review_report_artifact_id,review_report_digest,
+            review_producer_execution_id,failure_code,failure_message,created_at
+         ) VALUES (?,?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(&binding.failed_request_id)
+    .bind(&input.id)
+    .bind(&input.task_id)
+    .bind(input.authorization_version)
+    .bind(
+        input
+            .review_report_artifact_id
+            .as_deref()
+            .unwrap_or_default(),
+    )
+    .bind(input.review_report_digest.as_deref().unwrap_or_default())
+    .bind(
+        input
+            .review_producer_execution_id
+            .as_deref()
+            .unwrap_or_default(),
+    )
+    .bind(failed_code.as_deref().unwrap_or_default())
+    .bind(failed_message.as_deref().unwrap_or_default())
+    .bind(&input.created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(check_error)?;
+    Ok(())
 }
 
 async fn validate_project_batch_request_binding_in_tx(
@@ -1992,7 +2261,7 @@ impl TaskCoordinationRepo for SqliteDb {
         &self,
         input: CreateTaskCoordinationRequestInput,
     ) -> Result<(TaskCoordinationRequest, Option<DomainEvent>)> {
-        create_task_coordination_request_write(self, input, None, None).await
+        create_task_coordination_request_write(self, input, None, None, None).await
     }
 
     async fn create_project_plan_batch_coordination_request(
@@ -2000,7 +2269,7 @@ impl TaskCoordinationRepo for SqliteDb {
         input: CreateTaskCoordinationRequestInput,
         binding: ProjectPlanBatchRequestBinding,
     ) -> Result<(TaskCoordinationRequest, Option<DomainEvent>)> {
-        create_task_coordination_request_write(self, input, Some(binding), None).await
+        create_task_coordination_request_write(self, input, Some(binding), None, None).await
     }
 
     async fn create_external_feedback_coordination_request(
@@ -2014,7 +2283,54 @@ impl TaskCoordinationRepo for SqliteDb {
                 "only an external_feedback request carries a feedback set".to_owned(),
             ));
         }
-        create_task_coordination_request_write(self, input, binding, Some(&entries)).await
+        create_task_coordination_request_write(self, input, binding, Some(&entries), None).await
+    }
+
+    async fn create_review_findings_retry_request(
+        &self,
+        input: CreateTaskCoordinationRequestInput,
+        binding: crate::ReviewFindingsRetryBinding,
+    ) -> Result<(TaskCoordinationRequest, Option<DomainEvent>)> {
+        create_task_coordination_request_write(self, input, None, None, Some(&binding)).await
+    }
+
+    async fn get_review_findings_retry_by_failed_request(
+        &self,
+        failed_request_id: &str,
+    ) -> Result<Option<TaskCoordinationRequest>> {
+        sqlx::query(
+            "SELECT request.* FROM task_coordination_request request
+             JOIN task_coordination_request_retry retry
+               ON retry.retry_request_id = request.id
+             WHERE retry.failed_request_id = ?",
+        )
+        .bind(failed_request_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(map_task_coordination_request)
+        .transpose()
+    }
+
+    async fn get_review_findings_retry_by_source(
+        &self,
+        task_id: &str,
+        authorization_version: i64,
+        review_report_artifact_id: &str,
+    ) -> Result<Option<TaskCoordinationRequest>> {
+        sqlx::query(
+            "SELECT request.* FROM task_coordination_request request
+             JOIN task_coordination_request_retry retry
+               ON retry.retry_request_id = request.id
+             WHERE retry.task_id = ? AND retry.authorization_version = ?
+               AND retry.review_report_artifact_id = ?",
+        )
+        .bind(task_id)
+        .bind(authorization_version)
+        .bind(review_report_artifact_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(map_task_coordination_request)
+        .transpose()
     }
 
     async fn get_task_coordination_request(

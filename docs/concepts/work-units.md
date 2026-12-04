@@ -66,7 +66,7 @@ exact persisted result instead. A conflict or uncertain result does not undo
 successful repository rows. The WorkUnit response keeps all child results
 visible, and retrying the same Execution resumes only pending repositories with
 the same idempotency key. A deterministic automatic continuation can start the
-same operation only for the exact current plan/quality/rework source; its
+same operation only for the exact current plan/quality/rework/range-correction source; its
 receipt and parent row commit together, and a terminal conflict or failure
 remains under that same key.
 
@@ -332,3 +332,20 @@ Coordination materialization creates WorkUnits only after an exact approved
 `work_unit_plan`; the model never names WorkUnit IDs or grants executable scope.
 A coordination turn itself is not a WorkUnit and has no WorkspaceLease. The
 deterministic materialization receipt makes replay return the same WorkUnits.
+
+### Exact range corrections
+
+Range corrections are allocated WorkUnits linked to persisted review findings
+and their report. Their exact repository scope starts at the current integrated
+head. A running authorized Task prepares their workspaces, records technical
+completion through the normal Execution path, and continues the completed result
+into local integration. V191 records immutable report, triage, rework-round,
+finding, author-attribution, repository, base, and result-version provenance.
+The correction remains runnable while its failed checkpoint holds consumers.
+The independent corrected-range review and explicit finding resolutions determine
+when those consumers can proceed.
+
+When the finding links cannot establish one exact author provenance, automatic
+integration holds for explicit reconciliation. It never guesses an Actor from
+the Task or latest Execution. The explicit local integration operation remains
+available under its current authority and exact-result checks.

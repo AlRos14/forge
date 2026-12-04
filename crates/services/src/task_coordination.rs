@@ -47,6 +47,7 @@ use crate::{
 mod external_feedback;
 mod range_review;
 mod replan;
+mod review_retry;
 mod turn_outputs;
 mod validation_findings;
 
@@ -1804,6 +1805,16 @@ impl TaskCoordinationService {
         task_id: &str,
         review_report_artifact_id: &str,
     ) -> Result<Option<(TaskCoordinationRequest, bool)>> {
+        self.request_review_findings_for_report_inner(task_id, review_report_artifact_id, None)
+            .await
+    }
+
+    pub(super) async fn request_review_findings_for_report_inner(
+        &self,
+        task_id: &str,
+        review_report_artifact_id: &str,
+        retry: Option<db::ReviewFindingsRetryBinding>,
+    ) -> Result<Option<(TaskCoordinationRequest, bool)>> {
         if task_id.trim().is_empty() || review_report_artifact_id.trim().is_empty() {
             return Err(invalid_plan(
                 "review findings source identifiers must be nonempty",
@@ -1830,10 +1841,13 @@ impl TaskCoordinationService {
         else {
             return Ok(None);
         };
-        let idempotency_key = format!(
-            "review-findings:{}:{review_report_artifact_id}",
-            coordination.authorization_version
-        );
+        let idempotency_key = match retry.as_ref() {
+            Some(binding) => format!("review-findings-retry:{}", binding.failed_request_id),
+            None => format!(
+                "review-findings:{}:{review_report_artifact_id}",
+                coordination.authorization_version
+            ),
+        };
 
         // A request remains the receipt for this source after triage,
         // revocation, or a later review-line revision. Replay it before
@@ -1845,6 +1859,35 @@ impl TaskCoordinationService {
         )
         .await?
         {
+            if let Some(binding) = retry.as_ref() {
+                let ledger_match =
+                    TaskCoordinationRepo::get_review_findings_retry_by_failed_request(
+                        &*self.db,
+                        &binding.failed_request_id,
+                    )
+                    .await?
+                    .is_some_and(|retry_request| retry_request.id.as_str() == existing.id.as_str());
+                if !ledger_match {
+                    return Err(db::DbError::IdempotencyConflict.into());
+                }
+            } else if existing.state == TaskCoordinationRequestState::Failed {
+                if let Some(retry_request) =
+                    TaskCoordinationRepo::get_review_findings_retry_by_source(
+                        &*self.db,
+                        task_id,
+                        existing.authorization_version,
+                        review_report_artifact_id,
+                    )
+                    .await?
+                    .filter(|request| {
+                        request.review_report_digest.as_deref() == Some(report_digest.as_str())
+                            && request.review_producer_execution_id.as_deref()
+                                == Some(review_producer_execution_id.as_str())
+                    })
+                {
+                    return Ok(Some((retry_request, false)));
+                }
+            }
             if existing.kind != TaskCoordinationRequestKind::ReviewFindings
                 || existing.review_report_artifact_id.as_deref() != Some(review_report_artifact_id)
                 || existing.review_report_digest.as_deref() != Some(report_digest.as_str())
@@ -1910,6 +1953,11 @@ impl TaskCoordinationService {
                 &*self.db, task_id,
             )
             .await?;
+        if retry.is_some() && has_batch_authority {
+            // This bounded repair does not mint an unbound Project-batch
+            // successor. The failed request remains history.
+            return Ok(None);
+        }
         let batch_binding = if has_batch_authority {
             self.project_batch_binding_for_review_triage(
                 task_id,
@@ -1958,21 +2006,22 @@ impl TaskCoordinationService {
         brief.validate()?;
         let brief_json = canonical_json(&brief)?;
         let objective_digest = sha256_hex(brief_json.as_bytes());
-        let request_digest = sha256_hex(
-            canonical_json(&json!({
-                "kind": "review_findings",
-                "task_id": task.id,
-                "task_version": task.version,
-                "authorization_version": coordination.authorization_version,
-                "team_generation": coordination.team_generation,
-                "team_digest": coordination.team_digest,
-                "envelope_digest": coordination.envelope_digest,
-                "review_report_artifact_id": review_report_artifact_id,
-                "review_report_digest": report_digest,
-                "review_producer_execution_id": review_producer_execution_id,
-            }))?
-            .as_bytes(),
-        );
+        let mut request_digest_input = json!({
+            "kind": "review_findings",
+            "task_id": task.id,
+            "task_version": task.version,
+            "authorization_version": coordination.authorization_version,
+            "team_generation": coordination.team_generation,
+            "team_digest": coordination.team_digest,
+            "envelope_digest": coordination.envelope_digest,
+            "review_report_artifact_id": review_report_artifact_id,
+            "review_report_digest": report_digest,
+            "review_producer_execution_id": review_producer_execution_id,
+        });
+        if let Some(binding) = retry.as_ref() {
+            request_digest_input["retry_of_request_id"] = json!(binding.failed_request_id);
+        }
+        let request_digest = sha256_hex(canonical_json(&request_digest_input)?.as_bytes());
         let request_id = new_uuid_v4();
         let now = now_rfc3339();
         let mut event = self.event(
@@ -1994,10 +2043,16 @@ impl TaskCoordinationService {
             }),
             &now,
         );
-        event.dedupe_key = Some(format!(
-            "review-findings-request:{}:{review_report_artifact_id}",
-            coordination.authorization_version
-        ));
+        event.dedupe_key = Some(match retry.as_ref() {
+            Some(binding) => format!(
+                "review-findings-retry-request:{}",
+                binding.failed_request_id
+            ),
+            None => format!(
+                "review-findings-request:{}:{review_report_artifact_id}",
+                coordination.authorization_version
+            ),
+        });
         let create_input = db::CreateTaskCoordinationRequestInput {
             id: request_id,
             task_id: task.id.clone(),
@@ -2020,7 +2075,14 @@ impl TaskCoordinationService {
             created_at: now,
             event,
         };
-        let write = if let Some(binding) = batch_binding {
+        let write = if let Some(binding) = retry {
+            TaskCoordinationRepo::create_review_findings_retry_request(
+                &*self.db,
+                create_input,
+                binding,
+            )
+            .await?
+        } else if let Some(binding) = batch_binding {
             TaskCoordinationRepo::create_project_plan_batch_coordination_request(
                 &*self.db,
                 create_input,
@@ -2110,6 +2172,9 @@ impl TaskCoordinationService {
     /// retries do not charge another coordination turn and reauthorization can
     /// admit a new request only while the report remains the current source.
     pub async fn process_pending_review_findings_requests(&self, limit: i64) -> Result<usize> {
+        let retried = self
+            .process_failed_range_review_findings_retries(limit)
+            .await?;
         let rows = sqlx::query(
             "SELECT source.report_id,source.task_id
              FROM task_review_coordination_source_current source
@@ -2178,7 +2243,7 @@ impl TaskCoordinationService {
                 }
             }
         }
-        Ok(created)
+        Ok(created + retried)
     }
 
     /// Resolves the exact producer Execution for a quality source Artifact into
@@ -4419,16 +4484,45 @@ impl TaskCoordinationService {
                     .await?
                     .is_some_and(|policy| policy.policy.coordinator_may_request)
                     && action_is_allowed("request_range_review");
-            if context.get("kind").and_then(Value::as_str) == Some("commit_range") {
-                let policy = db::ReviewPolicyRepo::get_current_task_review_policy(
-                    &*self.db,
-                    &request.task_id,
-                )
-                .await?;
-                let range_request_enabled = policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.policy.coordinator_may_request)
-                    && action_is_allowed("request_range_review");
+            // The persisted ledger is the authority for the report subject. The
+            // runtime context nests the exact report context under
+            // `review_findings`, so a root-level `kind` check would silently send
+            // a range report through the result-review schema.
+            let range_report: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM review_range_report
+                 WHERE report_artifact_id=? AND task_id=?)",
+            )
+            .bind(report_id)
+            .bind(&request.task_id)
+            .fetch_one(self.db.pool())
+            .await?;
+            let exact_range_context = if range_report {
+                let exact = context
+                    .get("review_findings")
+                    .filter(|value| {
+                        value.get("kind").and_then(Value::as_str) == Some("commit_range")
+                    })
+                    .or_else(|| {
+                        (context.get("kind").and_then(Value::as_str) == Some("commit_range"))
+                            .then_some(context)
+                    })
+                    .ok_or_else(|| {
+                        invalid_plan(
+                            "range ReviewFindings context is missing its exact commit-range subject",
+                        )
+                    })?;
+                if exact.get("report_artifact_id").and_then(Value::as_str) != Some(report_id)
+                    || exact.get("report_digest").and_then(Value::as_str) != Some(report_digest)
+                {
+                    return Err(invalid_plan(
+                        "range ReviewFindings context does not match its exact report",
+                    ));
+                }
+                Some(exact)
+            } else {
+                None
+            };
+            if let Some(exact_range_context) = exact_range_context {
                 let output_kinds = match (range_request_enabled, propose_replan_enabled) {
                     (true, true) => "request_range_review and propose_replan",
                     (true, false) => "request_range_review",
@@ -4442,7 +4536,7 @@ Return exactly one JSON object matching:
 Every P0/P1 finding in context needs exactly one correct, recheck, or human disposition. P2/P3 may also use defer. Omit P2/P3 entries you do not need to triage. A correct decision requires bounded actionable instructions; Forge groups corrections by the WorkUnit author of the attributed lines and starts them from the current integrated HEAD. Recheck asks Forge to schedule the same range again. Human identifies the concrete decision needed. Do not include micro_fix.
 The outputs array may contain up to 4 entries and may use {output_kinds}; request_range_review uses only an exact writable repo_id and a 1..1024 byte reason, with no commit or reviewer. {outputs_gate}
 Exact report: {report_id} ({report_digest})
-Range, finding locations, attribution and current repo coverage: {context}"#,
+Exact range context (nested at `review_findings`): {context}"#,
                     request_id = serde_json::to_string(&request.id).unwrap(),
                     task_id = serde_json::to_string(&request.task_id).unwrap(),
                     authorization_version = request.authorization_version,
@@ -4454,7 +4548,8 @@ Range, finding locations, attribution and current repo coverage: {context}"#,
                     } else {
                         "Keep outputs empty because no output is preauthorized by this TaskRole and review policy."
                     },
-                    context = serde_json::to_string(context).unwrap_or_else(|_| "{}".to_owned()),
+                    context = serde_json::to_string(exact_range_context)
+                        .unwrap_or_else(|_| "{}".to_owned()),
                 ));
             }
             let micro_fix_instruction = if micro_fix_enabled {

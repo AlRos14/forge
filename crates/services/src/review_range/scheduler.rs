@@ -568,7 +568,9 @@ impl ReviewScheduler {
                 state: ReviewCheckpointState::Queued,
                 reasons: vec![ReviewCheckpointReason::Recheck],
                 attempt,
-                base_commit: Some(range.base_commit),
+                // A queued checkpoint cannot carry a base or range. Admission
+                // re-derives both from coverage and the exact correction.
+                base_commit: None,
                 head_commit: range.head_commit,
                 range_id: None,
                 policy_revision: policy.revision,
@@ -627,6 +629,186 @@ impl ReviewScheduler {
         .bind(work_unit_id)
         .bind(repo_id)
         .fetch_one(self.db.pool())
+        .await?)
+    }
+
+    /// A correction review must cover the Task's review base, not only the
+    /// failed boundary's delta. The initial request_changes range advanced the
+    /// coverage frontier but did not pass, so a delta-only correction range
+    /// could never satisfy the plan barrier.
+    async fn correction_review_base(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        head: &str,
+    ) -> Result<Option<String>> {
+        let is_correction: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM review_correction_link link
+                 JOIN work_unit_repository_integration integration
+                   ON integration.task_id = link.task_id
+                  AND integration.repo_id = link.repo_id
+                  AND integration.work_unit_id = link.correction_work_unit_id
+                 WHERE link.task_id = ? AND link.repo_id = ?
+                   AND integration.outcome IN ('success', 'unchanged')
+                   AND integration.target_after_sha IS NOT NULL
+                   AND (
+                       integration.target_after_sha = ?
+                       OR EXISTS (
+                           SELECT 1
+                           FROM work_unit_integration_reachable reachable
+                           WHERE reachable.task_id = integration.task_id
+                             AND reachable.repo_id = integration.repo_id
+                             AND reachable.start_commit = integration.target_after_sha
+                             AND reachable.head_commit = ?
+                       )
+                   )
+             )",
+        )
+        .bind(task_id)
+        .bind(repo_id)
+        .bind(head)
+        .bind(head)
+        .fetch_one(self.db.pool())
+        .await?;
+        if !is_correction {
+            return Ok(None);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT base_commit FROM task_review_base
+             WHERE task_id = ? AND repo_id = ?
+             ORDER BY revision DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(repo_id)
+        .fetch_optional(self.db.pool())
+        .await?)
+    }
+
+    /// A typed recheck retains its exact frozen parent range. The deterministic
+    /// recheck id locates the parent; durable subject checks supply authority.
+    /// Human retries at a newer head retain the normal coverage-derived path.
+    async fn recheck_review_base(&self, checkpoint: &ReviewCheckpoint) -> Result<Option<String>> {
+        if let Some((parent_id, attempt)) = checkpoint
+            .id
+            .strip_prefix("review-recheck:")
+            .and_then(|value| value.rsplit_once(':'))
+        {
+            let parent = self
+                .db
+                .get_review_checkpoint(parent_id)
+                .await?
+                .filter(|parent| {
+                    parent.task_id == checkpoint.task_id
+                        && parent.repo_id == checkpoint.repo_id
+                        && parent.head_commit == checkpoint.head_commit
+                        && parent.attempt < checkpoint.attempt
+                        && attempt.parse::<i64>().ok() == Some(checkpoint.attempt)
+                })
+                .ok_or_else(|| {
+                    coordination(
+                        "review.report.subject_mismatch",
+                        "recheck parent differs from its frozen subject",
+                    )
+                })?;
+            let range_id = parent.range_id.as_deref().ok_or_else(|| {
+                coordination(
+                    "review.report.subject_mismatch",
+                    "recheck parent has no frozen range",
+                )
+            })?;
+            let range = self
+                .db
+                .get_review_range(range_id)
+                .await?
+                .filter(|range| {
+                    range.task_id == checkpoint.task_id
+                        && range.repo_id == checkpoint.repo_id
+                        && range.head_commit == checkpoint.head_commit
+                })
+                .ok_or_else(|| {
+                    coordination(
+                        "review.report.subject_mismatch",
+                        "recheck frozen range is unavailable",
+                    )
+                })?;
+            return Ok(Some(range.base_commit));
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(checkpoint.base_commit, range_row.base_commit)
+             FROM review_checkpoint checkpoint
+             LEFT JOIN review_range range_row ON range_row.id = checkpoint.range_id
+             WHERE checkpoint.task_id = ? AND checkpoint.repo_id = ?
+               AND checkpoint.head_commit = ?
+               AND checkpoint.state != 'queued'
+               AND COALESCE(checkpoint.base_commit, range_row.base_commit) IS NOT NULL
+             ORDER BY checkpoint.attempt DESC, checkpoint.created_at DESC, checkpoint.id DESC
+             LIMIT 1",
+        )
+        .bind(&checkpoint.task_id)
+        .bind(&checkpoint.repo_id)
+        .bind(&checkpoint.head_commit)
+        .fetch_optional(self.db.pool())
+        .await?)
+    }
+
+    /// A correction created from the failed review of a plan boundary is the
+    /// next exact boundary head. Planned boundary ids keep naming the original
+    /// WorkUnit, so the scheduler must follow the persisted correction links
+    /// rather than review the failed head again. Repeated failure and rework
+    /// chains are followed to their exact latest integrated correction; a
+    /// single link is not enough once a correction is reviewed again.
+    async fn corrected_boundary_head(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        boundary_head: &str,
+    ) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "WITH RECURSIVE correction_chain(
+                 head_commit, depth, integration_started_at, integration_id
+             ) AS (
+                 SELECT ?, 0, '', ''
+                 UNION
+                 SELECT latest.target_after_sha, chain.depth + 1,
+                        latest.started_at, latest.id
+                 FROM correction_chain chain
+                 JOIN review_range reviewed_range
+                   ON reviewed_range.task_id = ?
+                  AND reviewed_range.repo_id = ?
+                  AND reviewed_range.head_commit = chain.head_commit
+                 JOIN review_range_report report
+                   ON report.range_id = reviewed_range.id
+                  AND report.task_id = reviewed_range.task_id
+                  AND report.repo_id = reviewed_range.repo_id
+                 JOIN review_correction_link link
+                   ON link.report_artifact_id = report.report_artifact_id
+                  AND link.task_id = report.task_id
+                  AND link.repo_id = report.repo_id
+                 JOIN work_unit_repository_integration latest
+                   ON latest.id = (
+                       SELECT candidate.id
+                       FROM work_unit_repository_integration candidate
+                       WHERE candidate.task_id = link.task_id
+                         AND candidate.repo_id = link.repo_id
+                         AND candidate.work_unit_id = link.correction_work_unit_id
+                         AND candidate.outcome IN ('success', 'unchanged')
+                         AND candidate.target_after_sha IS NOT NULL
+                       ORDER BY candidate.started_at DESC, candidate.id DESC
+                       LIMIT 1
+                   )
+                 WHERE chain.depth < 64
+             )
+             SELECT head_commit
+             FROM correction_chain
+             ORDER BY depth DESC, integration_started_at DESC, integration_id DESC
+             LIMIT 1",
+        )
+        .bind(boundary_head)
+        .bind(task_id)
+        .bind(repo_id)
+        .fetch_optional(self.db.pool())
         .await?)
     }
 
@@ -712,6 +894,12 @@ impl ReviewScheduler {
                 }
                 if relevant_units > 0 && all_integrated {
                     if let Some((_, _, mut head)) = head {
+                        if let Some(corrected) = self
+                            .corrected_boundary_head(task_id, repo_id, &head)
+                            .await?
+                        {
+                            head = corrected;
+                        }
                         // A ready consumer is prepared from the current
                         // integrated repository. Independent later commits
                         // cannot leave it waiting for coverage the scheduler
@@ -1110,7 +1298,7 @@ impl ReviewScheduler {
         // Re-read after inserting the queued checkpoint: its coverage trigger
         // has advanced the revision used by activation's CAS.
         let rows_after_queue = self.db.load_review_coverage_rows(task_id, repo_id).await?;
-        let base_commit = checkpoint
+        let mut base_commit = checkpoint
             .base_commit
             .clone()
             .or_else(|| {
@@ -1121,6 +1309,18 @@ impl ReviewScheduler {
                     .map(str::to_owned)
             })
             .ok_or_else(|| coordination(BASE_UNKNOWN, "the Task review base is unknown"))?;
+        let recheck_base = if reason == ReviewCheckpointReason::Recheck {
+            self.recheck_review_base(&checkpoint).await?
+        } else {
+            None
+        };
+        if let Some(recheck_base) = recheck_base {
+            base_commit = recheck_base;
+        } else if let Some(correction_base) =
+            self.correction_review_base(task_id, repo_id, head).await?
+        {
+            base_commit = correction_base;
+        }
         let repo = RepoRepo::get_by_id(&*self.db, repo_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("repo", repo_id.to_owned()))?;
