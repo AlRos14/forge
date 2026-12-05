@@ -689,9 +689,10 @@ impl CodexAdapter {
                 "You have uncommitted changes in the worktree. \
                  Please stage and commit them with a descriptive message before stopping.\n{status_lines}"
             );
-            if let Ok(handle) = client.turn_start(thread_id.clone(), reminder).await {
+            let followup = async {
+                let handle = client.turn_start(thread_id.clone(), reminder).await?;
                 let (_, empty_rx) = mpsc::channel(1);
-                if let Ok(followup) = client
+                client
                     .run_until_turn_complete(
                         &thread_id,
                         handle.turn_id.as_deref(),
@@ -700,7 +701,10 @@ impl CodexAdapter {
                         ctx.heartbeat_interval_seconds,
                     )
                     .await
-                {
+            }
+            .await;
+            match followup {
+                Ok(followup) => {
                     outcome = followup.outcome.unwrap_or(outcome);
                     // Classification belongs to the final turn, including
                     // an ordinary failure after a recovered main turn.
@@ -712,6 +716,16 @@ impl CodexAdapter {
                     usage = merge_usage(usage, followup.usage);
                     if followup.account_usage.is_some() {
                         account_usage = followup.account_usage;
+                    }
+                }
+                Err(followup_error) => {
+                    if let Some(error) = followup_quota_error(
+                        followup_error,
+                        usage.clone(),
+                        account_usage.as_ref(),
+                        &config,
+                    ) {
+                        return Err(error);
                     }
                 }
             }
@@ -921,6 +935,25 @@ pub(crate) fn codex_quota_signal(raw: &Value) -> Option<CodexQuotaSignal> {
             .filter(|delay| !delay.is_zero())
             .max(),
     })
+}
+
+// A quota rejection before the reminder turn starts is still an availability
+// failure, and must retain the actual usage from the completed main turn.
+fn followup_quota_error(
+    error: ExecutorError,
+    main_usage: Option<executors::TokenUsage>,
+    account_usage: Option<&Value>,
+    config: &CodexConfig,
+) -> Option<ExecutorError> {
+    let ExecutorError::UsageExhausted { retry_after, usage } = error else {
+        return None;
+    };
+    Some(usage_exhausted_error(
+        &CodexQuotaSignal { retry_after },
+        account_usage,
+        merge_usage(main_usage, usage),
+        config,
+    ))
 }
 
 fn usage_exhausted_error(
@@ -1543,6 +1576,62 @@ mod tests {
         assert_eq!(
             codex_event_error_message(&raw).as_deref(),
             Some(CODEX_SYSTEM_ERROR_FALLBACK)
+        );
+    }
+
+    #[test]
+    fn followup_quota_rejection_retains_main_turn_usage() {
+        for followup_usage in [
+            None,
+            Some(executors::TokenUsage {
+                input_tokens: 5,
+                output_tokens: 2,
+                ..Default::default()
+            }),
+        ] {
+            let extra_input = followup_usage
+                .as_ref()
+                .map_or(0, |usage| usage.input_tokens);
+            let extra_output = followup_usage
+                .as_ref()
+                .map_or(0, |usage| usage.output_tokens);
+            let error = followup_quota_error(
+                ExecutorError::UsageExhausted {
+                    retry_after: Some(Duration::from_secs(60)),
+                    usage: followup_usage,
+                },
+                Some(executors::TokenUsage {
+                    input_tokens: 120,
+                    output_tokens: 7,
+                    ..Default::default()
+                }),
+                None,
+                &CodexConfig {
+                    model: Some("test-model".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("quota rejection must not become a completed main turn");
+            let ExecutorError::UsageExhausted {
+                retry_after,
+                usage: Some(usage),
+            } = error
+            else {
+                panic!("expected quota with accumulated usage");
+            };
+            assert_eq!(retry_after, Some(Duration::from_secs(60)));
+            assert_eq!(usage.input_tokens, 120 + extra_input);
+            assert_eq!(usage.output_tokens, 7 + extra_output);
+            assert_eq!(usage.model.as_deref(), Some("test-model"));
+        }
+        assert!(
+            followup_quota_error(
+                ExecutorError::Other("ordinary reminder error".to_owned()),
+                None,
+                None,
+                &CodexConfig::default(),
+            )
+            .is_none()
         );
     }
 

@@ -9738,7 +9738,7 @@ mod rt_policy_tests {
         );
         assert_eq!(
             bounded.as_deref(),
-            Some("2026-11-17T12:15:00Z"),
+            Some("2026-11-17T12:15:00+00:00"),
             "missing deadlines park for a bounded 15 minutes"
         );
     }

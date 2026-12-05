@@ -153,7 +153,8 @@ scope, an uncertain provider start, and unrelated Task blocks remain fenced.
 
 A typed availability failure does not consume the ordinary cognitive-failure
 retry budget. Its failed technical Execution and actual token usage remain
-recorded. Orchestrator wakes wait durably until their availability deadline
+recorded. A quota rejection when starting a commit reminder retains the main
+turn's actual usage. Orchestrator wakes wait durably until their availability deadline
 rather than immediately spending ordinary failure retries. Existing attempts
 and admitted coordination turns are never refunded or reset; each renewed
 coordinator admission still obeys the current turn budget.
