@@ -65,6 +65,13 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Treat Codex native quota errors as typed executor unavailability, preserving
+  partial token usage and bounded retry deadlines without classifying assistant
+  prose as a quota signal. Availability waits no longer consume ordinary
+  cognitive-failure retries; same-Agent work can wait and retry without a
+  cross-Agent fallback grant, and orchestrator wakes park until availability.
+  Existing authority checks, historical attempt counts and coordination limits
+  remain in force; no budget is reset, refunded or automatically enlarged.
 - Expose current server-validated hold uses through
   `review_triage[].retained_hold_finding_ids`; clients no longer infer current
   hold applicability from historical Human answers.

@@ -45,6 +45,10 @@ const WAKE_LEASE_SECONDS: i64 = 60;
 const FALLBACK_POLL: StdDuration = StdDuration::from_secs(5);
 const REVIEW_RECOVERY_INTERVAL: StdDuration = StdDuration::from_secs(30);
 const RETRY_DELAY: Duration = Duration::seconds(15);
+// A typed executor-unavailable failure without a usable provider retry_at
+// still parks instead of spinning. The bound is a scheduling delay, not a
+// retry budget; no counter is reset or refunded.
+const AVAILABILITY_RETRY_DELAY: Duration = Duration::minutes(15);
 const MAX_AUTOMATIC_ATTEMPTS: i64 = 3;
 const MAX_CONTEXT_ROWS: i64 = 30;
 const MAX_CONTEXT_BYTES: usize = 512 * 1024;
@@ -3129,6 +3133,12 @@ impl OrchestratorRuntime {
             return Ok(true);
         };
         let now = now_rfc3339();
+        let availability_wake_at =
+            if event.event_type == "execution.failed" && wake.causation_depth < 16 {
+                executor_availability_wake_at(&execution, &now)
+            } else {
+                None
+            };
         if event.event_type == "execution.completed" {
             let mut allowed_outputs: Option<Vec<CoordinatorOutputKind>> = None;
             if let Some(request) = coordination_request
@@ -3304,6 +3314,42 @@ impl OrchestratorRuntime {
                     available_at: None,
                     current_attempt: None,
                     last_error: None,
+                    updated_at: now,
+                },
+            )
+            .await?;
+        } else if let Some(available_at) = availability_wake_at {
+            // Typed executor unavailability is not a cognitive failure. Park
+            // this exact leased/running wake until the provider's persisted
+            // deadline instead of consuming the ordinary failure retry path
+            // or failing at MAX_AUTOMATIC_ATTEMPTS. attempt_count is retained:
+            // every due renewal is a normal admission charged against the
+            // existing historical count. No Execution starts while parked.
+            let reason = "orchestrator Execution is waiting for executor availability";
+            OrchestratorWakeRepo::transition_orchestrator_wake_execution(
+                &*self.db,
+                db::TransitionOrchestratorWakeExecution {
+                    wake_id: wake.id.clone(),
+                    attempt_number: attempt.attempt_number,
+                    execution_id: execution.id.clone(),
+                    lease_owner: None,
+                    expected_state: Some(attempt.state.clone()),
+                    state: "failed".to_owned(),
+                    last_error: Some(Some(reason.to_owned())),
+                    updated_at: now.clone(),
+                },
+            )
+            .await?;
+            OrchestratorWakeRepo::transition_orchestrator_wake(
+                &*self.db,
+                db::TransitionOrchestratorWake {
+                    id: wake.id,
+                    expected_state: Some(expected_running_state),
+                    lease_owner: None,
+                    state: OrchestratorWakeState::Pending,
+                    available_at: Some(available_at),
+                    current_attempt: Some(None),
+                    last_error: Some(Some(reason.to_owned())),
                     updated_at: now,
                 },
             )
@@ -4542,6 +4588,92 @@ fn recent_page(limit: i64) -> PageRequest {
         include_total: false,
         sort_by: SortBy::CreatedAt,
         sort_order: SortOrder::Desc,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecutorAvailabilityHint {
+    NotApplicable,
+    MissingRetryAt,
+    InvalidRetryAt,
+    RetryAt(DateTime<Utc>),
+}
+
+/// Reads only the authoritative persisted routing snapshot. Assistant text,
+/// Execution.error, and event payload strings never classify availability.
+fn executor_availability_hint(execution: &db::Execution) -> ExecutorAvailabilityHint {
+    executor_availability_hint_from_snapshot(
+        &execution.status,
+        execution.executor_config_snapshot_json.as_deref(),
+    )
+}
+
+fn executor_availability_hint_from_snapshot(
+    status: &ExecutionStatus,
+    snapshot: Option<&str>,
+) -> ExecutorAvailabilityHint {
+    if status != &ExecutionStatus::Failed {
+        return ExecutorAvailabilityHint::NotApplicable;
+    }
+    let Some(snapshot) = snapshot.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else {
+        return ExecutorAvailabilityHint::NotApplicable;
+    };
+    let Some(routing) = snapshot.get(executors::ROUTING_SNAPSHOT_KEY) else {
+        return ExecutorAvailabilityHint::NotApplicable;
+    };
+    if routing
+        .pointer("/disposition/failure_class")
+        .and_then(Value::as_str)
+        != Some("executor_unavailable")
+    {
+        return ExecutorAvailabilityHint::NotApplicable;
+    }
+    match routing.pointer("/disposition/retry_at") {
+        None | Some(Value::Null) => ExecutorAvailabilityHint::MissingRetryAt,
+        Some(Value::String(retry_at)) => match DateTime::parse_from_rfc3339(retry_at) {
+            Ok(retry_at) => ExecutorAvailabilityHint::RetryAt(retry_at.with_timezone(&Utc)),
+            Err(_) => ExecutorAvailabilityHint::InvalidRetryAt,
+        },
+        Some(_) => ExecutorAvailabilityHint::InvalidRetryAt,
+    }
+}
+
+/// Returns the exact durable `available_at` for an availability wake. Valid
+/// future deadlines are preserved; a due deadline becomes available now. A
+/// missing or malformed deadline uses one bounded 15-minute park so it cannot
+/// hot-loop. `None` means this is not a typed availability failure.
+fn executor_availability_wake_at(execution: &db::Execution, now: &str) -> Option<String> {
+    availability_wake_at(executor_availability_hint(execution), now)
+}
+
+#[cfg(test)]
+fn executor_availability_wake_at_from_snapshot(
+    status: &ExecutionStatus,
+    snapshot: Option<&str>,
+    now: &str,
+) -> Option<String> {
+    availability_wake_at(
+        executor_availability_hint_from_snapshot(status, snapshot),
+        now,
+    )
+}
+
+fn availability_wake_at(hint: ExecutorAvailabilityHint, now: &str) -> Option<String> {
+    match hint {
+        ExecutorAvailabilityHint::NotApplicable => None,
+        ExecutorAvailabilityHint::RetryAt(retry_at) => {
+            let now_time = DateTime::parse_from_rfc3339(now)
+                .ok()
+                .map(|value| value.with_timezone(&Utc));
+            if now_time.is_some_and(|now_time| retry_at > now_time) {
+                Some(retry_at.to_rfc3339())
+            } else {
+                Some(now.to_owned())
+            }
+        }
+        ExecutorAvailabilityHint::MissingRetryAt | ExecutorAvailabilityHint::InvalidRetryAt => {
+            Some(add_duration(now, AVAILABILITY_RETRY_DELAY))
+        }
     }
 }
 
@@ -9511,5 +9643,103 @@ mod rt_policy_tests {
         assert!(is_typed_triage_kind(
             db::TaskCoordinationRequestKind::ExternalFeedback
         ));
+    }
+
+    #[test]
+    fn rt_executor_availability_uses_only_the_typed_persisted_route() {
+        let retry_at = "2026-11-17T12:00:00Z";
+        let snapshot = json!({
+            "routing": {
+                "disposition": {
+                    "failure_class": "executor_unavailable",
+                    "retry_at": retry_at
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Failed, Some(&snapshot)),
+            ExecutorAvailabilityHint::RetryAt(
+                DateTime::parse_from_rfc3339(retry_at)
+                    .expect("retry_at parses")
+                    .with_timezone(&Utc)
+            )
+        );
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Completed, Some(&snapshot)),
+            ExecutorAvailabilityHint::NotApplicable,
+            "only a failed Execution can park for availability"
+        );
+
+        let missing = json!({
+            "routing": {
+                "disposition": {
+                    "failure_class": "executor_unavailable",
+                    "retry_at": null
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Failed, Some(&missing)),
+            ExecutorAvailabilityHint::MissingRetryAt
+        );
+
+        let invalid = json!({
+            "routing": {
+                "disposition": {
+                    "failure_class": "executor_unavailable",
+                    "retry_at": "soon"
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Failed, Some(&invalid)),
+            ExecutorAvailabilityHint::InvalidRetryAt
+        );
+
+        let ordinary = json!({
+            "routing": {
+                "disposition": {
+                    "failure_class": "executor_failed",
+                    "retry_at": retry_at
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Failed, Some(&ordinary)),
+            ExecutorAvailabilityHint::NotApplicable,
+            "assistant/error text never substitutes for the typed snapshot"
+        );
+
+        let now = "2026-11-17T12:00:00Z";
+        let future = executor_availability_wake_at_from_snapshot(
+            &ExecutionStatus::Failed,
+            Some(&snapshot),
+            now,
+        );
+        assert_eq!(future.as_deref(), Some(retry_at));
+        let due = executor_availability_wake_at_from_snapshot(
+            &ExecutionStatus::Failed,
+            Some(&snapshot),
+            "2026-11-17T12:01:00Z",
+        );
+        assert_eq!(
+            due.as_deref(),
+            Some("2026-11-17T12:01:00Z"),
+            "a due typed deadline becomes available now"
+        );
+        let bounded = executor_availability_wake_at_from_snapshot(
+            &ExecutionStatus::Failed,
+            Some(&missing),
+            now,
+        );
+        assert_eq!(
+            bounded.as_deref(),
+            Some("2026-11-17T12:15:00Z"),
+            "missing deadlines park for a bounded 15 minutes"
+        );
     }
 }
