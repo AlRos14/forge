@@ -22,6 +22,7 @@ export const qk = {
   reviewPolicy: (taskId: string) => ['tasks', taskId, 'review-policy'] as const,
   reviewCoverage: (taskId: string) => ['tasks', taskId, 'review-coverage'] as const,
   reviewCheckpoints: (taskId: string) => ['tasks', taskId, 'review-checkpoints'] as const,
+  reviewFindings: (taskId: string) => ['tasks', taskId, 'review-findings'] as const,
   workUnitArtifactPackage: (workUnitId: string) =>
     ['work-units', workUnitId, 'artifact-package'] as const,
   reviewExecutions: (taskId: string) => ['tasks', taskId, 'review-executions'] as const,

@@ -5914,6 +5914,132 @@ pub struct ReviewCorrectionLink {
     pub created_at: String,
 }
 
+/// Immutable provenance of one Human `keep_open` answer over one exact
+/// immutable finding. A hold is only a hold-open disposition; it is never a
+/// waiver, resolution, correction or permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFindingHold {
+    pub id: String,
+    pub task_id: String,
+    pub repo_id: String,
+    pub finding_id: String,
+    pub finding_digest: String,
+    pub decision_id: String,
+    pub decision_version: i64,
+    pub source_request_id: String,
+    pub source_report_artifact_id: String,
+    pub source_report_digest: String,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub review_policy_revision: Option<i64>,
+    pub review_policy_digest: Option<String>,
+    pub answered_by_user_id: String,
+    pub answered_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateReviewFindingHold {
+    pub id: String,
+    pub task_id: String,
+    pub repo_id: String,
+    pub finding_id: String,
+    pub finding_digest: String,
+    pub decision_id: String,
+    pub decision_version: i64,
+    pub source_request_id: String,
+    pub source_report_artifact_id: String,
+    pub source_report_digest: String,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub review_policy_revision: Option<i64>,
+    pub review_policy_digest: Option<String>,
+    pub answered_by_user_id: String,
+    pub answered_at: String,
+    pub created_at: String,
+}
+
+/// Immutable link from one exact range triage request/report/finding to the
+/// prior `keep_open` hold it reused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFindingHoldUse {
+    pub id: String,
+    pub hold_id: String,
+    pub task_id: String,
+    pub request_id: String,
+    pub report_artifact_id: String,
+    pub execution_id: String,
+    pub authorization_version: i64,
+    pub finding_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateReviewFindingHoldUse {
+    pub id: String,
+    pub hold_id: String,
+    pub task_id: String,
+    pub request_id: String,
+    pub report_artifact_id: String,
+    pub execution_id: String,
+    pub authorization_version: i64,
+    pub finding_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewCorrectionBatchSource {
+    HumanDecisionCorrect,
+    RecoveryTriage,
+}
+
+enum_strings!(ReviewCorrectionBatchSource {
+    HumanDecisionCorrect => "human_decision_correct",
+    RecoveryTriage => "recovery_triage",
+});
+
+/// Immutable receipt for a bounded correction batch appended to a report whose
+/// single `review_rework_round` row already exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCorrectionBatch {
+    pub id: String,
+    pub task_id: String,
+    pub report_artifact_id: String,
+    pub request_id: String,
+    pub round: i64,
+    pub triage_execution_id: String,
+    pub triage_authorization_version: i64,
+    pub triage_decision_digest: String,
+    pub source_kind: ReviewCorrectionBatchSource,
+    pub source_id: String,
+    pub finding_ids: Vec<String>,
+    pub work_unit_ids: Vec<String>,
+    pub idempotency_key: String,
+    pub created_by: ActorRef,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateReviewCorrectionBatch {
+    pub id: String,
+    pub task_id: String,
+    pub report_artifact_id: String,
+    pub request_id: String,
+    pub round: i64,
+    pub triage_execution_id: String,
+    pub triage_authorization_version: i64,
+    pub triage_decision_digest: String,
+    pub source_kind: ReviewCorrectionBatchSource,
+    pub source_id: String,
+    pub finding_ids: Vec<String>,
+    pub work_unit_ids: Vec<String>,
+    pub idempotency_key: String,
+    pub created_by: ActorRef,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskReviewCoverageState {
     pub task_id: String,

@@ -1,6 +1,7 @@
 use super::*;
 use db::{
-    AddWorkUnitDependency, ApplyReviewCorrections, CreateWorkUnit, ReviewCheckpointRepo,
+    AddWorkUnitDependency, ApplyReviewCorrectionBatch, ApplyReviewCorrections,
+    CreateReviewCorrectionBatch, CreateWorkUnit, ReviewCheckpointRepo, ReviewCorrectionBatchSource,
     ReviewCorrectionLink, ReviewLedgerRepo, ReviewRangeReportRepo, ReviewReworkRound,
     RoleMembershipRepo, RoleMembershipStatus, WorkUnitRepositoryIntegrationOutcome,
 };
@@ -21,7 +22,7 @@ impl TaskReworkService {
         source: CollaborationActorSource,
         input: RequestReworkInput,
     ) -> Result<RangeReworkResult> {
-        self.request_manual_range_rework_for_findings(source, input, None)
+        self.request_manual_range_rework_for_findings(source, input, None, None)
             .await
     }
 
@@ -30,6 +31,7 @@ impl TaskReworkService {
         source: CollaborationActorSource,
         input: RequestReworkInput,
         requested_finding_ids: Option<BTreeSet<String>>,
+        batch_source: Option<(ReviewCorrectionBatchSource, String)>,
     ) -> Result<RangeReworkResult> {
         if !matches!(&source, CollaborationActorSource::Human(_)) {
             return Err(ServiceError::invalid_operation(
@@ -122,33 +124,110 @@ impl TaskReworkService {
         .bind(&report.report_artifact_id)
         .fetch_optional(self.db.pool())
         .await?;
-        if let Some((_round, idempotency_key)) = existing {
-            if idempotency_key != input.idempotency_key {
+        let has_existing_round = existing.is_some();
+        if let Some((_round, round_key)) = existing.as_ref() {
+            if round_key == &input.idempotency_key {
+                if let Some(requested) = requested_finding_ids.as_ref() {
+                    let ids: Vec<String> = sqlx::query_scalar(
+                        "SELECT DISTINCT finding_id FROM review_correction_link
+                         WHERE task_id = ? AND report_artifact_id = ? ORDER BY finding_id",
+                    )
+                    .bind(&task.id)
+                    .bind(&report.report_artifact_id)
+                    .fetch_all(self.db.pool())
+                    .await?;
+                    if requested != &ids.into_iter().collect::<BTreeSet<_>>() {
+                        return Err(DbError::IdempotencyConflict.into());
+                    }
+                }
+                let same_actor: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM review_rework_round
+                     WHERE task_id = ? AND report_artifact_id = ?
+                       AND created_by_kind = 'human' AND created_by_id = ?)",
+                )
+                .bind(&task.id)
+                .bind(&report.report_artifact_id)
+                .bind(actor.id())
+                .fetch_one(self.db.pool())
+                .await?;
+                if !same_actor {
+                    return Err(DbError::IdempotencyConflict.into());
+                }
+                return self
+                    .range_rework_replay(&task.id, &report.report_artifact_id, None)
+                    .await;
+            }
+            if let Some(batch) = ReviewLedgerRepo::get_review_correction_batch_by_idempotency(
+                &*self.db,
+                &task.id,
+                &input.idempotency_key,
+            )
+            .await?
+            {
+                let triage: Option<(String, i64, String)> = sqlx::query_as(
+                    "SELECT execution_id, authorization_version, decision_digest
+                     FROM task_review_triage
+                     WHERE task_id = ? AND review_report_artifact_id = ?",
+                )
+                .bind(&task.id)
+                .bind(&report.report_artifact_id)
+                .fetch_optional(self.db.pool())
+                .await?;
+                let batch_findings = batch.finding_ids.iter().cloned().collect::<BTreeSet<_>>();
+                let expected_ids = if batch.source_kind
+                    == ReviewCorrectionBatchSource::HumanDecisionCorrect
+                {
+                    let ids: Vec<String> = sqlx::query_scalar(
+                        "SELECT finding_id FROM review_finding_triage
+                         WHERE task_id = ? AND report_artifact_id = ? AND request_id = ?
+                           AND disposition = 'correct'
+                         UNION SELECT subject.value FROM human_decision_request decision,
+                           json_each(json_extract(decision.resume_binding_json,
+                                                 '$.source_subject.human_finding_ids')) subject
+                         WHERE decision.id = ? AND decision.task_id = ?
+                           AND decision.state = 'answered' AND decision.answered_option_id = 'correct'",
+                    )
+                    .bind(&task.id)
+                    .bind(&report.report_artifact_id)
+                    .bind(&batch.request_id)
+                    .bind(&batch.source_id)
+                    .bind(&task.id)
+                    .fetch_all(self.db.pool())
+                    .await?;
+                    ids.into_iter().collect::<BTreeSet<_>>()
+                } else {
+                    batch_findings.clone()
+                };
+                // Replays must identify the same source, exact subset, Actor
+                // and original triage receipt. A matching key alone is not proof.
+                if batch.report_artifact_id != report.report_artifact_id
+                    || batch.request_id.is_empty()
+                    || batch_source.as_ref() != Some(&(batch.source_kind, batch.source_id.clone()))
+                    || requested_finding_ids.as_ref() != Some(&expected_ids)
+                    || !batch_findings.is_subset(&expected_ids)
+                    || batch.created_by != actor
+                    || triage.as_ref()
+                        != Some(&(
+                            batch.triage_execution_id.clone(),
+                            batch.triage_authorization_version,
+                            batch.triage_decision_digest.clone(),
+                        ))
+                {
+                    return Err(DbError::IdempotencyConflict.into());
+                }
+                return self
+                    .range_rework_replay(
+                        &task.id,
+                        &report.report_artifact_id,
+                        Some(&batch.work_unit_ids),
+                    )
+                    .await;
+            }
+            // A second full manual round is still rejected; only the exact
+            // internal Human/recovery subset may append a bounded batch.
+            if requested_finding_ids.is_none() {
                 return Err(DbError::IdempotencyConflict.into());
             }
-            let correction_ids: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT correction_work_unit_id FROM review_correction_link
-                 WHERE report_artifact_id = ? ORDER BY correction_work_unit_id",
-            )
-            .bind(&report.report_artifact_id)
-            .fetch_all(self.db.pool())
-            .await?;
-            let correction_work_units = self
-                .load_correction_work_units(&task.id, &correction_ids)
-                .await?;
-            let max_rounds: i64 = sqlx::query_scalar(
-                "SELECT max_rework_rounds FROM task_autonomy_limits WHERE task_id = ?",
-            )
-            .bind(&task.id)
-            .fetch_one(self.db.pool())
-            .await?;
-            let consumed =
-                ReviewLedgerRepo::count_review_rework_rounds(&*self.db, &task.id).await?;
-            return Ok(RangeReworkResult {
-                correction_work_units,
-                rounds_remaining: (max_rounds - consumed).max(0),
-                replayed: true,
-            });
         }
 
         let rows =
@@ -201,6 +280,35 @@ impl TaskReworkService {
             return Err(ServiceError::invalid_operation(
                 "range ReviewReport has no unresolved findings to correct",
             ));
+        }
+        let linked_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT finding_id FROM review_correction_link
+             WHERE report_artifact_id = ? ORDER BY finding_id",
+        )
+        .bind(&report.report_artifact_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let linked = linked_ids.into_iter().collect::<BTreeSet<_>>();
+        let requested_ids = finding_ids.clone();
+        finding_ids.retain(|finding_id| !linked.contains(finding_id));
+        if finding_ids.is_empty() {
+            let requested_json =
+                serde_json::to_string(&requested_ids.iter().cloned().collect::<Vec<_>>())
+                    .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
+            let work_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT correction_work_unit_id FROM review_correction_link
+                 WHERE task_id = ? AND report_artifact_id = ?
+                   AND finding_id IN (SELECT value FROM json_each(?))
+                 ORDER BY correction_work_unit_id",
+            )
+            .bind(&task.id)
+            .bind(&report.report_artifact_id)
+            .bind(requested_json)
+            .fetch_all(self.db.pool())
+            .await?;
+            return self
+                .range_rework_replay(&task.id, &report.report_artifact_id, Some(&work_ids))
+                .await;
         }
         let integration_started_at = rows
             .integrations
@@ -431,17 +539,8 @@ impl TaskReworkService {
             }
         }
         let consumed: i64 = sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM task_rework_receipt WHERE task_id = ?)
-                  + (SELECT COUNT(*) FROM review_rework_round WHERE task_id = ?)
-                  + (SELECT COUNT(*) FROM task_review_triage triage WHERE triage.task_id = ?
-                       AND (triage.disposition = 'recheck' OR EXISTS (
-                           SELECT 1 FROM review_finding_triage finding_triage
-                           WHERE finding_triage.report_artifact_id = triage.review_report_artifact_id
-                             AND finding_triage.disposition = 'recheck'
-                       )))",
+            "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0)",
         )
-        .bind(&task.id)
-        .bind(&task.id)
         .bind(&task.id)
         .fetch_one(self.db.pool())
         .await?;
@@ -456,15 +555,30 @@ impl TaskReworkService {
                 "range correction and recheck round budget is exhausted",
             ));
         }
+        let appended_batch = if has_existing_round {
+            Some(batch_source.clone().ok_or_else(|| {
+                ServiceError::invalid_operation(
+                    "an appended correction batch requires an exact Human or recovery source",
+                )
+            })?)
+        } else {
+            None
+        };
+        let batch_id = appended_batch.as_ref().map(|_| new_uuid_v4());
+        let idempotency_key = input.idempotency_key.clone();
         let round = ReviewReworkRound {
             report_artifact_id: report.report_artifact_id.clone(),
             task_id: task.id.clone(),
             round: consumed + 1,
             request_id: None,
             created_by: actor.clone(),
-            idempotency_key: input.idempotency_key,
+            idempotency_key,
             created_at: now.clone(),
         };
+        let created_correction_work_unit_ids = work_units
+            .iter()
+            .map(|unit| unit.id.clone())
+            .collect::<Vec<_>>();
         let mut events = work_units
             .iter()
             .map(|unit| CreateDomainEvent {
@@ -484,6 +598,7 @@ impl TaskReworkService {
                     "task_id": task.id,
                     "work_unit_id": unit.id,
                     "rework_round": round.round,
+                    "correction_batch_id": batch_id.clone(),
                     "rework_kind": "range_review",
                     "review_report_artifact_id": report.report_artifact_id,
                 })
@@ -503,14 +618,21 @@ impl TaskReworkService {
             correlation_id: report.report_artifact_id.clone(),
             causation_id: Some(report.execution_id.clone()),
             causation_depth: 1,
-            dedupe_key: Some(format!(
-                "task.rework_requested:range-review:{}",
-                report.report_artifact_id
-            )),
+            dedupe_key: Some(match batch_id.as_deref() {
+                Some(batch_id) => format!(
+                    "task.rework_requested:range-review:{}:{}",
+                    report.report_artifact_id, batch_id
+                ),
+                None => format!(
+                    "task.rework_requested:range-review:{}",
+                    report.report_artifact_id
+                ),
+            }),
             payload_json: serde_json::json!({
                 "task_id": task.id,
                 "review_report_artifact_id": report.report_artifact_id,
-                "correction_work_unit_ids": work_units.iter().map(|unit| unit.id.clone()).collect::<Vec<_>>(),
+                "correction_work_unit_ids": &created_correction_work_unit_ids,
+                "correction_batch_id": batch_id.clone(),
                 "round": round.round,
             })
             .to_string(),
@@ -520,18 +642,79 @@ impl TaskReworkService {
             .iter()
             .map(|event| event.dedupe_key.clone().unwrap_or_else(|| event.id.clone()))
             .collect::<Vec<_>>();
-        db::ReviewLedgerRepo::apply_review_corrections(
-            &*self.db,
-            ApplyReviewCorrections {
-                round: round.clone(),
-                work_units,
-                dependencies,
-                links,
-                max_rework_rounds: max_rounds,
-                events,
-            },
-        )
-        .await?;
+        if let (Some(batch_id), Some((source_kind, source_id))) = (batch_id, appended_batch) {
+            let (triage_execution_id, triage_authorization_version, triage_decision_digest): (
+                String,
+                i64,
+                String,
+            ) = sqlx::query_as(
+                "SELECT execution_id, authorization_version, decision_digest
+                 FROM task_review_triage
+                 WHERE review_report_artifact_id = ? AND task_id = ?",
+            )
+            .bind(&report.report_artifact_id)
+            .bind(&task.id)
+            .fetch_one(self.db.pool())
+            .await?;
+            let finding_ids_json =
+                serde_json::to_string(&finding_ids.iter().cloned().collect::<Vec<_>>())
+                    .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
+            let request_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT request_id FROM review_finding_triage
+                 WHERE report_artifact_id = ? AND task_id = ?
+                   AND finding_id IN (SELECT value FROM json_each(?))
+                 ORDER BY request_id",
+            )
+            .bind(&report.report_artifact_id)
+            .bind(&task.id)
+            .bind(&finding_ids_json)
+            .fetch_all(self.db.pool())
+            .await?;
+            let request_id = request_ids.into_iter().next().ok_or_else(|| {
+                ServiceError::invalid_operation("the correction batch has no exact triage request")
+            })?;
+            db::ReviewLedgerRepo::apply_review_correction_batch(
+                &*self.db,
+                ApplyReviewCorrectionBatch {
+                    batch: CreateReviewCorrectionBatch {
+                        id: batch_id,
+                        task_id: task.id.clone(),
+                        report_artifact_id: report.report_artifact_id.clone(),
+                        request_id,
+                        round: round.round,
+                        triage_execution_id,
+                        triage_authorization_version,
+                        triage_decision_digest,
+                        source_kind,
+                        source_id,
+                        finding_ids: finding_ids.iter().cloned().collect(),
+                        work_unit_ids: created_correction_work_unit_ids.clone(),
+                        idempotency_key: round.idempotency_key.clone(),
+                        created_by: actor.clone(),
+                        created_at: now.clone(),
+                    },
+                    work_units,
+                    dependencies,
+                    links,
+                    max_rework_rounds: max_rounds,
+                    events,
+                },
+            )
+            .await?;
+        } else {
+            db::ReviewLedgerRepo::apply_review_corrections(
+                &*self.db,
+                ApplyReviewCorrections {
+                    round: round.clone(),
+                    work_units,
+                    dependencies,
+                    links,
+                    max_rework_rounds: max_rounds,
+                    events,
+                },
+            )
+            .await?;
+        }
         for dedupe_key in event_dedupe_keys {
             if let Some(event) =
                 DomainEventRepo::get_event_by_dedupe(&*self.db, &dedupe_key).await?
@@ -556,6 +739,40 @@ impl TaskReworkService {
                 .await?,
             rounds_remaining: (max_rounds - consumed).max(0),
             replayed: false,
+        })
+    }
+
+    async fn range_rework_replay(
+        &self,
+        task_id: &str,
+        report_artifact_id: &str,
+        only_work_unit_ids: Option<&[String]>,
+    ) -> Result<RangeReworkResult> {
+        let correction_ids = match only_work_unit_ids {
+            Some(ids) => ids.to_vec(),
+            None => {
+                sqlx::query_scalar(
+                    "SELECT DISTINCT correction_work_unit_id FROM review_correction_link
+                 WHERE report_artifact_id = ? ORDER BY correction_work_unit_id",
+                )
+                .bind(report_artifact_id)
+                .fetch_all(self.db.pool())
+                .await?
+            }
+        };
+        let max_rounds: i64 = sqlx::query_scalar(
+            "SELECT max_rework_rounds FROM task_autonomy_limits WHERE task_id = ?",
+        )
+        .bind(task_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        let consumed = ReviewLedgerRepo::count_review_rework_rounds(&*self.db, task_id).await?;
+        Ok(RangeReworkResult {
+            correction_work_units: self
+                .load_correction_work_units(task_id, &correction_ids)
+                .await?,
+            rounds_remaining: (max_rounds - consumed).max(0),
+            replayed: true,
         })
     }
 

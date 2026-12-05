@@ -217,6 +217,77 @@ impl HumanDecisionRepo for SqliteDb {
         })
     }
 
+    async fn supersede_held_range_decision(
+        &self,
+        id: &str,
+        expected_version: i64,
+        updated_at: &str,
+        event: Option<CreateDomainEvent>,
+    ) -> Result<HumanDecisionWrite> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE human_decision_request AS decision
+             SET state = 'superseded', version = version + 1, updated_at = ?
+             WHERE decision.id = ? AND decision.version = ? AND decision.state = 'open'
+               AND decision.source_kind = 'coordination_request'
+               AND json_extract(decision.resume_binding_json, '$.source_subject.kind') = 'commit_range'
+               AND json_type(decision.resume_binding_json, '$.source_subject.human_finding_ids') = 'array'
+               AND json_array_length(decision.resume_binding_json, '$.source_subject.human_finding_ids') > 0
+               AND EXISTS (
+                   SELECT 1 FROM task_coordination_request request
+                   JOIN review_range_report report
+                     ON report.report_artifact_id = request.review_report_artifact_id
+                    AND report.task_id = request.task_id
+                   WHERE request.id = decision.source_id AND request.task_id = decision.task_id
+                     AND request.kind = 'review_findings' AND request.state = 'triaged'
+                     AND request.authorization_version = decision.authorization_version
+                     AND request.review_report_digest = report.report_digest
+                     AND json_extract(decision.resume_binding_json, '$.request_id') = request.id
+                     AND json_extract(decision.resume_binding_json, '$.authorization_version') = request.authorization_version
+                     AND json_extract(decision.resume_binding_json, '$.source_subject.review_report_artifact_id') = report.report_artifact_id
+                     AND json_extract(decision.resume_binding_json, '$.source_subject.report_digest') = report.report_digest
+                     AND NOT EXISTS (
+                         SELECT 1 FROM json_each(json_extract(decision.resume_binding_json,
+                                                     '$.source_subject.human_finding_ids')) subject
+                         WHERE subject.type != 'text' OR NOT EXISTS (
+                             SELECT 1 FROM review_finding_hold_use receipt
+                             JOIN review_finding_hold_current hold ON hold.id = receipt.hold_id
+                             JOIN review_finding_triage triage
+                               ON triage.request_id = receipt.request_id
+                              AND triage.finding_id = receipt.finding_id
+                              AND triage.disposition = 'human'
+                             WHERE receipt.task_id = decision.task_id
+                               AND receipt.request_id = request.id
+                               AND receipt.report_artifact_id = report.report_artifact_id
+                               AND receipt.authorization_version = request.authorization_version
+                               AND receipt.finding_id = subject.value
+                               AND hold.task_id = decision.task_id AND hold.repo_id = report.repo_id
+                               AND hold.finding_id = subject.value
+                         )
+                     )
+               )",
+        )
+        .bind(updated_at)
+        .bind(id)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(check_error)?;
+        if updated.rows_affected() != 1 {
+            return Err(DbError::VersionConflict);
+        }
+        let decision = get_decision_in_tx(&mut tx, id)
+            .await?
+            .ok_or(DbError::NotFound)?;
+        let event = append_optional_event(self, &mut tx, event.as_ref()).await?;
+        tx.commit().await?;
+        Ok(HumanDecisionWrite {
+            decision,
+            created: false,
+            event,
+        })
+    }
+
     async fn bind_human_decision_resume_request(
         &self,
         id: &str,

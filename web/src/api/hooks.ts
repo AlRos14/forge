@@ -105,6 +105,7 @@ import type {
   TaskReviewPolicyResponse,
   TaskReviewCoverageResponse,
   ListReviewCheckpointsResponse,
+  ListReviewFindingsResponse,
   UpdateAgentRequest,
   UpdateProjectRequest,
   UpdateProjectTaskRoleDefaultsRequest,
@@ -705,6 +706,16 @@ export function useTaskReviewCheckpointsQuery(taskId: string) {
   })
 }
 
+export function useTaskReviewFindingsQuery(taskId: string) {
+  return useQuery({
+    queryKey: qk.reviewFindings(taskId),
+    queryFn: () =>
+      apiFetch<ListReviewFindingsResponse>(`/tasks/${taskId}/review-findings?limit=100`),
+    enabled: Boolean(taskId),
+    refetchInterval: 5_000,
+  })
+}
+
 export function useWorkUnitArtifactPackageQuery(workUnitId: string) {
   return useQuery({
     queryKey: qk.workUnitArtifactPackage(workUnitId),
@@ -864,7 +875,7 @@ export function useTaskValidationComparisonsQuery(taskId: string) {
 export function useTaskHumanDecisionsQuery(taskId: string) {
   return useQuery({
     queryKey: qk.taskHumanDecisions(taskId),
-    queryFn: () => apiFetch<HumanDecisionListResponse>(`/tasks/${taskId}/human-decisions`),
+    queryFn: () => apiFetch<HumanDecisionListResponse>(`/tasks/${taskId}/human-decisions?limit=100`),
     enabled: Boolean(taskId),
     refetchInterval: 5_000,
   })

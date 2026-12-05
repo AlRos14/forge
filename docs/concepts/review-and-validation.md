@@ -95,6 +95,45 @@ schema fails closed.
 Passing validation does not imply review passed. Validation may run without a
 review and review may be required even when no validation command exists.
 
+## Mixed findings and retained Human decisions
+
+A commit-range triage applies each finding's disposition independently. Findings
+marked `correct` can create their exact scoped correction WorkUnits under the
+current Task authorization while other findings await Human input. A
+Human-routed finding never authorizes a correction, external action or broader
+repository access by itself. Existing dependencies and review barriers still
+apply to the correction's execution and integration.
+
+`keep_open` retains an unresolved finding. It is not a waiver, a passing review,
+an evidence substitute or an external-action grant. Forge can retain an exact
+applicable prior answer for unchanged findings in later reports, recording
+provenance to the original Human decision instead of fabricating another Human
+answer. Current scope and authority must still match. Changed findings or
+inapplicable authority require a new decision; unrelated authorized corrections
+can continue meanwhile. Required P0/P1 resolution and Gate checks remain intact.
+
+Recovery of already-triaged mixed reports uses the original exact report,
+coordinator disposition and current authorization. It creates only missing
+corrections with an idempotent receipt. Human answers received after local
+corrections have started reuse existing work and cannot duplicate it or bypass
+normal rework limits. An explicit later Human `correct` answer takes precedence
+over a prior hold for its exact bound findings. Historical scope is read from
+the original frozen source or resume brief; missing proof is never filled from
+current settings. Hold reuse, appended correction batches and closure of a
+redundant question revalidate their exact authority inside the write
+transaction. A redundant open question may be explicitly closed with
+retained decision provenance; neither its history nor the original answer is
+deleted or rewritten.
+
+Overview presents the actual local work and any current Human question as
+separate facts. A historical aggregate `human` disposition alone does not mean
+that a person has another unanswered question, or that no correction exists.
+
+This continuation preserves INV-016 (WorkUnit scope), INV-018 (independent
+Review), INV-029 (durable review feedback), INV-030 (core-enforced authority)
+and INV-038 (visibility grants no mutation authority). It does not advance
+TaskLifecycle or release a review barrier through a retained Human answer.
+
 ## Review
 
 Review is an Execution admitted under a TaskRole with `formal_review`. Human and Agent reviewers use

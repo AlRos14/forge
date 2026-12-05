@@ -65,6 +65,15 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Expose current server-validated hold uses through
+  `review_triage[].retained_hold_finding_ids`; clients no longer infer current
+  hold applicability from historical Human answers.
+- Continue authorized local range corrections independently of Human-routed
+  findings. Retain applicable `keep_open` decisions with explicit provenance,
+  recover exact pending mixed triages and avoid duplicate correction work.
+  Unresolved P0/P1 findings still block coverage; no external-action, repository,
+  team, budget or merge authority is expanded.
+
 - Route answered Human decisions to the exact coordination-request event entity.
   Recover already-pending continuations with one canonical event, preserving
   the original event, answer, authorization, request and charged turn.

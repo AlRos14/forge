@@ -1,7 +1,9 @@
 import type {
   GateResponse,
+  HumanDecisionResponse,
   RepoReviewCoverageResponse,
   ReviewCheckpointResponse,
+  ReviewFindingResponse,
   ReviewLineResponse,
   Task,
   TaskCoordinationOverviewResponse,
@@ -50,6 +52,10 @@ export type JourneyInput = {
   reviewAutomationIntents?: TaskReworkAutomationIntentResponse[]
   reviewAutomationIntentsState?: ReviewFindingsDataState
   workUnitsState?: ReviewFindingsDataState
+  reviewFindings?: ReviewFindingResponse[]
+  reviewFindingsState?: ReviewFindingsDataState
+  humanDecisions?: HumanDecisionResponse[]
+  humanDecisionsState?: ReviewFindingsDataState
 }
 
 export type JourneyProjection = {
@@ -128,6 +134,10 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     automationIntentsState: input.reviewAutomationIntentsState,
     workUnits,
     workUnitsState: input.workUnitsState,
+    reviewFindings: input.reviewFindings,
+    reviewFindingsState: input.reviewFindingsState,
+    humanDecisions: input.humanDecisions,
+    humanDecisionsState: input.humanDecisionsState,
   })
   const typedRequest = deriveTypedCoordinationProjection(coordination, request)
   const next = deriveCoordinationNextAction(coordination, request, plan, {
@@ -135,6 +145,10 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     automationIntentsState: input.reviewAutomationIntentsState,
     workUnits,
     workUnitsState: input.workUnitsState,
+    reviewFindings: input.reviewFindings,
+    reviewFindingsState: input.reviewFindingsState,
+    humanDecisions: input.humanDecisions,
+    humanDecisionsState: input.humanDecisionsState,
   })
   const escalatedQuality = qualityRequests.filter((item) => item.state === 'requires_human')
   const escalatedInterventions = interventions.filter((item) => item.state === 'requires_human')
@@ -548,6 +562,37 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
         detail: `${rangePlanContext} ${rangeCheckpointSummary} ${rangeReviewerContext} Forge is waiting for the exact integrated commit range; the automatic independent checkpoint review will start from that durable range. No additional manual reviewer subject is required.${rangeCoverageSummary ? ` Current coverage: ${rangeCoverageSummary}.` : ' No durable checkpoint or coverage row is recorded yet.'}`,
       }
     }
+  } else if (reviewFindings?.findingProgress.length) {
+    const blockingFindings = reviewFindings.findingProgress.filter((progress) => progress.blocking)
+    const activeCorrection = reviewFindings.correctionWorkUnits.some(
+      (unit) => unit.status === 'open' && unit.readiness.active_execution_ids.length > 0,
+    )
+    const heldCount = reviewFindings.heldFindings.length
+    const actionableCount = reviewFindings.actionableHumanFindings.length
+    const findingStatus = [
+      blockingFindings.length
+        ? `${plural(blockingFindings.length, 'open P0/P1 finding')} block review coverage and dependent work.`
+        : '',
+      heldCount
+        ? `${plural(heldCount, 'Human-routed finding')} held open by recorded decisions.`
+        : '',
+      actionableCount
+        ? `${plural(actionableCount, 'Human-routed finding')} still need a decision.`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+    qualityStage = {
+      id: 'quality',
+      title: 'Quality and correction',
+      status: blockingFindings.length ? 'blocked' : 'current',
+      summary: activeCorrection
+        ? 'Local correction is running; open findings remain'
+        : blockingFindings.length
+          ? 'Open P0/P1 findings block review coverage'
+          : 'Open review findings remain',
+      detail: `${findingStatus} ${rangeCheckpointSummary} ${rangeReviewerContext} A correction or open finding is not a review PASS, and held findings are not resolved.`,
+    }
   } else if (workUnitsUnavailable && !currentReviewLines.length) {
     qualityStage = {
       id: 'quality',
@@ -730,12 +775,25 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   ]
   const uniqueBlockers = [...new Set(blockers)]
   const humanEscalation = escalatedToHuman
-    ? {
-        nextOwner: 'You',
-        nextSummary: 'A quality decision needs a human.',
-        nextDetail:
-          'Review the escalated quality request below. Forge will not apply another automatic route while it is escalated.',
-      }
+    ? activeActors.length && reviewFindings?.escalatedToHuman
+      ? {
+          nextOwner: reviewFindings.action.owner,
+          nextSummary: reviewFindings.action.summary,
+          nextDetail: reviewFindings.action.detail,
+        }
+      : activeActors.length
+        ? {
+            nextOwner: 'Team and a Human',
+            nextSummary: 'Existing work is still running while a Human decision is open.',
+            nextDetail:
+              'Running Executions may finish, but new automatic work waits for the recorded Human decision. Exact worker references are listed below and in Work.',
+          }
+        : {
+            nextOwner: 'You',
+            nextSummary: 'A quality decision needs a human.',
+            nextDetail:
+              'Review the escalated quality request below. Forge will not apply another automatic route while it is escalated.',
+          }
     : done
       ? {
           nextOwner: 'Nobody',

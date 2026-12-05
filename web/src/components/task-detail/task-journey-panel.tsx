@@ -1,7 +1,9 @@
 import { Link } from '@tanstack/react-router'
 import {
+  useTaskHumanDecisionsQuery,
   useTaskInterventionsQuery,
   useTaskQualityRequestsQuery,
+  useTaskReviewFindingsQuery,
   useTaskReworkAutomationQuery,
 } from '@/api/hooks'
 import { Badge } from '@/components/ui/badge'
@@ -107,12 +109,26 @@ export function TaskJourneyPanel({
   const qualityQuery = useTaskQualityRequestsQuery(task.id)
   const interventionsQuery = useTaskInterventionsQuery(task.id)
   const reworkAutomationQuery = useTaskReworkAutomationQuery(task.id)
+  const reviewFindingsQuery = useTaskReviewFindingsQuery(task.id)
+  const humanDecisionsQuery = useTaskHumanDecisionsQuery(task.id)
   const automationIntents = reworkAutomationQuery.data?.items ?? []
   const automationIntentsState: ReviewFindingsDataState = reworkAutomationQuery.isError
     ? 'error'
     : reworkAutomationQuery.data === undefined
       ? 'loading'
       : 'loaded'
+  const reviewFindingsState: ReviewFindingsDataState = reviewFindingsQuery.isError
+    ? 'error'
+    : reviewFindingsQuery.data === undefined
+      ? 'loading'
+      : 'loaded'
+  const humanDecisionsState: ReviewFindingsDataState = humanDecisionsQuery.isError
+    ? 'error'
+    : humanDecisionsQuery.data === undefined
+      ? 'loading'
+      : 'loaded'
+  const reviewFindingItems = reviewFindingsQuery.data?.items ?? []
+  const humanDecisions = humanDecisionsQuery.data?.items ?? []
   const reviewFindings = deriveReviewFindingsProjection({
     overview: coordination,
     request: coordination.latest_request,
@@ -120,6 +136,10 @@ export function TaskJourneyPanel({
     automationIntentsState,
     workUnits,
     workUnitsState,
+    reviewFindings: reviewFindingItems,
+    reviewFindingsState,
+    humanDecisions,
+    humanDecisionsState,
   })
   const journey = deriveJourney({
     task,
@@ -137,6 +157,10 @@ export function TaskJourneyPanel({
     reviewAutomationIntents: automationIntents,
     reviewAutomationIntentsState: automationIntentsState,
     workUnitsState,
+    reviewFindings: reviewFindingItems,
+    reviewFindingsState,
+    humanDecisions,
+    humanDecisionsState,
   })
   const currentRequest = coordination.latest_request
   const requestKindLabel = coordinationRequestKindLabel(currentRequest)
@@ -274,18 +298,92 @@ export function TaskJourneyPanel({
             </details>
           )}
           {(reviewFindings || typedRequest) &&
-          (automationIntentsState === 'error' || workUnitsState === 'error') ? (
+          (automationIntentsState === 'error' ||
+            workUnitsState === 'error' ||
+            reviewFindingsState === 'error' ||
+            humanDecisionsState === 'error') ? (
             <Button
               size="sm"
               variant="outline"
-              disabled={reworkAutomationQuery.isFetching}
+              disabled={
+                reworkAutomationQuery.isFetching ||
+                reviewFindingsQuery.isFetching ||
+                humanDecisionsQuery.isFetching
+              }
               onClick={() => {
                 if (automationIntentsState === 'error') void reworkAutomationQuery.refetch()
                 if (workUnitsState === 'error') onRetryWorkUnits()
+                if (reviewFindingsState === 'error') void reviewFindingsQuery.refetch()
+                if (humanDecisionsState === 'error') void humanDecisionsQuery.refetch()
               }}
             >
               Retry continuation evidence
             </Button>
+          ) : null}
+        </section>
+      ) : null}
+
+      {reviewFindings?.findingProgress.length ? (
+        <section
+          className="min-w-0 space-y-2 rounded-md border bg-background/50 p-3"
+          aria-labelledby="journey-findings-title"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 id="journey-findings-title" className="text-sm font-semibold">
+              Open review findings
+            </h3>
+            <Badge variant="outline">{reviewFindings.findingProgress.length} open</Badge>
+          </div>
+          {reviewFindings.pendingHumanDecision ? (
+            <p className="break-words text-sm text-amber-800 dark:text-amber-200">
+              Human question pending: {reviewFindings.pendingHumanDecision.question}
+            </p>
+          ) : reviewFindings.humanDecisionState === 'loaded' ? (
+            <p className="text-xs text-muted-foreground">
+              No Human question is pending in the loaded decision records. Held findings remain
+              open; they are not resolved or approved.
+            </p>
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              {reviewFindings.humanDecisionState === 'error'
+                ? 'Human decision records could not be loaded. Forge does not infer that a finding is held, pending, or resolved.'
+                : 'Human decision records are loading. Forge does not infer that a finding is held, pending, or resolved yet.'}
+            </p>
+          )}
+          <ul className="space-y-2">
+            {reviewFindings.findingProgress.slice(0, 5).map((progress) => (
+              <li key={progress.finding.id} className="min-w-0 rounded-md border p-2 text-sm">
+                <div className="flex min-w-0 flex-wrap items-center gap-2">
+                  <Badge variant={progress.blocking ? 'destructive' : 'outline'}>
+                    {progress.finding.severity}
+                  </Badge>
+                  <span className="min-w-0 break-words font-medium">{progress.finding.title}</span>
+                </div>
+                <p className="mt-1 break-words text-xs text-muted-foreground">
+                  {progress.statusLabel}.
+                  {progress.blocking
+                    ? ' This finding still blocks review coverage and dependent work.'
+                    : ''}
+                </p>
+                <details className="mt-1 text-xs text-muted-foreground">
+                  <summary className="w-fit cursor-pointer">Finding source references</summary>
+                  <div className="mt-1 space-y-1 break-all">
+                    <p>Finding: {progress.finding.id}</p>
+                    <p>ReviewReport: {progress.finding.report_artifact_id}</p>
+                    <p>Range: {progress.finding.range_id}</p>
+                    {progress.correctionWorkUnitIds.length ? (
+                      <p>Correction WorkUnits: {progress.correctionWorkUnitIds.join(', ')}</p>
+                    ) : null}
+                  </div>
+                </details>
+              </li>
+            ))}
+          </ul>
+          {reviewFindings.findingProgress.length > 5 ? (
+            <p className="text-xs text-muted-foreground">
+              {reviewFindings.findingProgress.length - 5} more open finding
+              {reviewFindings.findingProgress.length - 5 === 1 ? '' : 's'} are listed in Review.
+            </p>
           ) : null}
         </section>
       ) : null}

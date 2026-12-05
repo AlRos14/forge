@@ -1,4 +1,6 @@
 import type {
+  HumanDecisionResponse,
+  ReviewFindingResponse,
   TaskCoordinationOverviewResponse,
   TaskCoordinationPlanResponse,
   TaskCoordinationRequestKind,
@@ -455,6 +457,10 @@ export function deriveCoordinationNextAction(
     automationIntentsState?: ReviewFindingsDataState
     workUnits?: WorkUnitResponse[]
     workUnitsState?: ReviewFindingsDataState
+    reviewFindings?: ReviewFindingResponse[]
+    reviewFindingsState?: ReviewFindingsDataState
+    humanDecisions?: HumanDecisionResponse[]
+    humanDecisionsState?: ReviewFindingsDataState
   } = {},
 ): CoordinationNextAction {
   if (overview.lifecycle.state === 'done') {
@@ -508,6 +514,10 @@ export function deriveCoordinationNextAction(
     automationIntentsState: reviewContext.automationIntentsState,
     workUnits: reviewContext.workUnits,
     workUnitsState: reviewContext.workUnitsState,
+    reviewFindings: reviewContext.reviewFindings,
+    reviewFindingsState: reviewContext.reviewFindingsState,
+    humanDecisions: reviewContext.humanDecisions,
+    humanDecisionsState: reviewContext.humanDecisionsState,
   })
   if (reviewFindings) return reviewFindings.action
 

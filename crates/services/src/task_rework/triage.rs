@@ -31,29 +31,81 @@ impl TaskReworkService {
     ) -> Result<Vec<api_types::TaskReviewTriageResponse>> {
         let rows=sqlx::query("SELECT * FROM task_review_triage WHERE task_id=? ORDER BY created_at DESC,review_report_artifact_id DESC LIMIT 30")
             .bind(task_id).fetch_all(self.db.pool()).await?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(api_types::TaskReviewTriageResponse {
-                    review_report_artifact_id: row.try_get("review_report_artifact_id")?,
-                    execution_id: row.try_get("execution_id")?,
-                    disposition: match row.try_get::<String, _>("disposition")?.as_str() {
-                        "correct" => ReviewFindingsDisposition::Correct,
-                        "recheck" => ReviewFindingsDisposition::Recheck,
-                        "human" => ReviewFindingsDisposition::Human,
-                        "defer" => ReviewFindingsDisposition::Defer,
-                        _ => {
-                            return Err(ServiceError::invalid_operation(
-                                "Invalid persisted review disposition",
-                            ))
+        let mut results = Vec::with_capacity(rows.len());
+        for row in rows {
+            let report_id: String = row.try_get("review_report_artifact_id")?;
+            let execution_id: String = row.try_get("execution_id")?;
+            let mut retained_hold_finding_ids = Vec::new();
+            let range_report =
+                ReviewRangeReportRepo::get_review_range_report(&*self.db, &report_id).await?;
+            let reviewed_repo_id = range_report.as_ref().map(|report| report.repo_id.clone());
+            let request_id: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM task_coordination_request
+                 WHERE task_id=? AND kind='review_findings'
+                   AND review_report_artifact_id=? AND execution_id=? AND state='triaged'",
+            )
+            .bind(task_id)
+            .bind(&report_id)
+            .bind(&execution_id)
+            .fetch_optional(self.db.pool())
+            .await?;
+            if let Some(request_id) = request_id {
+                let request =
+                    db::TaskCoordinationRepo::get_task_coordination_request(&*self.db, &request_id)
+                        .await?;
+                if let (Some(request), Some(report)) = (request, range_report) {
+                    for usage in
+                        ReviewLedgerRepo::list_review_finding_hold_uses(&*self.db, &request_id)
+                            .await?
+                    {
+                        if let Some(finding) =
+                            ReviewLedgerRepo::get_review_finding(&*self.db, &usage.finding_id)
+                                .await?
+                        {
+                            let holds = ReviewLedgerRepo::list_review_finding_holds(
+                                &*self.db,
+                                task_id,
+                                &finding.id,
+                                &finding.digest,
+                            )
+                            .await?;
+                            if let Some(hold) = holds.iter().find(|hold| hold.id == usage.hold_id) {
+                                if self
+                                    .range_hold_is_valid(hold, &request, &report, &finding)
+                                    .await?
+                                {
+                                    retained_hold_finding_ids.push(finding.id);
+                                }
+                            }
                         }
-                    },
-                    rationale: row.try_get("rationale")?,
-                    instructions: row.try_get("instructions")?,
-                    review_work_unit_id: row.try_get("review_work_unit_id")?,
-                    created_at: row.try_get("created_at")?,
-                })
-            })
-            .collect()
+                    }
+                }
+            }
+            retained_hold_finding_ids.sort();
+            retained_hold_finding_ids.dedup();
+            results.push(api_types::TaskReviewTriageResponse {
+                reviewed_repo_id,
+                retained_hold_finding_ids,
+                review_report_artifact_id: report_id,
+                execution_id,
+                disposition: match row.try_get::<String, _>("disposition")?.as_str() {
+                    "correct" => ReviewFindingsDisposition::Correct,
+                    "recheck" => ReviewFindingsDisposition::Recheck,
+                    "human" => ReviewFindingsDisposition::Human,
+                    "defer" => ReviewFindingsDisposition::Defer,
+                    _ => {
+                        return Err(ServiceError::invalid_operation(
+                            "Invalid persisted review disposition",
+                        ))
+                    }
+                },
+                rationale: row.try_get("rationale")?,
+                instructions: row.try_get("instructions")?,
+                review_work_unit_id: row.try_get("review_work_unit_id")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+        Ok(results)
     }
     /// Return the only report context admitted by a typed ReviewFindings
     /// request. The source view and stored request refs must still agree with
@@ -634,8 +686,12 @@ impl TaskReworkService {
             ActorRef::Human(id) => db::ActorRef::Human(id.clone()),
         };
         let review_id = if matches!(input.disposition, ReviewFindingsDisposition::Recheck) {
-            let consumed:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM task_rework_receipt WHERE task_id=?)+(SELECT count(*) FROM review_rework_round WHERE task_id=?)+(SELECT count(*) FROM task_review_triage triage WHERE triage.task_id=? AND (triage.disposition='recheck' OR EXISTS (SELECT 1 FROM review_finding_triage finding_triage WHERE finding_triage.report_artifact_id=triage.review_report_artifact_id AND finding_triage.disposition='recheck')))")
-                .bind(&task_id).bind(&task_id).bind(&task_id).fetch_one(&mut *tx).await?;
+            let consumed: i64 = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id=?),0)",
+            )
+            .bind(&task_id)
+            .fetch_one(&mut *tx)
+            .await?;
             let max_rounds: i64 = sqlx::query_scalar(
                 "SELECT max_rework_rounds FROM task_autonomy_limits WHERE task_id=?",
             )

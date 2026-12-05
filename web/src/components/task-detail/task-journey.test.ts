@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import type {
+  HumanDecisionResponse,
   RepoReviewCoverageResponse,
   ReviewCheckpointResponse,
+  ReviewFindingResponse,
   ReviewLineResponse,
   Task,
   TaskCoordinationOverviewResponse,
@@ -125,6 +127,63 @@ function workUnit(overrides: Partial<WorkUnitResponse> = {}): WorkUnitResponse {
       awaiting_acceptance: false,
       awaiting_review_approval: false,
     },
+    ...overrides,
+  }
+}
+
+function reviewFinding(
+  id: string,
+  overrides: Partial<ReviewFindingResponse> = {},
+): ReviewFindingResponse {
+  return {
+    id,
+    task_id: 'task-1',
+    repo_id: 'repo-1',
+    range_id: 'range-1',
+    report_artifact_id: 'review-report-1',
+    label: id,
+    severity: 'P1',
+    title: `Finding ${id}`,
+    evidence: 'Recorded evidence.',
+    invariant: null,
+    anchor_commit: 'a'.repeat(40),
+    open: true,
+    locations: [],
+    disposition: 'human',
+    correction_work_unit_ids: [],
+    resolutions: [],
+    created_at: '',
+    ...overrides,
+  }
+}
+
+function humanDecision(
+  id: string,
+  overrides: Partial<HumanDecisionResponse> = {},
+): HumanDecisionResponse {
+  return {
+    id,
+    task_id: 'task-1',
+    source_kind: 'coordination_request',
+    source_id: 'request-1',
+    raised_by_execution_id: 'coordinator-execution-1',
+    authorization_version: 2,
+    question: 'Keep the Human-routed finding open?',
+    options: [],
+    recommended_option_id: null,
+    recommendation_rationale: null,
+    evidence_links: [{ kind: 'review_report', id: 'review-report-1', digest: 'b'.repeat(64) }],
+    max_authority_effect: 'scope',
+    state: 'open',
+    answered_by_user_id: null,
+    answered_option_id: null,
+    answer_note: null,
+    answered_at: null,
+    resumes_request_id: null,
+    resume_request_id: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
     ...overrides,
   }
 }
@@ -843,5 +902,137 @@ describe('guided journey projection', () => {
     expect(journey.stages.find((stage) => stage.id === 'delivery')?.summary).toMatch(
       /Ready for integration/,
     )
+  })
+
+  it('prioritizes an actual correction worker while a held P1 stays open without a pending question', () => {
+    const heldP1 = reviewFinding('p1-held', {
+      report_artifact_id: 'prior-review-report',
+      title: 'Authorization P1 remains open',
+    })
+    const currentP2 = reviewFinding('p2-current', {
+      severity: 'P2',
+      disposition: 'correct',
+      correction_work_unit_ids: ['correction-1'],
+    })
+    const correction = workUnit({
+      id: 'correction-1',
+      title: 'Correct range findings: P2',
+      provenance: { kind: 'artifact', id: 'review-report-1' },
+      readiness: {
+        ...workUnit().readiness,
+        active_execution_ids: ['correction-execution-1'],
+      },
+    })
+    const keepOpen = humanDecision('decision-keep-open', {
+      state: 'answered',
+      answered_option_id: 'keep_open',
+      answered_by_user_id: 'user-1',
+      answered_at: '2026-12-04T10:00:00Z',
+      evidence_links: [
+        { kind: 'review_report', id: 'prior-review-report', digest: 'c'.repeat(64) },
+      ],
+    })
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({
+        latest_request: requestBase({
+          kind: 'review_findings',
+          state: 'triaged',
+          execution_id: 'coordinator-execution-1',
+          review_report_artifact_id: 'review-report-1',
+          review_report_digest: 'a'.repeat(64),
+          review_producer_execution_id: 'reviewer-execution-1',
+        }),
+        review_triage: [
+          {
+            review_report_artifact_id: 'review-report-1',
+            execution_id: 'coordinator-execution-1',
+            disposition: 'human',
+            reviewed_repo_id: 'repo-1',
+            retained_hold_finding_ids: ['p1-held'],
+            rationale: 'Mixed findings.',
+            instructions: '',
+            review_work_unit_id: null,
+            created_at: '',
+          },
+        ],
+      }),
+      workUnits: [correction],
+      workUnitsState: 'loaded',
+      reviewFindings: [heldP1, currentP2],
+      reviewFindingsState: 'loaded',
+      humanDecisions: [keepOpen],
+      humanDecisionsState: 'loaded',
+    })
+
+    expect(journey.escalatedToHuman).toBe(false)
+    expect(journey.nextSummary).toMatch(/Local correction work is running/)
+    expect(journey.nextSummary).toMatch(/held findings remain open/)
+    expect(journey.activeActors).toHaveLength(1)
+    expect(journey.blockers.join(' ')).toMatch(/p1-held/)
+    expect(journey.blockers.join(' ')).not.toMatch(/You must decide/)
+    expect(journey.stages.find((stage) => stage.id === 'quality')?.detail).toMatch(
+      /block review coverage/i,
+    )
+  })
+
+  it('keeps the active correction worker first while a Human question is also pending', () => {
+    const openP1 = reviewFinding('p1-actionable')
+    const currentP2 = reviewFinding('p2-current', {
+      severity: 'P2',
+      disposition: 'correct',
+      correction_work_unit_ids: ['correction-1'],
+    })
+    const correction = workUnit({
+      id: 'correction-1',
+      provenance: { kind: 'artifact', id: 'review-report-1' },
+      readiness: {
+        ...workUnit().readiness,
+        active_execution_ids: ['correction-execution-1'],
+      },
+    })
+    const journey = deriveJourney({
+      ...empty,
+      task: task(),
+      coordination: overview({
+        latest_request: requestBase({
+          kind: 'review_findings',
+          state: 'triaged',
+          execution_id: 'coordinator-execution-1',
+          review_report_artifact_id: 'review-report-1',
+          review_report_digest: 'a'.repeat(64),
+          review_producer_execution_id: 'reviewer-execution-1',
+        }),
+        review_triage: [
+          {
+            review_report_artifact_id: 'review-report-1',
+            execution_id: 'coordinator-execution-1',
+            disposition: 'human',
+            reviewed_repo_id: 'repo-1',
+            retained_hold_finding_ids: ['p1-held'],
+            rationale: 'Mixed findings.',
+            instructions: '',
+            review_work_unit_id: null,
+            created_at: '',
+          },
+        ],
+      }),
+      workUnits: [correction],
+      workUnitsState: 'loaded',
+      reviewFindings: [openP1, currentP2],
+      reviewFindingsState: 'loaded',
+      humanDecisions: [humanDecision('decision-pending')],
+      humanDecisionsState: 'loaded',
+    })
+
+    expect(journey.escalatedToHuman).toBe(true)
+    expect(journey.nextOwner).toBe('Team and You')
+    expect(journey.nextSummary).toMatch(/Local correction work is running/)
+    expect(journey.nextSummary).toMatch(/Human decision is also open/)
+    expect(journey.nextDetail).toMatch(/does not create, pass, or replace/)
+    expect(journey.activeActors).toHaveLength(1)
+    expect(journey.blockers.join(' ')).toMatch(/decision-pending/)
+    expect(journey.blockers.join(' ')).toMatch(/p1-actionable/)
   })
 })

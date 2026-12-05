@@ -100,7 +100,132 @@ struct Fixture {
     finding_id: String,
 }
 
+async fn reserve_coordinator_attempt(
+    db: &SqliteDb,
+    task_id: &str,
+    role_id: &str,
+    actor: &ActorRef,
+    execution_id: &str,
+) {
+    use db::{
+        ClaimOrchestratorWake, CreateOrchestratorWake, DomainEventRepo, OrchestratorWakeRepo,
+        ReserveOrchestratorWakeExecution,
+    };
+    let now = now_rfc3339();
+    let role = TaskRoleRepo::get_by_id(db, role_id).await.unwrap().unwrap();
+    let source =
+        DomainEventRepo::append_event(db, event("task.created", "task", task_id, task_id, actor))
+            .await
+            .unwrap();
+    let wake_id = new_uuid_v4();
+    let lease_owner = format!("fixture-coordination-{execution_id}");
+    OrchestratorWakeRepo::admit_orchestrator_wake(
+        db,
+        CreateOrchestratorWake {
+            id: wake_id.clone(),
+            event_id: source.id,
+            event_sequence: source.sequence,
+            task_id: task_id.to_owned(),
+            task_role_id: role.id,
+            coordination_mode: role.coordination_mode,
+            actor_kind: actor.kind(),
+            actor_id: actor.id().to_owned(),
+            work_unit_id: None,
+            correlation_id: source.correlation_id,
+            causation_id: None,
+            causation_depth: 0,
+            policy_ref: "forge.orchestrator.wake-policy".to_owned(),
+            policy_version: 1,
+            policy_digest: "fixture-policy-v1".to_owned(),
+            task_role_version: role.version,
+            task_role_policy_json: role.policy_json,
+            coordination_request_id: None,
+            available_at: now.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let claimed = OrchestratorWakeRepo::claim_orchestrator_wake(
+        db,
+        ClaimOrchestratorWake {
+            lease_owner: lease_owner.clone(),
+            now: now.clone(),
+            leased_until: "2099-01-01T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(claimed.id, wake_id);
+    OrchestratorWakeRepo::reserve_orchestrator_wake_execution(
+        db,
+        ReserveOrchestratorWakeExecution {
+            wake_id,
+            lease_owner,
+            execution_id: execution_id.to_owned(),
+            now,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn finish_coordinator_attempt(db: &SqliteDb, execution_id: &str) {
+    use db::{
+        OrchestratorWakeRepo, OrchestratorWakeState, TransitionOrchestratorWake,
+        TransitionOrchestratorWakeExecution,
+    };
+    let (wake, attempt) =
+        OrchestratorWakeRepo::get_orchestrator_wake_by_execution(db, execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+    let now = now_rfc3339();
+    assert!(
+        OrchestratorWakeRepo::transition_orchestrator_wake_execution(
+            db,
+            TransitionOrchestratorWakeExecution {
+                wake_id: wake.id.clone(),
+                attempt_number: attempt.attempt_number,
+                execution_id: execution_id.to_owned(),
+                lease_owner: wake.lease_owner.clone(),
+                expected_state: Some(attempt.state),
+                state: "completed".to_owned(),
+                last_error: None,
+                updated_at: now.clone(),
+            }
+        )
+        .await
+        .unwrap()
+    );
+    assert!(OrchestratorWakeRepo::transition_orchestrator_wake(
+        db,
+        TransitionOrchestratorWake {
+            id: wake.id,
+            expected_state: Some(wake.state),
+            lease_owner: wake.lease_owner,
+            state: OrchestratorWakeState::Completed,
+            available_at: None,
+            current_attempt: None,
+            last_error: None,
+            updated_at: now,
+        }
+    )
+    .await
+    .unwrap());
+}
+
 async fn fixture() -> Fixture {
+    fixture_with_findings(false).await
+}
+
+async fn mixed_fixture() -> Fixture {
+    fixture_with_findings(true).await
+}
+
+async fn fixture_with_findings(include_p2: bool) -> Fixture {
     let pool = create_sqlite_pool("sqlite::memory:")
         .await
         .expect("pool creates");
@@ -246,9 +371,26 @@ async fn fixture() -> Fixture {
     )
     .await
     .expect("reviewer role inserts");
+    let coordinator_role = new_uuid_v4();
+    TaskRoleRepo::create_with_configuration(
+        &*db,
+        CreateTaskRole {
+            id: coordinator_role.clone(),
+            task_id: task_id.clone(),
+            role: "coordinator".to_owned(),
+            coordination_mode: Some(CoordinationMode::Independent),
+            policy_json: "{}".to_owned(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        r#"{"schema_version":1,"display_label":null,"capabilities":["orchestration"],"rework":null}"#,
+    )
+    .await
+    .expect("coordinator role inserts");
     for (role_id, actor_kind, actor_id) in [
         (&implementer_role, ActorKind::Agent, &agent_id),
         (&reviewer_role, ActorKind::Human, &reviewer_id),
+        (&coordinator_role, ActorKind::Human, &owner_id),
     ] {
         RoleMembershipRepo::add(
             &*db,
@@ -725,6 +867,7 @@ async fn fixture() -> Fixture {
     let report_id = new_uuid_v4();
     let report_digest = digest('3');
     let finding_id = new_uuid_v4();
+    let p2_finding_id = new_uuid_v4();
     let content = json!({
         "schema_version": 2,
         "kind": "review_report",
@@ -785,41 +928,81 @@ async fn fixture() -> Fixture {
                 report_digest: report_digest.clone(),
                 created_at: now.clone(),
             },
-            findings: vec![(
-                ReviewFinding {
-                    id: finding_id.clone(),
-                    task_id: task_id.clone(),
-                    repo_id: repo_id.clone(),
-                    range_id: range_id.clone(),
-                    report_artifact_id: report_id.clone(),
-                    ordinal: 0,
-                    label: "F-1".to_owned(),
-                    severity: ReviewFindingSeverity::P1,
-                    title: "Range defect".to_owned(),
-                    evidence: "The exact range contains a defect".to_owned(),
-                    invariant: None,
-                    anchor_commit: head_commit.clone(),
-                    digest: digest('4'),
-                    created_at: now.clone(),
-                },
-                vec![ReviewFindingLocation {
-                    finding_id: finding_id.clone(),
-                    task_id: task_id.clone(),
-                    ordinal: 0,
-                    path: "src/lib.rs".to_owned(),
-                    line_start: Some(1),
-                    line_end: Some(1),
-                    attribution: ReviewLocationAttribution {
-                        kind: ReviewAttributionKind::WorkUnit,
-                        work_unit_id: Some(boundary_id.clone()),
-                        execution_id: Some(boundary_execution_id.clone()),
-                        actor: Some(implementer.clone()),
-                        commit_sha: Some(head_commit.clone()),
-                        integration_id: Some(child_integration.id.clone()),
-                        line_count: 1,
+            findings: {
+                let mut findings = vec![(
+                    ReviewFinding {
+                        id: finding_id.clone(),
+                        task_id: task_id.clone(),
+                        repo_id: repo_id.clone(),
+                        range_id: range_id.clone(),
+                        report_artifact_id: report_id.clone(),
+                        ordinal: 0,
+                        label: "F-1".to_owned(),
+                        severity: ReviewFindingSeverity::P1,
+                        title: "Range defect".to_owned(),
+                        evidence: "The exact range contains a defect".to_owned(),
+                        invariant: None,
+                        anchor_commit: head_commit.clone(),
+                        digest: digest('4'),
+                        created_at: now.clone(),
                     },
-                }],
-            )],
+                    vec![ReviewFindingLocation {
+                        finding_id: finding_id.clone(),
+                        task_id: task_id.clone(),
+                        ordinal: 0,
+                        path: "src/lib.rs".to_owned(),
+                        line_start: Some(1),
+                        line_end: Some(1),
+                        attribution: ReviewLocationAttribution {
+                            kind: ReviewAttributionKind::WorkUnit,
+                            work_unit_id: Some(boundary_id.clone()),
+                            execution_id: Some(boundary_execution_id.clone()),
+                            actor: Some(implementer.clone()),
+                            commit_sha: Some(head_commit.clone()),
+                            integration_id: Some(child_integration.id.clone()),
+                            line_count: 1,
+                        },
+                    }],
+                )];
+                if include_p2 {
+                    findings.push((
+                        ReviewFinding {
+                            id: p2_finding_id.clone(),
+                            task_id: task_id.clone(),
+                            repo_id: repo_id.clone(),
+                            range_id: range_id.clone(),
+                            report_artifact_id: report_id.clone(),
+                            ordinal: 1,
+                            label: "F-2".to_owned(),
+                            severity: ReviewFindingSeverity::P2,
+                            title: "Range nit".to_owned(),
+                            evidence: "A non-blocking range nit is present".to_owned(),
+                            invariant: None,
+                            anchor_commit: head_commit.clone(),
+                            digest: digest('b'),
+                            created_at: now.clone(),
+                        },
+                        vec![ReviewFindingLocation {
+                            finding_id: p2_finding_id.clone(),
+                            task_id: task_id.clone(),
+                            ordinal: 0,
+                            path: "src/lib.rs".to_owned(),
+                            line_start: Some(2),
+                            line_end: Some(2),
+                            attribution: ReviewLocationAttribution {
+                                kind: ReviewAttributionKind::WorkUnit,
+                                work_unit_id: Some(boundary_id.clone()),
+                                execution_id: Some(boundary_execution_id.clone()),
+                                actor: Some(implementer.clone()),
+                                commit_sha: Some(head_commit.clone()),
+                                integration_id: Some(child_integration.id.clone()),
+                                line_count: 1,
+                            },
+                        }],
+                    ));
+                }
+                findings
+            },
             resolutions: Vec::new(),
             expected_checkpoint_version: checkpoint.version,
             next_checkpoint_state: ReviewCheckpointState::Reviewed,
@@ -853,6 +1036,14 @@ async fn fixture() -> Fixture {
     .await
     .expect("reviewer Execution completes");
     let coordinator_execution_id = new_uuid_v4();
+    reserve_coordinator_attempt(
+        &db,
+        &task_id,
+        &coordinator_role,
+        &owner,
+        &coordinator_execution_id,
+    )
+    .await;
     ExecutionRepo::create(
         &*db,
         db::CreateExecution {
@@ -860,7 +1051,7 @@ async fn fixture() -> Fixture {
             task_id: task_id.clone(),
             agent_id: None,
             actor_ref: Some(owner.clone()),
-            role: "implementer".to_owned(),
+            role: "coordinator".to_owned(),
             status: ExecutionStatus::Running,
             stop_reason: None,
             stopped_by: None,
@@ -907,7 +1098,7 @@ async fn fixture() -> Fixture {
              requested_by=?, team_stale=0, updated_at=?
          WHERE task_id=?",
     )
-    .bind(&implementer_role)
+    .bind(&coordinator_role)
     .bind(&owner_id)
     .bind(digest('5'))
     .bind(&envelope)
@@ -919,17 +1110,37 @@ async fn fixture() -> Fixture {
     .await
     .expect("coordination configures");
     let request_id = new_uuid_v4();
+    let task_version: i64 = sqlx::query_scalar("SELECT version FROM task WHERE id=?")
+        .bind(&task_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("Task version reads");
+    let brief_json = serde_json::to_string(&api_types::TaskCoordinationBriefResponse {
+        objective: "Review the exact integrated range".to_owned(),
+        constraints: None,
+        acceptance_criteria: Vec::new(),
+        context: Some(
+            json!({
+                "authorization_version": 1, "task_version": task_version,
+                "team_digest": digest('5'), "envelope_digest": digest('6'),
+                "review_report_artifact_id": report_id, "review_report_digest": report_digest,
+            })
+            .to_string(),
+        ),
+    })
+    .unwrap();
     sqlx::query(
         "INSERT INTO task_coordination_request (
             id, task_id, authorization_version, mode, brief_json, objective_digest,
             request_digest, idempotency_key, state, version, created_at, updated_at,
             kind, review_report_artifact_id, review_report_digest,
             review_producer_execution_id
-         ) VALUES (?, ?, 1, 'prepare_and_execute', '{}', ?, ?, ?,
+         ) VALUES (?, ?, 1, 'prepare_and_execute', ?, ?, ?, ?,
                    'requested', 1, ?, ?, 'review_findings', ?, ?, ?)",
     )
     .bind(&request_id)
     .bind(&task_id)
+    .bind(&brief_json)
     .bind(digest('7'))
     .bind(digest('8'))
     .bind(format!("range-prompt-request:{request_id}"))
@@ -1921,4 +2132,750 @@ async fn answered_range_decision_routes_and_recovers_exact_resume_without_new_tu
     .await
     .unwrap();
     assert_eq!(count, 1);
+}
+
+async fn mixed_p2_finding(fixture: &Fixture) -> String {
+    sqlx::query_scalar("SELECT id FROM review_finding WHERE report_artifact_id=? AND ordinal=1")
+        .bind(&fixture.report_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("mixed fixture P2 finding reads")
+}
+
+async fn finish_range_triage(
+    fixture: &Fixture,
+    service: &TaskCoordinationService,
+    request: &db::TaskCoordinationRequest,
+    decisions: serde_json::Value,
+) {
+    let output = json!({
+        "schema_version": 3,
+        "request_id": request.id,
+        "task_id": request.task_id,
+        "authorization_version": request.authorization_version,
+        "range_review": {
+            "review_report_artifact_id": fixture.report_id,
+            "report_digest": fixture.report_digest,
+            "findings": decisions
+        },
+        "outputs": []
+    })
+    .to_string();
+    let now = now_rfc3339();
+    sqlx::query("UPDATE execution SET status='completed',summary=?,updated_at=? WHERE id=?")
+        .bind(&output)
+        .bind(&now)
+        .bind(&fixture.coordinator_execution_id)
+        .execute(fixture.db.pool())
+        .await
+        .expect("coordinator triage output persists");
+    let execution = ExecutionRepo::get_by_id(&*fixture.db, &fixture.coordinator_execution_id)
+        .await
+        .expect("coordinator Execution reads")
+        .expect("coordinator Execution exists");
+    service
+        .complete_turn(request, &execution)
+        .await
+        .expect("range triage completes");
+    finish_coordinator_attempt(&fixture.db, &fixture.coordinator_execution_id).await;
+}
+
+async fn complete_keep_open_resume(
+    fixture: &Fixture,
+    service: &TaskCoordinationService,
+    paused: &db::TaskCoordinationRequest,
+) -> db::HumanDecisionRequest {
+    complete_range_human_answer(fixture, service, paused, "keep_open").await
+}
+
+async fn complete_range_human_answer(
+    fixture: &Fixture,
+    service: &TaskCoordinationService,
+    paused: &db::TaskCoordinationRequest,
+    answer_option: &str,
+) -> db::HumanDecisionRequest {
+    use db::{
+        HumanDecisionRepo, TaskCoordinationRepo, TaskCoordinationRequestState,
+        UpdateTaskCoordinationRequestState,
+    };
+    use services::human_decision_service::{AnswerDecisionInput, HumanDecisionService};
+
+    let decision_id: String = sqlx::query_scalar(
+        "SELECT id FROM human_decision_request
+         WHERE task_id=? AND source_id=? AND state='open'",
+    )
+    .bind(&fixture.task_id)
+    .bind(&paused.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("open range question reads");
+    let decision = HumanDecisionRepo::get_human_decision_request(&*fixture.db, &decision_id)
+        .await
+        .expect("decision reads")
+        .expect("decision exists");
+    let owner_id: String = sqlx::query_scalar(
+        "SELECT owner_id FROM project WHERE id=(SELECT project_id FROM task WHERE id=?)",
+    )
+    .bind(&fixture.task_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("Project owner reads");
+    let bus = Arc::new(EventBus::new(64));
+    let human = HumanDecisionService::new(Arc::clone(&fixture.db), bus);
+    let answered = human
+        .answer(AnswerDecisionInput {
+            task_id: fixture.task_id.clone(),
+            decision_id,
+            expected_version: decision.version,
+            option_id: answer_option.to_owned(),
+            user_id: owner_id.clone(),
+            note: None,
+        })
+        .await
+        .expect("Human answer persists");
+    let resume_id = answered
+        .decision
+        .resume_request_id
+        .clone()
+        .expect("Human answer binds its resume");
+    let resume = TaskCoordinationRepo::get_task_coordination_request(&*fixture.db, &resume_id)
+        .await
+        .expect("resume reads")
+        .expect("resume exists");
+    let execution_id = new_uuid_v4();
+    let owner = ActorRef::Human(owner_id);
+    let coordinator_role: String = sqlx::query_scalar(
+        "SELECT coordinator_task_role_id FROM task_coordination WHERE task_id=?",
+    )
+    .bind(&fixture.task_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    reserve_coordinator_attempt(
+        &fixture.db,
+        &fixture.task_id,
+        &coordinator_role,
+        &owner,
+        &execution_id,
+    )
+    .await;
+    ExecutionRepo::create(
+        &*fixture.db,
+        db::CreateExecution {
+            id: execution_id.clone(),
+            task_id: fixture.task_id.clone(),
+            agent_id: None,
+            actor_ref: Some(owner.clone()),
+            role: "coordinator".to_owned(),
+            status: ExecutionStatus::Running,
+            stop_reason: None,
+            stopped_by: None,
+            resume_policy: None,
+            stopped_at: None,
+            parent_execution_id: None,
+            harness_session_id: None,
+            agent_message_id: None,
+            last_activity_at: None,
+            summary: None,
+            logs_path: None,
+            before_sha: None,
+            after_sha: None,
+            error: None,
+            executor_config_snapshot_json: None,
+            workspace_id: None,
+            created_at: now_rfc3339(),
+            updated_at: now_rfc3339(),
+        },
+    )
+    .await
+    .expect("workspace-free resume Execution inserts");
+    let now = now_rfc3339();
+    let running = TaskCoordinationRepo::update_task_coordination_request(
+        &*fixture.db,
+        UpdateTaskCoordinationRequestState {
+            id: resume.id.clone(),
+            expected_version: resume.version,
+            state: TaskCoordinationRequestState::Running,
+            wake_id: None,
+            execution_id: Some(execution_id.clone()),
+            plan_artifact_id: None,
+            failure_code: None,
+            failure_message: None,
+            completed_at: None,
+            updated_at: now.clone(),
+            event: Some(event(
+                "task.coordination_request_state_changed",
+                "task_coordination_request",
+                &resume.id,
+                &fixture.task_id,
+                &owner,
+            )),
+        },
+    )
+    .await
+    .expect("resume request binds running");
+    let output = json!({
+        "schema_version": 2,
+        "request_id": running.id,
+        "task_id": running.task_id,
+        "authorization_version": running.authorization_version,
+        "resumes_request_id": paused.id,
+        "human_decision_id": answered.decision.id,
+        "answered_option_id": answer_option,
+        "range_review": {
+            "review_report_artifact_id": fixture.report_id,
+            "report_digest": fixture.report_digest,
+            "decision": answer_option
+        },
+        "outputs": []
+    })
+    .to_string();
+    sqlx::query("UPDATE execution SET status='completed',summary=?,updated_at=? WHERE id=?")
+        .bind(&output)
+        .bind(&now)
+        .bind(&execution_id)
+        .execute(fixture.db.pool())
+        .await
+        .expect("resume Execution completes");
+    let execution = ExecutionRepo::get_by_id(&*fixture.db, &execution_id)
+        .await
+        .expect("resume Execution reads")
+        .expect("resume Execution exists");
+    service
+        .complete_turn(&running, &execution)
+        .await
+        .expect("Human answer resume completes");
+    finish_coordinator_attempt(&fixture.db, &execution_id).await;
+    answered.decision
+}
+
+#[tokio::test]
+async fn mixed_range_triage_creates_p2_correction_while_p1_stays_human() {
+    use db::ReviewLedgerRepo;
+
+    let fixture = mixed_fixture().await;
+    let service =
+        TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+    let original = request(&fixture).await;
+    let p2 = mixed_p2_finding(&fixture).await;
+    finish_range_triage(
+        &fixture,
+        &service,
+        &original,
+        json!([
+            {
+                "finding_id": fixture.finding_id,
+                "disposition": "human",
+                "rationale": "P1 needs an explicit Human decision",
+                "instructions": ""
+            },
+            {
+                "finding_id": p2,
+                "disposition": "correct",
+                "rationale": "The P2 nit is a bounded local correction",
+                "instructions": "Fix the P2 nit on the attributed line"
+            }
+        ]),
+    )
+    .await;
+
+    let p1_disposition: String = sqlx::query_scalar(
+        "SELECT disposition FROM review_finding_triage WHERE finding_id=? AND request_id=?",
+    )
+    .bind(&fixture.finding_id)
+    .bind(&original.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("P1 triage persists");
+    assert_eq!(p1_disposition, "human");
+    let p2_disposition: String = sqlx::query_scalar(
+        "SELECT disposition FROM review_finding_triage WHERE finding_id=? AND request_id=?",
+    )
+    .bind(&p2)
+    .bind(&original.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("P2 triage persists");
+    assert_eq!(p2_disposition, "correct");
+
+    let links: Vec<(String, String)> = sqlx::query_as(
+        "SELECT finding_id, correction_work_unit_id FROM review_correction_link
+         WHERE task_id=? AND report_artifact_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.report_id)
+    .fetch_all(fixture.db.pool())
+    .await
+    .expect("correction links read");
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].0, p2);
+    let p1_links: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM review_correction_link WHERE finding_id=?")
+            .bind(&fixture.finding_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .expect("P1 link count reads");
+    assert_eq!(p1_links, 0, "P1 must never become correction work");
+    let work_unit: (String, Option<String>, Option<String>, i64) = sqlx::query_as(
+        "SELECT role, assigned_actor_kind, assigned_actor_id, requires_integration
+         FROM work_unit WHERE id=?",
+    )
+    .bind(&links[0].1)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("P2 correction WorkUnit reads");
+    assert_eq!(work_unit.0, "implementer");
+    assert_eq!(work_unit.1.as_deref(), Some("agent"));
+    assert_eq!(work_unit.2.as_deref(), Some(fixture.agent_id.as_str()));
+    assert_eq!(work_unit.3, 1);
+    let scoped_repo: String =
+        sqlx::query_scalar("SELECT repo_id FROM work_unit_repository WHERE work_unit_id=?")
+            .bind(&links[0].1)
+            .fetch_one(fixture.db.pool())
+            .await
+            .expect("correction repository scope reads");
+    assert_eq!(scoped_repo, fixture.repo_id);
+
+    let question: (String, String) = sqlx::query_as(
+        "SELECT resume_binding_json, state FROM human_decision_request
+         WHERE task_id=? AND source_id=? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&fixture.task_id)
+    .bind(&original.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("Human question persists");
+    assert_eq!(question.1, "open");
+    let binding: serde_json::Value = serde_json::from_str(&question.0).expect("binding JSON");
+    let human_ids = binding["source_subject"]["human_finding_ids"]
+        .as_array()
+        .expect("Human IDs bind");
+    assert_eq!(human_ids.len(), 1);
+    assert_eq!(human_ids[0].as_str(), Some(fixture.finding_id.as_str()));
+    let resolutions: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM review_finding_resolution WHERE finding_id=?")
+            .bind(&fixture.finding_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .expect("P1 resolution count reads");
+    assert_eq!(resolutions, 0, "P1 remains unresolved");
+    let coverage = services::review_range::coverage::evaluate_coverage(
+        &ReviewLedgerRepo::load_review_coverage_rows(
+            &*fixture.db,
+            &fixture.task_id,
+            &fixture.repo_id,
+        )
+        .await
+        .expect("coverage rows read"),
+        &services::review_range::coverage::CommitFacts {
+            candidate: fixture.head_commit.clone(),
+            ancestors_of: [(
+                fixture.head_commit.clone(),
+                [("base-sha".to_owned()), (fixture.head_commit.clone())]
+                    .into_iter()
+                    .collect(),
+            )]
+            .into_iter()
+            .collect(),
+            distance_to_candidate: [("base-sha".to_owned(), 1)].into_iter().collect(),
+            base_tree: "base-tree".to_owned(),
+            candidate_tree: "head-tree".to_owned(),
+        },
+    );
+    assert!(
+        matches!(
+            coverage.status,
+            services::review_range::coverage::ReviewCoverageStatus::Blocked
+                | services::review_range::coverage::ReviewCoverageStatus::FindingsOpen
+        ),
+        "the open P1 finding keeps review coverage blocked: {:?}",
+        coverage.status
+    );
+    assert!(
+        coverage.open_finding_ids.contains(&fixture.finding_id),
+        "P1 remains an open coverage finding: {:?}",
+        coverage.open_finding_ids
+    );
+}
+
+#[tokio::test]
+async fn keep_open_resume_records_hold_without_duplicating_correction_or_budget() {
+    let fixture = mixed_fixture().await;
+    let service =
+        TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+    let original = request(&fixture).await;
+    let p2 = mixed_p2_finding(&fixture).await;
+    finish_range_triage(
+        &fixture,
+        &service,
+        &original,
+        json!([
+            {
+                "finding_id": fixture.finding_id,
+                "disposition": "human",
+                "rationale": "P1 needs an explicit Human decision",
+                "instructions": ""
+            },
+            {
+                "finding_id": p2,
+                "disposition": "correct",
+                "rationale": "The P2 nit is a bounded local correction",
+                "instructions": "Fix the P2 nit on the attributed line"
+            }
+        ]),
+    )
+    .await;
+    let answered = complete_keep_open_resume(&fixture, &service, &original).await;
+    assert_eq!(answered.answered_option_id.as_deref(), Some("keep_open"));
+    let hold: (String, String, String) = sqlx::query_as(
+        "SELECT id, finding_id, finding_digest FROM review_finding_hold WHERE task_id=?",
+    )
+    .bind(&fixture.task_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("keep_open hold persists");
+    assert_eq!(hold.1, fixture.finding_id);
+    assert_eq!(hold.2, digest('4'));
+    let links: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM review_correction_link
+         WHERE task_id=? AND report_artifact_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.report_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("correction link count reads");
+    assert_eq!(links, 1, "keep_open must not duplicate the P2 correction");
+    let rounds: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM review_rework_round WHERE task_id=? AND report_artifact_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.report_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("rework round count reads");
+    assert_eq!(rounds, 1, "keep_open must not consume another rework round");
+    let request_state: String =
+        sqlx::query_scalar("SELECT state FROM task_coordination_request WHERE id=?")
+            .bind(&original.id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .expect("paused request state reads");
+    assert_eq!(request_state, "triaged");
+}
+
+#[tokio::test]
+async fn legacy_mixed_triage_recovery_creates_missing_p2_once_without_fake_answer() {
+    use db::HumanDecisionRepo;
+
+    let fixture = mixed_fixture().await;
+    let service =
+        TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+    let original = request(&fixture).await;
+    let p2 = mixed_p2_finding(&fixture).await;
+    finish_range_triage(
+        &fixture,
+        &service,
+        &original,
+        json!([{
+            "finding_id": fixture.finding_id,
+            "disposition": "human",
+            "rationale": "P1 needs an explicit Human decision",
+            "instructions": ""
+        }]),
+    )
+    .await;
+    complete_keep_open_resume(&fixture, &service, &original).await;
+    let now = now_rfc3339();
+    sqlx::query(
+        "INSERT INTO review_finding_triage (
+            finding_id, request_id, task_id, report_artifact_id, execution_id,
+            authorization_version, disposition, rationale, instructions, created_at
+         ) VALUES (?,?,?,?,?,?, 'correct', ?, ?, ?)",
+    )
+    .bind(&p2)
+    .bind(&original.id)
+    .bind(&fixture.task_id)
+    .bind(&fixture.report_id)
+    .bind(&fixture.coordinator_execution_id)
+    .bind(original.authorization_version)
+    .bind("Legacy triage recorded P2 as a bounded correction")
+    .bind("Fix the P2 nit")
+    .bind(&now)
+    .execute(fixture.db.pool())
+    .await
+    .expect("legacy P2 correct triage row persists");
+
+    let original_decision_id: String =
+        sqlx::query_scalar("SELECT id FROM human_decision_request WHERE task_id=? AND source_id=?")
+            .bind(&fixture.task_id)
+            .bind(&original.id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .expect("original keep_open decision reads");
+    let original_decision =
+        HumanDecisionRepo::get_human_decision_request(&*fixture.db, &original_decision_id)
+            .await
+            .expect("original decision reads")
+            .expect("original decision exists");
+    assert_eq!(original_decision.state, db::HumanDecisionState::Answered);
+    assert_eq!(
+        original_decision.answered_option_id.as_deref(),
+        Some("keep_open")
+    );
+
+    let turns_before: i64 =
+        sqlx::query_scalar("SELECT turn_count FROM task_coordination WHERE task_id=?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .expect("turn count reads");
+
+    assert!(
+        service
+            .process_pending_review_findings_requests(10)
+            .await
+            .expect("legacy recovery scan succeeds")
+            >= 1
+    );
+    let links: Vec<String> = sqlx::query_scalar(
+        "SELECT finding_id FROM review_correction_link
+         WHERE task_id=? AND report_artifact_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.report_id)
+    .fetch_all(fixture.db.pool())
+    .await
+    .expect("recovered links read");
+    assert_eq!(links, vec![p2.clone()]);
+    let hold_uses: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM review_finding_hold_use WHERE request_id=? AND finding_id=?",
+    )
+    .bind(&original.id)
+    .bind(&fixture.finding_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("hold use count reads");
+    assert_eq!(hold_uses, 1);
+    let open_decisions: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM human_decision_request
+         WHERE task_id=? AND source_id=? AND state='open'",
+    )
+    .bind(&fixture.task_id)
+    .bind(&original.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("open decision count reads");
+    assert_eq!(
+        open_decisions, 0,
+        "recovery never leaves or fakes a question"
+    );
+    let decision_after =
+        HumanDecisionRepo::get_human_decision_request(&*fixture.db, &original_decision_id)
+            .await
+            .expect("decision rereads")
+            .expect("decision exists");
+    assert_eq!(decision_after.state, db::HumanDecisionState::Answered);
+    assert_eq!(
+        decision_after.answered_option_id.as_deref(),
+        Some("keep_open")
+    );
+    let turns_after: i64 =
+        sqlx::query_scalar("SELECT turn_count FROM task_coordination WHERE task_id=?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .expect("turn count rereads");
+    assert_eq!(
+        turns_after, turns_before,
+        "recovery is not a coordination turn"
+    );
+    let work_units: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT correction_work_unit_id) FROM review_correction_link
+         WHERE task_id=? AND report_artifact_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.report_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("correction WorkUnit count reads");
+
+    assert_eq!(
+        service
+            .process_pending_review_findings_requests(10)
+            .await
+            .expect("legacy recovery replay succeeds"),
+        0
+    );
+    let links_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM review_correction_link
+         WHERE task_id=? AND report_artifact_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.report_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("replayed links read");
+    assert_eq!(links_after, 1);
+    let work_units_after: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT correction_work_unit_id) FROM review_correction_link
+         WHERE task_id=? AND report_artifact_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.report_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("replayed WorkUnit count reads");
+    assert_eq!(work_units_after, work_units);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT turn_count FROM task_coordination WHERE task_id=?")
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .expect("final turn count reads"),
+        turns_before
+    );
+}
+
+#[tokio::test]
+async fn human_correct_appends_only_the_human_finding_and_replays_once() {
+    use db::{HumanDecisionRepo, ReviewLedgerRepo, TaskCoordinationRepo};
+    let fixture = fixture_with_findings(true).await;
+    let service =
+        TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+    let original = request(&fixture).await;
+    let p2 = mixed_p2_finding(&fixture).await;
+    finish_range_triage(&fixture, &service, &original, json!([
+        {"finding_id": fixture.finding_id, "disposition": "human", "rationale": "Explicit Human correction decision required", "instructions": ""},
+        {"finding_id": p2, "disposition": "correct", "rationale": "Authorized local correction", "instructions": "Fix the attributed P2 line"}
+    ])).await;
+    let decision = complete_range_human_answer(&fixture, &service, &original, "correct").await;
+    let batch: (String, String, String) = sqlx::query_as(
+        "SELECT source_kind, source_id, finding_ids_json FROM review_correction_batch WHERE task_id=?"
+    ).bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();
+    assert_eq!(batch.0, "human_decision_correct");
+    assert_eq!(batch.1, decision.id);
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&batch.2).unwrap(),
+        vec![fixture.finding_id.clone()]
+    );
+    let links: Vec<(String, String)> = sqlx::query_as(
+        "SELECT finding_id, correction_work_unit_id FROM review_correction_link WHERE task_id=? ORDER BY finding_id"
+    ).bind(&fixture.task_id).fetch_all(fixture.db.pool()).await.unwrap();
+    assert_eq!(links.len(), 2);
+    assert_ne!(links[0].1, links[1].1);
+    assert_eq!(
+        ReviewLedgerRepo::count_review_rework_rounds(&*fixture.db, &fixture.task_id)
+            .await
+            .unwrap(),
+        2
+    );
+    let resumed = HumanDecisionRepo::get_human_decision_request(&*fixture.db, &decision.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let resume = TaskCoordinationRepo::get_task_coordination_request(
+        &*fixture.db,
+        resumed.resume_request_id.as_ref().unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let execution = ExecutionRepo::get_by_id(&*fixture.db, resume.execution_id.as_ref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    service.complete_turn(&resume, &execution).await.unwrap();
+    assert_eq!(
+        ReviewLedgerRepo::count_review_rework_rounds(&*fixture.db, &fixture.task_id)
+            .await
+            .unwrap(),
+        2
+    );
+    let links_after: Vec<(String, String)> = sqlx::query_as(
+        "SELECT finding_id, correction_work_unit_id FROM review_correction_link WHERE task_id=? ORDER BY finding_id"
+    ).bind(&fixture.task_id).fetch_all(fixture.db.pool()).await.unwrap();
+    assert_eq!(
+        links_after, links,
+        "a replay preserves exact canonical links"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM review_finding_resolution WHERE task_id=?"
+        )
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap(),
+        0,
+        "correction creation never resolves a finding"
+    );
+}
+
+#[tokio::test]
+async fn hold_use_rechecks_revoked_authority_at_the_write() {
+    use db::ReviewLedgerRepo;
+    let fixture = fixture_with_findings(true).await;
+    let service =
+        TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+    let original = request(&fixture).await;
+    let p2 = mixed_p2_finding(&fixture).await;
+    finish_range_triage(&fixture, &service, &original, json!([
+        {"finding_id": fixture.finding_id, "disposition": "human", "rationale": "Human evidence remains necessary", "instructions": ""},
+        {"finding_id": p2, "disposition": "correct", "rationale": "Authorized local correction", "instructions": "Fix the attributed P2 line"}
+    ])).await;
+    complete_keep_open_resume(&fixture, &service, &original).await;
+    let hold_id: String = sqlx::query_scalar(
+        "SELECT id FROM review_finding_hold_current WHERE task_id=? AND finding_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.finding_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    let receipt = db::CreateReviewFindingHoldUse {
+        id: new_uuid_v4(),
+        hold_id,
+        task_id: fixture.task_id.clone(),
+        request_id: original.id.clone(),
+        report_artifact_id: fixture.report_id.clone(),
+        execution_id: fixture.coordinator_execution_id.clone(),
+        authorization_version: original.authorization_version,
+        finding_id: fixture.finding_id.clone(),
+        created_at: now_rfc3339(),
+    };
+    // Simulate revocation committing after the valid preflight above.
+    sqlx::query("UPDATE task_coordination SET revoked_at=? WHERE task_id=?")
+        .bind(now_rfc3339())
+        .bind(&fixture.task_id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let error = ReviewLedgerRepo::record_review_finding_hold_use(&*fixture.db, receipt)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("current valid hold"),
+        "unexpected refusal: {error}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM review_finding_hold_use WHERE task_id=?"
+        )
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM review_finding_resolution WHERE task_id=?"
+        )
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap(),
+        0
+    );
 }

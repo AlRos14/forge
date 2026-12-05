@@ -2175,6 +2175,7 @@ impl TaskCoordinationService {
         let retried = self
             .process_failed_range_review_findings_retries(limit)
             .await?;
+        let recovered = self.recover_triaged_range_reports(limit).await?;
         let rows = sqlx::query(
             "SELECT source.report_id,source.task_id
              FROM task_review_coordination_source_current source
@@ -2243,7 +2244,7 @@ impl TaskCoordinationService {
                 }
             }
         }
-        Ok(created + retried)
+        Ok(created + retried + recovered)
     }
 
     /// Resolves the exact producer Execution for a quality source Artifact into

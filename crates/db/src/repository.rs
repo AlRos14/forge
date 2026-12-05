@@ -3407,6 +3407,16 @@ pub trait HumanDecisionRepo: Send + Sync {
         updated_at: &str,
         event: Option<CreateDomainEvent>,
     ) -> Result<HumanDecisionWrite>;
+    /// Supersede an unanswered range question only while every exact bound
+    /// Human finding has a recorded hold use that remains currently valid.
+    /// Proof and the state transition are revalidated in one write transaction.
+    async fn supersede_held_range_decision(
+        &self,
+        id: &str,
+        expected_version: i64,
+        updated_at: &str,
+        event: Option<CreateDomainEvent>,
+    ) -> Result<HumanDecisionWrite>;
     /// Record the exact `human_decision_resume` request once, on an answered row.
     async fn bind_human_decision_resume_request(
         &self,
@@ -3858,6 +3868,9 @@ pub struct ReviewFindingFilter {
 pub struct ApplyReviewTriage {
     pub aggregate: CreateTaskReviewTriage,
     pub findings: Vec<ReviewFindingTriage>,
+    /// Exact prior keep_open holds reused by this triage. Inserted in the same
+    /// transaction as the triage rows they describe.
+    pub hold_uses: Vec<CreateReviewFindingHoldUse>,
     pub corrections: Option<ApplyReviewCorrections>,
     pub recheck: Option<UpsertQueuedReviewCheckpoint>,
     pub expected_request_version: i64,
@@ -3867,6 +3880,16 @@ pub struct ApplyReviewTriage {
 #[derive(Debug, Clone)]
 pub struct ApplyReviewCorrections {
     pub round: ReviewReworkRound,
+    pub work_units: Vec<CreateWorkUnit>,
+    pub dependencies: Vec<AddWorkUnitDependency>,
+    pub links: Vec<ReviewCorrectionLink>,
+    pub max_rework_rounds: i64,
+    pub events: Vec<CreateDomainEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyReviewCorrectionBatch {
+    pub batch: CreateReviewCorrectionBatch,
     pub work_units: Vec<CreateWorkUnit>,
     pub dependencies: Vec<AddWorkUnitDependency>,
     pub links: Vec<ReviewCorrectionLink>,
@@ -3947,5 +3970,32 @@ pub trait ReviewLedgerRepo: Send + Sync {
         &self,
         input: ApplyReviewCorrections,
     ) -> Result<ReviewReworkRound>;
+    async fn apply_review_correction_batch(
+        &self,
+        input: ApplyReviewCorrectionBatch,
+    ) -> Result<ReviewCorrectionBatch>;
+    async fn list_review_finding_holds(
+        &self,
+        task_id: &str,
+        finding_id: &str,
+        finding_digest: &str,
+    ) -> Result<Vec<ReviewFindingHold>>;
+    async fn create_review_finding_hold(
+        &self,
+        input: CreateReviewFindingHold,
+    ) -> Result<ReviewFindingHold>;
+    async fn record_review_finding_hold_use(
+        &self,
+        input: CreateReviewFindingHoldUse,
+    ) -> Result<ReviewFindingHoldUse>;
+    async fn list_review_finding_hold_uses(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<ReviewFindingHoldUse>>;
+    async fn get_review_correction_batch_by_idempotency(
+        &self,
+        task_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<ReviewCorrectionBatch>>;
     async fn count_review_rework_rounds(&self, task_id: &str) -> Result<i64>;
 }

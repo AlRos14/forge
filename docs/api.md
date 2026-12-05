@@ -1042,3 +1042,16 @@ conflict. Range-correction workspace preparation, local integration, and review
 use the normal Task dispatch and WorkUnit contracts. Checkpoint release requires
 a current passing integrated range and explicit valid resolutions for blocking
 findings; technical completion alone leaves the consumer pending.
+
+
+Mixed range triage exposes `review_triage[].retained_hold_finding_ids` in the
+Task coordination overview. These are explicit hold-use receipts whose prior
+Human decision remains valid under the current authority and review policy.
+Clients must not derive current applicability from historical `keep_open`
+answers alone. A retained hold keeps the finding open and does not satisfy
+review coverage, a required check or a Gate. Authorized local corrections may
+continue independently of Human-routed findings.
+
+`review_triage[].reviewed_repo_id` identifies the exact repository for range
+reports (null for result-based reviews). Clients scope mixed-finding progress to
+that repository rather than importing unrelated findings from the Task.

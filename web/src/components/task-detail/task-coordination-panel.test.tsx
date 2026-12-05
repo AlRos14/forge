@@ -43,6 +43,18 @@ vi.mock('@/api/hooks', () => ({
     isError: mocks.state.workUnitsState === 'error',
     refetch: vi.fn(),
   }),
+  useTaskReviewFindingsQuery: () => ({
+    data: { items: [], next_cursor: null },
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useTaskHumanDecisionsQuery: () => ({
+    data: { items: [], next_cursor: null },
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
   useTaskReworkAutomationQuery: () => ({
     data: { items: [] },
     isError: false,

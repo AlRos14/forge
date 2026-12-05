@@ -11,6 +11,8 @@ import {
   useTaskCoordinationPlanQuery,
   useTaskCoordinationQuery,
   useTaskCoordinationRequestQuery,
+  useTaskHumanDecisionsQuery,
+  useTaskReviewFindingsQuery,
   useTaskReworkAutomationQuery,
   useTaskWorkUnitsQuery,
 } from '@/api/hooks'
@@ -250,6 +252,8 @@ export function TaskCoordinationPanel({
   }, [overview?.latest_request, plan, planRequestQuery.data])
   const workUnitsQuery = useTaskWorkUnitsQuery(task.id)
   const reworkAutomationQuery = useTaskReworkAutomationQuery(task.id)
+  const reviewFindingsQuery = useTaskReviewFindingsQuery(task.id)
+  const humanDecisionsQuery = useTaskHumanDecisionsQuery(task.id)
   const automationIntentsState = reworkAutomationQuery.isError
     ? 'error'
     : reworkAutomationQuery.data === undefined
@@ -260,6 +264,18 @@ export function TaskCoordinationPanel({
     : workUnitsQuery.data === undefined
       ? 'loading'
       : 'loaded'
+  const reviewFindingsState = reviewFindingsQuery.isError
+    ? 'error'
+    : reviewFindingsQuery.data === undefined
+      ? 'loading'
+      : 'loaded'
+  const humanDecisionsState = humanDecisionsQuery.isError
+    ? 'error'
+    : humanDecisionsQuery.data === undefined
+      ? 'loading'
+      : 'loaded'
+  const reviewFindingItems = reviewFindingsQuery.data?.items ?? []
+  const humanDecisions = humanDecisionsQuery.data?.items ?? []
   const authorize = useAuthorizeTaskCoordination()
   const requestTurn = useRequestTaskCoordinationTurn()
   const createIntervention = useCreateTaskIntervention()
@@ -367,6 +383,10 @@ export function TaskCoordinationPanel({
         automationIntentsState,
         workUnits: workUnitsQuery.data ?? [],
         workUnitsState,
+        reviewFindings: reviewFindingItems,
+        reviewFindingsState,
+        humanDecisions,
+        humanDecisionsState,
       })
     : null
   const reviewFindingsProjection = overview
@@ -377,6 +397,10 @@ export function TaskCoordinationPanel({
         automationIntentsState,
         workUnits: workUnitsQuery.data ?? [],
         workUnitsState,
+        reviewFindings: reviewFindingItems,
+        reviewFindingsState,
+        humanDecisions,
+        humanDecisionsState,
       })
     : null
   const typedRequestProjection = overview
@@ -813,14 +837,24 @@ export function TaskCoordinationPanel({
                 </Button>
               ) : null}
               {(reviewFindingsProjection || typedRequestProjection) &&
-              (reworkAutomationQuery.isError || workUnitsQuery.isError) ? (
+              (reworkAutomationQuery.isError ||
+                workUnitsQuery.isError ||
+                reviewFindingsQuery.isError ||
+                humanDecisionsQuery.isError) ? (
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={reworkAutomationQuery.isFetching || workUnitsQuery.isFetching}
+                  disabled={
+                    reworkAutomationQuery.isFetching ||
+                    workUnitsQuery.isFetching ||
+                    reviewFindingsQuery.isFetching ||
+                    humanDecisionsQuery.isFetching
+                  }
                   onClick={() => {
                     if (reworkAutomationQuery.isError) void reworkAutomationQuery.refetch()
                     if (workUnitsQuery.isError) void workUnitsQuery.refetch()
+                    if (reviewFindingsQuery.isError) void reviewFindingsQuery.refetch()
+                    if (humanDecisionsQuery.isError) void humanDecisionsQuery.refetch()
                   }}
                 >
                   Retry continuation evidence
@@ -1327,6 +1361,51 @@ export function TaskCoordinationPanel({
                   approve the ReviewReport, satisfy a Gate, or set TaskLifecycle to done.
                 </p>
               ) : null}
+              {reviewFindingsProjection.pendingHumanDecision ? (
+                <p className="break-words text-sm text-amber-800 dark:text-amber-200">
+                  Human question pending: {reviewFindingsProjection.pendingHumanDecision.question}
+                </p>
+              ) : reviewFindingsProjection.findingProgress.length &&
+                reviewFindingsProjection.humanDecisionState === 'loaded' ? (
+                <p className="text-xs text-muted-foreground">
+                  No Human question is pending in the loaded decision records. Open findings below
+                  remain open; held findings are not resolved.
+                </p>
+              ) : reviewFindingsProjection.findingProgress.length ? (
+                <p className="text-xs text-muted-foreground">
+                  {reviewFindingsProjection.humanDecisionState === 'error'
+                    ? 'Human decision records could not be loaded. Forge does not infer that a finding is held or pending.'
+                    : 'Human decision records are loading. Forge does not infer that a finding is held or pending yet.'}
+                </p>
+              ) : null}
+              {reviewFindingsProjection.findingProgress.length ? (
+                <p className="break-words text-xs text-muted-foreground">
+                  {reviewFindingsProjection.findingProgress.length} open finding
+                  {reviewFindingsProjection.findingProgress.length === 1 ? '' : 's'}
+                  {reviewFindingsProjection.heldFindings.length
+                    ? ` · ${reviewFindingsProjection.heldFindings.length} held by recorded decisions`
+                    : ''}
+                  {reviewFindingsProjection.actionableHumanFindings.length
+                    ? ` · ${reviewFindingsProjection.actionableHumanFindings.length} without a recorded Human decision`
+                    : ''}
+                  {reviewFindingsProjection.correctionWorkUnits.length
+                    ? ` · ${reviewFindingsProjection.correctionWorkUnits.length} exact correction WorkUnit${reviewFindingsProjection.correctionWorkUnits.length === 1 ? '' : 's'}`
+                    : ''}
+                </p>
+              ) : null}
+              {reviewFindingsProjection.correctionWorkUnits.length ? (
+                <p className="break-words text-xs text-muted-foreground">
+                  Correction progress:{' '}
+                  {reviewFindingsProjection.correctionWorkUnits
+                    .map(
+                      (unit) =>
+                        `${unit.id} (${unit.status}${
+                          unit.readiness.active_execution_ids.length ? ', active Execution' : ''
+                        })`,
+                    )
+                    .join(', ')}
+                </p>
+              ) : null}
               {reviewFindingsProjection.blockers.length ? (
                 <ul className="list-disc space-y-1 pl-5 text-xs text-amber-800 dark:text-amber-200">
                   {reviewFindingsProjection.blockers.map((blocker) => (
@@ -1347,6 +1426,20 @@ export function TaskCoordinationPanel({
                   {request.execution_id ? (
                     <p>Coordinator Execution: {request.execution_id}</p>
                   ) : null}
+                  {reviewFindingsProjection.findingProgress.slice(0, 8).map((progress) => (
+                    <p key={progress.finding.id}>
+                      {progress.finding.severity} finding {progress.finding.id} ·{' '}
+                      {progress.statusLabel} · report {progress.finding.report_artifact_id}
+                    </p>
+                  ))}
+                  {reviewFindingsProjection.correctionWorkUnits.map((unit) => (
+                    <p key={unit.id}>
+                      Correction WorkUnit {unit.id} · {unit.status}
+                      {unit.readiness.active_execution_ids.length
+                        ? ` · active Execution ${unit.readiness.active_execution_ids.join(', ')}`
+                        : ''}
+                    </p>
+                  ))}
                   <div className="flex flex-wrap gap-2">
                     {reviewFindingsProjection.reportId ? (
                       <CopyReferenceButton
@@ -1894,7 +1987,7 @@ export function TaskCoordinationPanel({
                     ? 'Fresh review WorkUnit recorded'
                     : triage.disposition === 'defer'
                       ? 'Findings deferred for follow-up'
-                      : 'Human decision requested'}
+                      : 'Human-routed findings recorded (historical)'}
               </p>
               <p className="mt-2 whitespace-pre-wrap">{triage.rationale}</p>
               <p className="mt-2 whitespace-pre-wrap text-muted-foreground">
