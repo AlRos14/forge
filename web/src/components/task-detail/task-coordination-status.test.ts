@@ -1030,3 +1030,25 @@ describe('coordination next action', () => {
     ).toBeNull()
   })
 })
+
+it('shows actual running work after a Human continuation completes, with no inferred start', () => {
+  const unit = workUnit()
+  unit.readiness!.active_execution_ids = ['execution-1']
+  const resumed = request({ kind: 'human_decision_resume', state: 'triaged' })
+  const running = deriveCoordinationNextAction(overview(), resumed, null, {
+    workUnits: [unit],
+    workUnitsState: 'loaded',
+  })
+  expect(running.summary).toBe('The team is working.')
+  const loading = deriveCoordinationNextAction(overview(), resumed, null, {
+    workUnits: [unit],
+    workUnitsState: 'loading',
+  })
+  expect(loading.summary).not.toBe('The team is working.')
+  unit.readiness!.active_execution_ids = []
+  const idle = deriveCoordinationNextAction(overview(), resumed, null, {
+    workUnits: [unit],
+    workUnitsState: 'loaded',
+  })
+  expect(idle.summary).not.toBe('The team is working.')
+})

@@ -68,6 +68,8 @@ source version is 0.9.3.
 - Route answered Human decisions to the exact coordination-request event entity.
   Recover already-pending continuations with one canonical event, preserving
   the original event, answer, authorization, request and charged turn.
+- Collapse answered decisions as history and show actual active WorkUnit
+  execution as the current team progress after a Human continuation completes.
 - Keep Task Overview focused on the current decision and continuation; distinguish
   queued resumes from running Agents and new planning. Hide unrelated setup and
   intervention forms behind advanced controls, and keep loading/error states

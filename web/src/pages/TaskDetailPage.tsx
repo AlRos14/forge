@@ -446,7 +446,7 @@ export function TaskDetailPage({
           ← Project board
         </Link>
         <div className="flex flex-wrap items-start gap-3">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
             <h1 className="break-words text-2xl font-semibold">{task.title}</h1>
             {task.description ? (
               <MarkdownView

@@ -296,7 +296,9 @@ export function TaskJourneyPanel({
           aria-labelledby="journey-blockers-title"
         >
           <h3 id="journey-blockers-title" className="font-medium">
-            Why Forge is stopped or waiting
+            {journey.activeActors.length
+              ? 'Other work is waiting'
+              : 'Why Forge is stopped or waiting'}
           </h3>
           <ul className="mt-1 list-disc space-y-1 pl-5">
             {blockers.slice(0, 4).map((blocker, index) => (

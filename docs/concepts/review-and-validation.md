@@ -306,3 +306,7 @@ historical evidence. Its retry ledger allows one repair per source, uses the
 normal turn budget, and excludes stale, paused, revoked, superseded, already
 triaged, and Project batch sources. It never interprets the rejected aggregate
 response as finding-level decisions.
+
+Answered decisions are collapsed as history in Overview. Once their continuation
+is recorded, current WorkUnit readiness supplies the active-work banner; a saved
+answer alone never implies that an Agent has started.

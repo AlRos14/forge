@@ -556,6 +556,24 @@ export function deriveCoordinationNextAction(
   }
 
   const typedRequest = deriveTypedCoordinationProjection(overview, request)
+  if (request?.kind === 'human_decision_resume' && request.state === 'triaged') {
+    const runningUnits =
+      reviewContext.workUnitsState === 'loaded'
+        ? (reviewContext.workUnits ?? []).filter(
+            (unit) =>
+              unit.status === 'open' && (unit.readiness?.active_execution_ids.length ?? 0) > 0,
+          )
+        : []
+    if (runningUnits.length) {
+      return {
+        summary: 'The team is working.',
+        detail: `${runningUnits.length} work ${runningUnits.length === 1 ? 'item is' : 'items are'} running. Forge continues the existing work automatically.`,
+        owner: 'Team',
+        kind: 'wait',
+        tone: 'wait',
+      }
+    }
+  }
   if (typedRequest) return typedRequest.action
 
   if (isTurnBudgetExhausted(overview)) {

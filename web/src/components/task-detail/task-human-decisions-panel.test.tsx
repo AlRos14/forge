@@ -6,13 +6,25 @@ import type {
   TaskCoordinationRequestResponse,
   Task,
 } from '@/types/generated'
-import { TaskHumanDecisionCard, describeDecisionContinuation } from './task-human-decisions-panel'
+import {
+  TaskHumanDecisionCard,
+  TaskHumanDecisionsPanel,
+  describeDecisionContinuation,
+} from './task-human-decisions-panel'
 
-const answer = vi.hoisted(() => ({ mutateAsync: vi.fn(), isPending: false }))
+const answer = vi.hoisted(() => ({
+  mutateAsync: vi.fn(),
+  isPending: false,
+  items: [] as HumanDecisionResponse[],
+}))
 
 vi.mock('@/api/hooks', () => ({
   useAnswerHumanDecision: () => answer,
-  useTaskHumanDecisionsQuery: () => ({ data: { items: [] }, isLoading: false, isError: false }),
+  useTaskHumanDecisionsQuery: () => ({
+    data: { items: answer.items },
+    isLoading: false,
+    isError: false,
+  }),
   useTaskCoordinationRequestQuery: () => ({
     data: null,
     isLoading: false,
@@ -230,4 +242,15 @@ describe('TaskHumanDecisionCard', () => {
     expect(screen.queryByText(/correction WorkUnit was created/i)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
   })
+})
+
+it('keeps answered decisions collapsed so current work stays above the history', () => {
+  answer.items = [decision({ state: 'answered', answered_option_id: 'b' })]
+  render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+  const summary = screen.getByText(/Decision recorded/)
+  expect((summary.parentElement as HTMLDetailsElement).open).toBe(false)
+  fireEvent.click(summary)
+  expect((summary.parentElement as HTMLDetailsElement).open).toBe(true)
+  expect(screen.getByText('Chosen')).toBeTruthy()
+  answer.items = []
 })

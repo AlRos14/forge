@@ -451,15 +451,24 @@ export function TaskHumanDecisionsPanel({
   const items = [...(query.data?.items ?? [])].sort(
     (left, right) => Number(right.state === 'open') - Number(left.state === 'open'),
   )
+  const openItems = items.filter((decision) => decision.state === 'open')
+  const closedItems = items.filter((decision) => decision.state !== 'open')
+  const latestClosed = closedItems[0]
+  const chosenLabel = latestClosed?.options.find(
+    (option) => option.id === latestClosed.answered_option_id,
+  )?.label
+  const showHeading = openItems.length > 0 || query.isLoading || query.isError
   if (!query.isLoading && !query.isError && items.length === 0) return null
   return (
     <section
       className="min-w-0 space-y-3 rounded-lg border p-4"
       aria-labelledby="human-decisions-title"
     >
-      <h3 id="human-decisions-title" className="font-semibold">
-        Decisions for a person
-      </h3>
+      {showHeading ? (
+        <h3 id="human-decisions-title" className="font-semibold">
+          Decisions for a person
+        </h3>
+      ) : null}
       {query.isLoading ? <p className="text-sm text-muted-foreground">Loading decisions…</p> : null}
       {query.isError ? (
         <div
@@ -472,7 +481,7 @@ export function TaskHumanDecisionsPanel({
           </Button>
         </div>
       ) : null}
-      {items.map((decision) => (
+      {openItems.map((decision) => (
         <TaskHumanDecisionEntry
           key={`${decision.id}:${decision.version}`}
           task={task}
@@ -480,6 +489,28 @@ export function TaskHumanDecisionsPanel({
           canAuthority={canAuthority}
         />
       ))}
+      {closedItems.length ? (
+        <details>
+          <summary
+            id={showHeading ? undefined : 'human-decisions-title'}
+            className="cursor-pointer text-sm font-medium"
+          >
+            {closedItems.length === 1
+              ? `Decision recorded${chosenLabel ? ` · ${chosenLabel}` : ''}`
+              : `Recorded decisions (${closedItems.length})`}
+          </summary>
+          <div className="mt-3 space-y-3">
+            {closedItems.map((decision) => (
+              <TaskHumanDecisionEntry
+                key={`${decision.id}:${decision.version}`}
+                task={task}
+                decision={decision}
+                canAuthority={canAuthority}
+              />
+            ))}
+          </div>
+        </details>
+      ) : null}
     </section>
   )
 }

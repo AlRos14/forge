@@ -225,7 +225,7 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
         ? 'The exact disposition and its durable continuation records are shown in Current request. Triage does not approve a ReviewReport or satisfy a Gate.'
         : 'This request is bound to an exact ReviewReport; it is not preparing a WorkUnit plan. Its status and evidence are shown in Current request.',
     }
-  } else if (typedRequest) {
+  } else if (typedRequest && (typedRequest.request.state !== 'triaged' || !plan?.materialization)) {
     planStage = {
       id: 'plan',
       title: 'Plan',
