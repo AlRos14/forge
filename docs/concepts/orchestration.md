@@ -154,18 +154,21 @@ scope, an uncertain provider start, and unrelated Task blocks remain fenced.
 A typed availability failure does not consume the ordinary cognitive-failure
 retry budget. Its failed technical Execution and actual token usage remain
 recorded. A quota rejection when starting a commit reminder retains the main
-turn's actual usage. Orchestrator wakes wait durably until their availability deadline
-rather than immediately spending ordinary failure retries. Existing attempts
+turn's actual usage. Orchestrator wakes wait durably until their availability
+deadline rather than immediately spending ordinary failure retries. Existing attempts
 and admitted coordination turns are never refunded or reset; each renewed
 coordinator admission still obeys the current turn budget.
 
 The coordination counter is a distinct bound. At `turn_count == max_turns`,
 Forge rejects new coordinator turns. It does not cancel already admitted work,
 approve a review, release a Gate, or mark the Task delivered. Reauthorization
-and quota recovery do not reset this counter. The current public authorization
-contract exposes the limit but does not offer a turn-budget renewal control;
-there is no automatic increase. These fences preserve INV-016, INV-029 and
-INV-030.
+and quota recovery do not reset this counter. A current Project owner or admin
+can explicitly increase the limit through `PUT /tasks/{id}/coordination/limits`
+or **Autonomy limits and extra rounds** in the UI. The UI offers **Authorize 8
+extra coordinator turns**; consumed turns, current authorization and other
+limits remain unchanged. Increasing the limit does not itself create a generic
+RequestTurn. There is no automatic increase. These fences preserve INV-016,
+INV-029 and INV-030.
 
 ## Multiple orchestrators
 
