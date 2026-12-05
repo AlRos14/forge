@@ -51,6 +51,22 @@ async fn forge_happy_path_end_to_end() {
     )
     .await;
     let project_id = project.id;
+    // This greeting smoke exercises explicit Human result-review Gates. Range
+    // coverage for the automatic R1 default is exercised separately below.
+    let _: ProjectResponse = json_request(
+        &harness.app,
+        Method::PATCH,
+        &format!("/api/v1/projects/{project_id}"),
+        json!({"version": project.version, "default_review_policy": {
+            "schema_version": 1, "risk_class": "r0", "coverage_required": false,
+            "trigger_mode": "manual", "reviewer_role": "reviewer",
+            "required_reviewers": 1, "require_human": true,
+            "size_threshold": {"changed_lines": 800, "changed_files": 25},
+            "coordinator_may_request": false, "max_checkpoints_per_repo": 12
+        }}),
+        StatusCode::OK,
+    )
+    .await;
     let repo: RepoResponse = json_request(
         &harness.app,
         Method::POST,
@@ -190,6 +206,16 @@ async fn forge_happy_path_end_to_end() {
         api_types::WorkUnitIntegrationOutcome::Success
     );
     assert!(integration.target_after_sha.is_some());
+    // The test harness has no background review scheduler. Pin the same base
+    // that the runtime scheduler records before evaluating coverage-aware Gates.
+    services::review_range::ReviewPolicyService::new(
+        Arc::clone(&harness.state.db),
+        workspaces_root.path().to_path_buf(),
+    )
+    .pin_base(&task_id, &repo_id)
+    .await
+    .expect("integration review base pins")
+    .expect("base is resolvable");
 
     let workspace =
         WorkspaceRepo::get_integration_by_task_repo(&*harness.state.db, &task_id, &repo_id)
@@ -386,7 +412,12 @@ async fn forge_happy_path_end_to_end() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(evaluation.outcome, "satisfied");
+    assert_eq!(
+        evaluation.outcome,
+        "satisfied",
+        "{}",
+        serde_json::to_string(&evaluation).unwrap()
+    );
     let events = DomainEventRepo::list_events_after(&*harness.state.db, 0, 100)
         .await
         .expect("GateEvaluation domain events load");
@@ -583,12 +614,21 @@ async fn review_range_policy_set_integration_coverage_gap_report_ok() {
     assign_test_user_as_reviewer(&harness.state, &task.id).await;
     assign_agent_as_implementer(&harness.state, &task.id, &agent.id).await;
 
+    let automatic: Value = empty_request(
+        &harness.app,
+        Method::GET,
+        &format!("/api/v1/tasks/{}/review-policy", task.id),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(automatic["policy"]["policy"]["risk_class"], "r1");
+    assert_eq!(automatic["policy"]["policy"]["coverage_required"], true);
     let _: TaskReviewPolicyResponse = json_request(
         &harness.app,
         Method::PUT,
         &format!("/api/v1/tasks/{}/review-policy", task.id),
         json!({
-            "expected_revision": null,
+            "expected_revision": automatic["policy"]["revision"],
             "policy": {
                 "schema_version": 1,
                 "risk_class": "r1",

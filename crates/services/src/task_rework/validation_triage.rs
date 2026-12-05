@@ -151,14 +151,7 @@ impl TaskReworkService {
         task_id: &str,
     ) -> Result<()> {
         let consumed: i64 = sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM task_rework_receipt WHERE task_id=?)
-                  + (SELECT count(*) FROM review_rework_round WHERE task_id=?)
-                  + (SELECT count(*) FROM task_review_triage triage WHERE triage.task_id=?
-                       AND (triage.disposition='recheck' OR EXISTS (
-                           SELECT 1 FROM review_finding_triage finding_triage
-                           WHERE finding_triage.report_artifact_id=triage.review_report_artifact_id
-                             AND finding_triage.disposition='recheck'
-                       )))
+            "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id=?),0)
                   + (SELECT count(*) FROM task_validation_triage WHERE task_id=? AND disposition IN ('correct','recheck'))
                   + (SELECT count(*) FROM task_coordination_request r
                        JOIN task_coordination_request paused
@@ -166,8 +159,6 @@ impl TaskReworkService {
                         AND paused.kind='validation_findings'
                      WHERE r.task_id=? AND r.kind='human_decision_resume' AND r.state='triaged')",
         )
-        .bind(task_id)
-        .bind(task_id)
         .bind(task_id)
         .bind(task_id)
         .bind(task_id)

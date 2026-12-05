@@ -5,12 +5,14 @@
 //! those facts and durable rows.
 
 pub mod attribution;
+pub mod barrier;
 pub mod coverage;
 pub mod policy;
 pub mod resolution;
 pub mod scheduler;
 
 pub use attribution::{FindingLocation, RangeContributors, ReviewAttribution};
+pub use barrier::{pending_blocker_messages, pending_blockers_for_task, ReviewBarrierBlocker};
 pub use coverage::{
     evaluate_coverage, CommitFacts, CoverageFacts, CoverageSnapshot, CoveredRange, RepoCandidate,
     RepoCoverage, ReviewCoverageService, ReviewCoverageStatus, SeverityCounts,

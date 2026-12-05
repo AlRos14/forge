@@ -105,6 +105,7 @@ import type {
   TaskReviewPolicyResponse,
   TaskReviewCoverageResponse,
   ListReviewCheckpointsResponse,
+  ListReviewFindingsResponse,
   UpdateAgentRequest,
   UpdateProjectRequest,
   UpdateProjectTaskRoleDefaultsRequest,
@@ -481,6 +482,7 @@ function invalidateTaskCoordinationQueries(
   void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
+  void queryClient.invalidateQueries({ queryKey: qk.executions(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.lifecycleTransitions(taskId) })
 }
 
@@ -573,6 +575,36 @@ export function useMaterializeTaskCoordinationPlan() {
         { method: 'POST', body: JSON.stringify(body) },
       ),
     onSuccess: (result) => invalidateTaskCoordinationQueries(queryClient, result.plan.task_id),
+  })
+}
+
+export function useExecuteTaskCoordinationPlan() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      taskId,
+      artifactId,
+      body,
+    }: {
+      taskId: string
+      artifactId: string
+      body: MaterializeTaskCoordinationPlanRequest
+    }) =>
+      apiFetch<MaterializeTaskCoordinationPlanResponse>(
+        `/tasks/${taskId}/coordination/plans/${artifactId}/execute`,
+        { method: 'POST', body: JSON.stringify(body) },
+      ),
+    onSuccess: (result) => {
+      queryClient.setQueryData(
+        qk.taskCoordinationPlan(result.plan.task_id, result.plan.artifact_id),
+        result.plan,
+      )
+      queryClient.setQueryData(
+        qk.taskCoordinationRequest(result.request.task_id, result.request.id),
+        result.request,
+      )
+      invalidateTaskCoordinationQueries(queryClient, result.plan.task_id)
+    },
   })
 }
 
@@ -671,6 +703,16 @@ export function useTaskReviewCheckpointsQuery(taskId: string) {
     queryFn: () =>
       apiFetch<ListReviewCheckpointsResponse>(`/tasks/${taskId}/review-checkpoints?limit=50`),
     enabled: Boolean(taskId),
+  })
+}
+
+export function useTaskReviewFindingsQuery(taskId: string) {
+  return useQuery({
+    queryKey: qk.reviewFindings(taskId),
+    queryFn: () =>
+      apiFetch<ListReviewFindingsResponse>(`/tasks/${taskId}/review-findings?limit=100`),
+    enabled: Boolean(taskId),
+    refetchInterval: 5_000,
   })
 }
 
@@ -833,7 +875,7 @@ export function useTaskValidationComparisonsQuery(taskId: string) {
 export function useTaskHumanDecisionsQuery(taskId: string) {
   return useQuery({
     queryKey: qk.taskHumanDecisions(taskId),
-    queryFn: () => apiFetch<HumanDecisionListResponse>(`/tasks/${taskId}/human-decisions`),
+    queryFn: () => apiFetch<HumanDecisionListResponse>(`/tasks/${taskId}/human-decisions?limit=100`),
     enabled: Boolean(taskId),
     refetchInterval: 5_000,
   })

@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 struct Fixture {
     harness: common::Harness,
     project_id: String,
+    repo_id: String,
     task: TaskResponse,
     _workspace: TestDir,
     _repo: TestDir,
@@ -29,7 +30,7 @@ async fn fixture(prefix: &str) -> Fixture {
     let repo_root = TestDir::new(&format!("{prefix}-repo"));
     let repo_path = setup_git_repo(repo_root.path());
     let harness = test_app(workspace.path(), prefix).await;
-    let (project_id, _repo_id) =
+    let (project_id, repo_id) =
         create_project_and_repo(&harness.app, "Verification", &repo_path).await;
     let task: TaskResponse = json_request(
         &harness.app,
@@ -42,6 +43,7 @@ async fn fixture(prefix: &str) -> Fixture {
     Fixture {
         harness,
         project_id,
+        repo_id,
         task,
         _workspace: workspace,
         _repo: repo_root,
@@ -304,8 +306,15 @@ async fn gate_policy_schema_v2_accepts_required_checks_and_v1_rejects_them() {
     )
     .await;
     let policy = gate.active_policy.expect("initial policy");
-    assert_eq!(policy.schema_version, 2);
-    assert_eq!(policy.policy["required_checks"][0]["check_key"], "unit");
+    assert_eq!(policy.schema_version, 4);
+    let required_check = &policy.policy["required_checks"][0];
+    assert_eq!(required_check["repo_id"].as_str(), Some(f.repo_id.as_str()));
+    assert_eq!(required_check["check_key"], "unit");
+    assert_eq!(
+        required_check["definition_digest"].as_str(),
+        Some(definition.definition_digest.as_str())
+    );
+    assert_eq!(required_check["required_outcome"], "passed");
 
     // Revising to v2 again requires the exact active revision.
     let stale: Value = json_request(

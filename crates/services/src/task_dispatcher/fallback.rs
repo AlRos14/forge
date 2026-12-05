@@ -33,6 +33,14 @@ enum RetryHintAction {
     CrossAgent,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SameAgentRetryAction {
+    Wait,
+    RetrySameAgent,
+    Missing,
+    Invalid,
+}
+
 #[derive(Debug, Clone)]
 struct FallbackContext {
     task_id: String,
@@ -172,11 +180,6 @@ impl TaskDispatcher {
             return Ok(false);
         };
         let candidates = role_fallback_candidates(&context.envelope, &context.task_role_id);
-        if candidates.is_empty() {
-            self.record_fallback_block(&context, "chain_exhausted", None, 0)
-                .await?;
-            return Ok(true);
-        }
         let Some(work_unit) = WorkUnitRepo::get_by_id(&*self.db, &context.work_unit_id).await?
         else {
             return Ok(false);
@@ -392,6 +395,36 @@ impl TaskDispatcher {
                     return self.retry_same_agent(&context, &work_unit).await;
                 }
                 RetryHintAction::CrossAgent => {}
+            }
+        } else {
+            // No cross-Agent grant authorizes a reallocation. The persisted
+            // typed retry_at is still authoritative for renewing the exact
+            // same-Agent assignment. A future deadline parks without starting
+            // an Execution or cognitive turn; a due deadline uses the
+            // canonical follow-up helper, which revalidates the current
+            // Actor, WorkUnit scope, Task lifecycle, and provider start.
+            match same_agent_retry_action(route.retry_at.as_deref(), Utc::now()) {
+                SameAgentRetryAction::Wait => return Ok(false),
+                SameAgentRetryAction::RetrySameAgent => {
+                    return self.retry_same_agent(&context, &work_unit).await;
+                }
+                SameAgentRetryAction::Missing => {
+                    self.record_fallback_block(&context, "chain_exhausted", None, 0)
+                        .await?;
+                    self.block_if_needed(&context, &context.origin_execution_id, None)
+                        .await?;
+                    return Ok(true);
+                }
+                SameAgentRetryAction::Invalid => {
+                    // A malformed deadline has no bounded wait authority.
+                    // Record one durable fail-closed outcome so the
+                    // dispatcher does not re-evaluate it on every tick.
+                    self.record_fallback_block(&context, "retry_at_invalid", None, 0)
+                        .await?;
+                    self.block_if_needed(&context, &context.origin_execution_id, None)
+                        .await?;
+                    return Ok(true);
+                }
             }
         }
         let Some(candidate) = candidate else {
@@ -997,11 +1030,7 @@ fn retry_hint_action(
     let Some(retry_at) = retry_at else {
         return Ok(RetryHintAction::CrossAgent);
     };
-    let retry_at = DateTime::parse_from_rfc3339(retry_at)
-        .map_err(|error| {
-            ServiceError::invalid_operation(format!("invalid executor retry_at: {error}"))
-        })?
-        .with_timezone(&Utc);
+    let retry_at = parse_retry_at(retry_at)?;
     if retry_at <= now {
         return Ok(RetryHintAction::RetrySameAgent);
     }
@@ -1011,6 +1040,28 @@ fn retry_hint_action(
     } else {
         Ok(RetryHintAction::Wait)
     }
+}
+
+fn same_agent_retry_action(retry_at: Option<&str>, now: DateTime<Utc>) -> SameAgentRetryAction {
+    let Some(retry_at) = retry_at else {
+        return SameAgentRetryAction::Missing;
+    };
+    let Ok(retry_at) = parse_retry_at(retry_at) else {
+        return SameAgentRetryAction::Invalid;
+    };
+    if retry_at <= now {
+        SameAgentRetryAction::RetrySameAgent
+    } else {
+        SameAgentRetryAction::Wait
+    }
+}
+
+fn parse_retry_at(retry_at: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(retry_at)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|error| {
+            ServiceError::invalid_operation(format!("invalid executor retry_at: {error}"))
+        })
 }
 
 fn role_fallback_candidates(
@@ -1572,6 +1623,29 @@ mod tests {
         assert_eq!(
             retry_hint_action(None, 30, now).expect("missing retry hint is allowed"),
             RetryHintAction::CrossAgent
+        );
+    }
+
+    #[test]
+    fn same_agent_retry_without_a_chain_parks_waits_and_fails_closed() {
+        let now = DateTime::parse_from_rfc3339("2026-11-17T12:00:00Z")
+            .expect("test time parses")
+            .with_timezone(&Utc);
+        assert_eq!(
+            same_agent_retry_action(Some("2026-11-17T12:00:20Z"), now),
+            SameAgentRetryAction::Wait
+        );
+        assert_eq!(
+            same_agent_retry_action(Some("2026-11-17T11:59:59Z"), now),
+            SameAgentRetryAction::RetrySameAgent
+        );
+        assert_eq!(
+            same_agent_retry_action(None, now),
+            SameAgentRetryAction::Missing
+        );
+        assert_eq!(
+            same_agent_retry_action(Some("not-a-timestamp"), now),
+            SameAgentRetryAction::Invalid
         );
     }
 

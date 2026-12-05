@@ -362,8 +362,21 @@ async fn multirepo_lifecycle_plan_materialization_is_atomic_scopes_and_pins_work
     .execute(db.pool())
     .await
     .expect("producer execution");
+    let review_policy = db::ReviewPolicyRepo::get_current_task_review_policy(&db, &task_id)
+        .await
+        .expect("current review policy")
+        .expect("new repository Tasks pin an automatic review policy");
+    let plan_content = serde_json::json!({
+        "review_policy_digest": review_policy.digest,
+        "review_checkpoints": [{
+            "key": "after-implementation",
+            "after_work_unit_keys": ["implementation"],
+            "reason": "Review the integrated implementation before dependent work"
+        }]
+    })
+    .to_string();
     let artifact_id = new_uuid_v4();
-    let plan_digest = hex::encode(sha2::Sha256::digest(b"{}"));
+    let plan_digest = hex::encode(sha2::Sha256::digest(plan_content.as_bytes()));
     let mut artifact_tx = db.pool().begin().await.expect("artifact transaction");
     sqlx::query("INSERT INTO artifact_execution_producer (artifact_id, execution_id, task_id) VALUES (?, ?, ?)")
         .bind(&artifact_id)
@@ -374,10 +387,11 @@ async fn multirepo_lifecycle_plan_materialization_is_atomic_scopes_and_pins_work
         .expect("artifact producer");
     sqlx::query(
         "INSERT INTO artifact (id, task_id, kind, storage_kind, content, content_ref, metadata_json, digest, created_at)
-         VALUES (?, ?, 'work_unit_plan', 'inline', '{}', NULL, '{}', ?, ?)",
+         VALUES (?, ?, 'work_unit_plan', 'inline', ?, NULL, '{}', ?, ?)",
     )
     .bind(&artifact_id)
     .bind(&task_id)
+    .bind(&plan_content)
     .bind(&plan_digest)
     .bind(&now)
     .execute(&mut *artifact_tx)
@@ -499,6 +513,8 @@ async fn multirepo_lifecycle_plan_materialization_is_atomic_scopes_and_pins_work
         expected_repository_set_digest: repository_set.digest.clone(),
         repository_set_revision_change: None,
         coordinator_replan_decision: None,
+        standalone_execution: false,
+        authorization_binding: None,
         work_units: vec![
             db::MaterializedWorkUnit {
                 id: pending_parent_work_unit_id.clone(),
@@ -540,7 +556,7 @@ async fn multirepo_lifecycle_plan_materialization_is_atomic_scopes_and_pins_work
                 assigned_actor: Some(db::ActorRef::Human(owner_id.clone())),
                 parent_work_unit_id: None,
                 depends_on_work_unit_ids: vec![],
-                requires_integration: false,
+                requires_integration: true,
                 artifact_inputs: vec![],
                 repository_ids: vec![primary_repo_id.clone()],
                 review_subject_work_unit_id: None,
@@ -641,6 +657,23 @@ async fn multirepo_lifecycle_plan_materialization_is_atomic_scopes_and_pins_work
     .await
     .expect("WorkUnit repository set revision pin");
     assert_eq!(implementer_pin, repository_set.revision);
+    let plan_checkpoint: (String, String, String) = sqlx::query_as(
+        "SELECT plan_key, work_unit_ids_json, repository_ids_json
+         FROM review_plan_checkpoint WHERE task_id = ? AND state = 'active'",
+    )
+    .bind(&task_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("active review plan checkpoint");
+    assert_eq!(plan_checkpoint.0, "after-implementation");
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&plan_checkpoint.1).expect("checkpoint WorkUnits"),
+        vec![implementer_work_unit_id.clone()]
+    );
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&plan_checkpoint.2).expect("checkpoint repositories"),
+        vec![primary_repo_id.clone()]
+    );
     let subject: (String, Option<i64>) = sqlx::query_as(
         "SELECT reviewed_work_unit_id, reviewed_work_unit_version
          FROM work_unit_review_subject WHERE review_work_unit_id = ?",
@@ -726,6 +759,8 @@ async fn multirepo_lifecycle_plan_materialization_is_atomic_scopes_and_pins_work
             expected_repository_set_digest: repository_set.digest.clone(),
             repository_set_revision_change: None,
             coordinator_replan_decision: None,
+            standalone_execution: false,
+            authorization_binding: None,
             work_units: vec![],
             receipt_digest: hex::encode(sha2::Sha256::digest(b"other")),
             created_by: owner_id.clone(),
@@ -946,8 +981,22 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
     .execute(db.pool())
     .await
     .expect("replan producer Execution inserts");
+    let review_policy = db::ReviewPolicyRepo::get_current_task_review_policy(&db, &task_id)
+        .await
+        .expect("current review policy")
+        .expect("new repository Tasks pin an automatic review policy");
+    let plan_content = serde_json::json!({
+        "review_policy_digest": review_policy.digest,
+        "review_checkpoints": [{
+            "key": "after-new-work",
+            "after_work_unit_keys": ["new-work"],
+            "repository_ids": [added_repo_id.clone()],
+            "reason": "Review the added repository before completion"
+        }]
+    })
+    .to_string();
     let artifact_id = new_uuid_v4();
-    let plan_digest = hex::encode(sha2::Sha256::digest(b"{}"));
+    let plan_digest = hex::encode(sha2::Sha256::digest(plan_content.as_bytes()));
     let mut artifact_tx = db
         .pool()
         .begin()
@@ -966,10 +1015,11 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
     sqlx::query(
         "INSERT INTO artifact (
             id, task_id, kind, storage_kind, content, content_ref, metadata_json, digest, created_at
-         ) VALUES (?, ?, 'work_unit_plan', 'inline', '{}', NULL, '{}', ?, ?)",
+         ) VALUES (?, ?, 'work_unit_plan', 'inline', ?, NULL, '{}', ?, ?)",
     )
     .bind(&artifact_id)
     .bind(&task_id)
+    .bind(&plan_content)
     .bind(&plan_digest)
     .bind(&now)
     .execute(&mut *artifact_tx)
@@ -1263,6 +1313,8 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
                 base_repository_set_digest: current.digest.clone(),
                 base_repo_id: Some(primary_repo_id.clone()),
             }),
+            standalone_execution: false,
+            authorization_binding: None,
             work_units: vec![db::MaterializedWorkUnit {
                 id: work_unit_id.clone(),
                 key: "new-work".to_owned(),
@@ -1273,9 +1325,9 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
                 assigned_actor: Some(db::ActorRef::Human(owner_id.clone())),
                 parent_work_unit_id: None,
                 depends_on_work_unit_ids: Vec::new(),
-                requires_integration: false,
+                requires_integration: true,
                 artifact_inputs: Vec::new(),
-                repository_ids: Vec::new(),
+                repository_ids: vec![added_repo_id.clone()],
                 review_subject_work_unit_id: None,
             }],
             receipt_digest: hex::encode(sha2::Sha256::digest(b"replan-materialization")),
@@ -1307,6 +1359,29 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
     .expect("new WorkUnit pin exists");
     assert_eq!(old_pin, current.revision);
     assert_eq!(new_pin, current.revision + 1);
+    assert_eq!(
+        WorkUnitRepo::list_repository_ids(&db, &work_unit_id)
+            .await
+            .expect("new WorkUnit repository scope"),
+        vec![added_repo_id.clone()]
+    );
+    let plan_checkpoint: (String, String, String) = sqlx::query_as(
+        "SELECT plan_key, work_unit_ids_json, repository_ids_json
+         FROM review_plan_checkpoint WHERE task_id = ? AND state = 'active'",
+    )
+    .bind(&task_id)
+    .fetch_one(db.pool())
+    .await
+    .expect("active replan review checkpoint");
+    assert_eq!(plan_checkpoint.0, "after-new-work");
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&plan_checkpoint.1).expect("checkpoint WorkUnits"),
+        vec![work_unit_id.clone()]
+    );
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&plan_checkpoint.2).expect("checkpoint repositories"),
+        vec![added_repo_id.clone()]
+    );
     let historical = TaskRepositorySetRepo::get_revision(&db, &task_id, current.revision)
         .await
         .expect("historical revision loads")
@@ -1325,15 +1400,15 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
 }
 
 #[tokio::test]
-async fn review_range_schema_adds_no_policy_or_coverage_to_existing_tasks() {
+async fn review_range_new_task_gets_policy_without_synthetic_review_coverage() {
     let db = database().await;
     let (task_id, _) = seed_task(&db).await;
-    assert!(
-        db::ReviewPolicyRepo::get_current_task_review_policy(&db, &task_id)
-            .await
-            .expect("policy lookup")
-            .is_none()
-    );
+    let policy = db::ReviewPolicyRepo::get_current_task_review_policy(&db, &task_id)
+        .await
+        .expect("policy lookup")
+        .expect("new repository Tasks automatically pin a review policy");
+    assert_eq!(policy.policy.risk_class, db::ReviewRiskClass::R1);
+    assert!(policy.policy.coverage_required);
     let rows = db::ReviewLedgerRepo::load_review_coverage_rows(
         &db,
         &task_id,

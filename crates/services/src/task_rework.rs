@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use sqlx::Row;
 
 mod external_feedback_triage;
+mod holds;
 mod micro_fix;
 mod range;
 mod triage;
@@ -1454,9 +1455,7 @@ impl TaskReworkService {
             ));
         }
         let round: i64 =
-            sqlx::query_scalar("SELECT (SELECT COUNT(*) FROM task_rework_receipt WHERE task_id = ?) + (SELECT COUNT(*) FROM review_rework_round WHERE task_id = ?) + (SELECT COUNT(*) FROM task_review_triage triage WHERE triage.task_id = ? AND (triage.disposition='recheck' OR EXISTS (SELECT 1 FROM review_finding_triage finding_triage WHERE finding_triage.report_artifact_id=triage.review_report_artifact_id AND finding_triage.disposition='recheck'))) + 1")
-                .bind(&task.id)
-                .bind(&task.id)
+            sqlx::query_scalar("SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0) + 1")
                 .bind(&task.id)
                 .fetch_one(&mut *tx)
                 .await?;

@@ -39,6 +39,7 @@ pub struct TurnRunResult {
     pub error: Option<String>,
     pub usage: Option<TokenUsage>,
     pub account_usage: Option<Value>,
+    pub(crate) quota_exhausted: Option<super::CodexQuotaSignal>,
 }
 
 impl CodexClient {
@@ -474,17 +475,18 @@ fn set_scoped_error_if_present(
     if !event_belongs_to_expected_turn(raw, expected_thread_id, expected_turn_id) {
         return None;
     }
+    if raw.pointer("/params/willRetry").and_then(Value::as_bool) == Some(true) {
+        // A provider-owned retry is not the terminal cause of this run.
+        result.quota_exhausted = None;
+        result.error = None;
+        return None;
+    }
     let error = super::codex_event_error_message(raw)?;
-
-    let should_replace = match result.error.as_deref() {
-        None => true,
-        Some(existing) => {
-            existing == super::CODEX_SYSTEM_ERROR_FALLBACK
-                && error != super::CODEX_SYSTEM_ERROR_FALLBACK
-        }
-    };
-
+    let should_replace = error != super::CODEX_SYSTEM_ERROR_FALLBACK || result.error.is_none();
     if should_replace {
+        // A later explicit terminal cause replaces earlier quota evidence.
+        // Generic systemError placeholders do not erase a detailed cause.
+        result.quota_exhausted = super::codex_quota_signal(raw);
         result.error = Some(error.clone());
         Some(error)
     } else {
@@ -715,6 +717,62 @@ mod tests {
         capture_account_usage(&latest, &mut result);
 
         assert_eq!(result.account_usage, latest.get("params").cloned());
+    }
+
+    #[test]
+    fn recovered_rate_limit_does_not_mask_a_later_terminal_failure() {
+        let mut result = TurnRunResult::default();
+        let transient = json!({"method":"error","params":{"threadId":"thread-1","turnId":"turn-1",
+            "willRetry":true,"error":{"codexErrorInfo":"rateLimited","message":"rate limited"}}});
+        assert!(super::super::codex_quota_signal(&transient).is_none());
+        set_scoped_error_if_present(&transient, "thread-1", Some("turn-1"), &mut result);
+        assert!(result.quota_exhausted.is_none());
+        let terminal = json!({"method":"turn/completed","params":{"threadId":"thread-1",
+            "turn":{"id":"turn-1","status":"failed","error":{"codexErrorInfo":"modelNotFound","message":"Model no longer exists"}}}});
+        set_scoped_error_if_present(&terminal, "thread-1", Some("turn-1"), &mut result);
+        assert!(result.quota_exhausted.is_none());
+        assert_eq!(result.error.as_deref(), Some("Model no longer exists"));
+    }
+
+    #[test]
+    fn final_non_quota_error_replaces_an_earlier_quota_candidate() {
+        let mut result = TurnRunResult::default();
+        let quota = json!({"method":"error","params":{"threadId":"thread-1","turnId":"turn-1",
+            "willRetry":false,"error":{"codexErrorInfo":"usageLimitExceeded","message":"usage limit reached"}}});
+        set_scoped_error_if_present(&quota, "thread-1", Some("turn-1"), &mut result);
+        assert!(result.quota_exhausted.is_some());
+        let terminal = json!({"method":"turn/completed","params":{"threadId":"thread-1",
+            "turn":{"id":"turn-1","status":"failed","error":{"message":"Invalid model configuration"}}}});
+        set_scoped_error_if_present(&terminal, "thread-1", Some("turn-1"), &mut result);
+        assert!(result.quota_exhausted.is_none());
+        assert_eq!(result.error.as_deref(), Some("Invalid model configuration"));
+    }
+
+    #[test]
+    fn scoped_native_quota_error_records_quota_signal() {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "method": "error",
+            "params": {
+                "error": {
+                    "codexErrorInfo": "usageLimitExceeded",
+                    "message": "You’ve hit your usage limit. Upgrade to Pro."
+                },
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "willRetry": false
+            }
+        });
+        let mut result = TurnRunResult::default();
+
+        let diagnostic = set_scoped_error_if_present(&raw, "thread-1", Some("turn-1"), &mut result);
+
+        assert_eq!(
+            diagnostic.as_deref(),
+            Some("You’ve hit your usage limit. Upgrade to Pro.")
+        );
+        assert_eq!(result.error.as_deref(), diagnostic.as_deref());
+        assert!(result.quota_exhausted.is_some());
     }
 
     #[tokio::test]

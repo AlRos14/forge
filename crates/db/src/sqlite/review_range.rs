@@ -6,21 +6,25 @@
 
 use super::*;
 use crate::{
-    ActivateReviewCheckpoint, ActorRef, ApplyReviewCorrections, ApplyReviewTriage, Artifact,
-    ArtifactKind, ArtifactStorageKind, CollaborationRepo, CreateArtifact, CreateDomainEvent,
-    DecisionOutcome, DomainEventRepo, ExecutionArtifactOutputWrite, IngestRangeReport,
-    ProjectReviewPolicy, ProposalTargetKind, ReviewCheckpoint, ReviewCheckpointReason,
-    ReviewCheckpointRepo, ReviewCheckpointRequestRecord, ReviewCheckpointState,
-    ReviewCommitAttribution, ReviewCorrectionLink, ReviewCoverageRows, ReviewFinding,
-    ReviewFindingDisposition, ReviewFindingFilter, ReviewFindingLocation, ReviewFindingResolution,
+    ActivateReviewCheckpoint, ActorRef, AddWorkUnitDependency, ApplyReviewCorrectionBatch,
+    ApplyReviewCorrections, ApplyReviewTriage, Artifact, ArtifactKind, ArtifactStorageKind,
+    CollaborationRepo, CreateArtifact, CreateDomainEvent, CreateReviewFindingHold,
+    CreateReviewFindingHoldUse, CreateWorkUnit, DecisionOutcome, DomainEventRepo,
+    ExecutionArtifactOutputWrite, IngestRangeReport, ProjectReviewPolicy, ProposalTargetKind,
+    ReviewCheckpoint, ReviewCheckpointReason, ReviewCheckpointRepo, ReviewCheckpointRequestRecord,
+    ReviewCheckpointState, ReviewCommitAttribution, ReviewCorrectionBatch, ReviewCorrectionLink,
+    ReviewCoverageRows, ReviewFinding, ReviewFindingDisposition, ReviewFindingFilter,
+    ReviewFindingHold, ReviewFindingHoldUse, ReviewFindingLocation, ReviewFindingResolution,
     ReviewFindingSeverity, ReviewFindingTriage, ReviewHumanDecision, ReviewInputFinding,
     ReviewLedgerRepo, ReviewLocationAttribution, ReviewPlanCheckpoint, ReviewPolicyDocument,
     ReviewPolicyRepo, ReviewPolicyRevisionState, ReviewPolicySource, ReviewRange,
     ReviewRangeContributor, ReviewRangeReport, ReviewRangeReportRepo, ReviewResolutionOutcome,
-    ReviewReworkRound, ReviewVerdict, TaskReviewBase, TaskReviewPolicyRevision,
-    TransitionReviewCheckpoint, UpsertQueuedReviewCheckpoint, WorkUnitReviewRange,
-    WriteProjectReviewPolicy, WriteTaskReviewPolicy,
+    ReviewReworkRound, ReviewRiskClass, ReviewSizeThreshold, ReviewTriggerMode, ReviewVerdict,
+    TaskReviewBase, TaskReviewPolicyRevision, TransitionReviewCheckpoint,
+    UpsertQueuedReviewCheckpoint, WorkUnitReviewRange, WriteProjectReviewPolicy,
+    WriteTaskReviewPolicy,
 };
+use sha2::{Digest, Sha256};
 use sqlx::SqliteConnection;
 
 type Tx<'a> = Transaction<'a, Sqlite>;
@@ -405,6 +409,66 @@ fn map_round(row: SqliteRow) -> Result<ReviewReworkRound> {
     })
 }
 
+fn map_finding_hold(row: SqliteRow) -> Result<ReviewFindingHold> {
+    Ok(ReviewFindingHold {
+        id: row.try_get("id")?,
+        task_id: row.try_get("task_id")?,
+        repo_id: row.try_get("repo_id")?,
+        finding_id: row.try_get("finding_id")?,
+        finding_digest: row.try_get("finding_digest")?,
+        decision_id: row.try_get("decision_id")?,
+        decision_version: row.try_get("decision_version")?,
+        source_request_id: row.try_get("source_request_id")?,
+        source_report_artifact_id: row.try_get("source_report_artifact_id")?,
+        source_report_digest: row.try_get("source_report_digest")?,
+        authorization_version: row.try_get("authorization_version")?,
+        team_digest: row.try_get("team_digest")?,
+        envelope_digest: row.try_get("envelope_digest")?,
+        review_policy_revision: row.try_get("review_policy_revision")?,
+        review_policy_digest: row.try_get("review_policy_digest")?,
+        answered_by_user_id: row.try_get("answered_by_user_id")?,
+        answered_at: row.try_get("answered_at")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn map_finding_hold_use(row: SqliteRow) -> Result<ReviewFindingHoldUse> {
+    Ok(ReviewFindingHoldUse {
+        id: row.try_get("id")?,
+        hold_id: row.try_get("hold_id")?,
+        task_id: row.try_get("task_id")?,
+        request_id: row.try_get("request_id")?,
+        report_artifact_id: row.try_get("report_artifact_id")?,
+        execution_id: row.try_get("execution_id")?,
+        authorization_version: row.try_get("authorization_version")?,
+        finding_id: row.try_get("finding_id")?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
+fn map_correction_batch(row: SqliteRow) -> Result<ReviewCorrectionBatch> {
+    Ok(ReviewCorrectionBatch {
+        id: row.try_get("id")?,
+        task_id: row.try_get("task_id")?,
+        report_artifact_id: row.try_get("report_artifact_id")?,
+        request_id: row.try_get("request_id")?,
+        round: row.try_get("round")?,
+        triage_execution_id: row.try_get("triage_execution_id")?,
+        triage_authorization_version: row.try_get("triage_authorization_version")?,
+        triage_decision_digest: row.try_get("triage_decision_digest")?,
+        source_kind: parse_enum(row.try_get("source_kind")?)?,
+        source_id: row.try_get("source_id")?,
+        finding_ids: from_json(&row.try_get::<String, _>("finding_ids_json")?)?,
+        work_unit_ids: from_json(&row.try_get::<String, _>("work_unit_ids_json")?)?,
+        idempotency_key: row.try_get("idempotency_key")?,
+        created_by: actor_ref(
+            row.try_get("created_by_kind")?,
+            row.try_get("created_by_id")?,
+        )?,
+        created_at: row.try_get("created_at")?,
+    })
+}
+
 fn map_plan_checkpoint(row: SqliteRow) -> Result<ReviewPlanCheckpoint> {
     Ok(ReviewPlanCheckpoint {
         task_id: row.try_get("task_id")?,
@@ -504,8 +568,116 @@ pub(super) async fn review_schema_present(tx: &mut Tx<'_>) -> Result<bool> {
     .await?)
 }
 
-/// Copies the Project default into a Task created in this transaction. There is
-/// no later inheritance: the Task revision is the only authority afterwards.
+const BUILTIN_REVIEWER_ROLE: &str = "reviewer";
+
+/// The review policy a new repository Task receives when its Project has no
+/// configured default. It is deliberately the same document the services layer
+/// accepts for an explicit owner policy.
+fn builtin_review_policy(reviewer_role: String) -> ReviewPolicyDocument {
+    ReviewPolicyDocument {
+        schema_version: 1,
+        risk_class: ReviewRiskClass::R1,
+        coverage_required: true,
+        trigger_mode: ReviewTriggerMode::Auto,
+        reviewer_role,
+        required_reviewers: 1,
+        require_human: false,
+        size_threshold: ReviewSizeThreshold {
+            changed_lines: 800,
+            changed_files: 25,
+        },
+        coordinator_may_request: true,
+        max_checkpoints_per_repo: 12,
+    }
+}
+
+/// Same canonical bytes and SHA-256 as `services::review_range::canonical_digest`.
+fn canonical_review_policy_digest(policy: &ReviewPolicyDocument) -> Result<String> {
+    let bytes = serde_json::to_vec(policy)
+        .map_err(|error| DbError::Check(format!("review value cannot be serialized: {error}")))?;
+    Ok(hex::encode(Sha256::digest(bytes)))
+}
+
+async fn task_has_writable_repository(tx: &mut Tx<'_>, task_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM task_repository
+             WHERE task_id = ? AND role IN ('primary', 'affected')
+         )",
+    )
+    .bind(task_id)
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
+/// The canonical Project owner must be a real user with its exact owner
+/// membership. Historical ownerless Projects keep their previous behaviour
+/// because there is no Actor to attribute an automatic default to.
+async fn verified_project_owner(tx: &mut Tx<'_>, project_id: &str) -> Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.owner_id
+         FROM project p
+         JOIN user u ON u.id = p.owner_id
+         JOIN project_member pm
+           ON pm.project_id = p.id AND pm.user_id = p.owner_id AND pm.role = 'owner'
+         WHERE p.id = ?",
+    )
+    .bind(project_id)
+    .fetch_optional(&mut **tx)
+    .await?)
+}
+
+/// Selects the reviewer Role from the Project's saved default TaskRoles.
+/// Multiple `formal_review` Roles are valid: prefer the literal `reviewer`, then
+/// the first canonical Role name. Without a configured formal-review Role the
+/// standard `reviewer` name remains the required policy value.
+async fn default_reviewer_role(tx: &mut Tx<'_>, project_id: &str) -> Result<String> {
+    let rows = sqlx::query(
+        "SELECT role, configuration_json
+         FROM project_task_role_default_role
+         WHERE project_id = ?
+         ORDER BY role",
+    )
+    .bind(project_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut formal_review_roles = Vec::new();
+    for row in rows {
+        let role: String = row.try_get("role")?;
+        let configuration: String = row.try_get("configuration_json")?;
+        let value: serde_json::Value = serde_json::from_str(&configuration).map_err(|error| {
+            DbError::Check(format!(
+                "Project TaskRole configuration is not valid JSON: {error}"
+            ))
+        })?;
+        if value
+            .get("capabilities")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|capabilities| {
+                capabilities
+                    .iter()
+                    .any(|capability| capability.as_str() == Some("formal_review"))
+            })
+        {
+            formal_review_roles.push(role);
+        }
+    }
+    if formal_review_roles
+        .iter()
+        .any(|role| role == BUILTIN_REVIEWER_ROLE)
+    {
+        return Ok(BUILTIN_REVIEWER_ROLE.to_owned());
+    }
+    Ok(formal_review_roles
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| BUILTIN_REVIEWER_ROLE.to_owned()))
+}
+
+/// Copies the effective Project default into a Task created in this transaction.
+/// An explicit non-null Project policy is copied exactly. Otherwise, a Task with
+/// writable repository scope derives the built-in policy from the current saved
+/// team defaults; the fallback is Task-local and never mutates Project policy.
 pub(super) async fn copy_project_default_policy_in_tx(
     db: &SqliteDb,
     tx: &mut Tx<'_>,
@@ -516,20 +688,32 @@ pub(super) async fn copy_project_default_policy_in_tx(
     if !review_schema_present(tx).await? {
         return Ok(());
     }
-    let Some(default) = sqlx::query(
+    let explicit = sqlx::query(
         "SELECT * FROM project_review_policy WHERE project_id = ? AND policy_json IS NOT NULL",
     )
     .bind(project_id)
     .fetch_optional(&mut **tx)
     .await?
     .map(map_project_policy)
-    .transpose()?
-    else {
-        return Ok(());
+    .transpose()?;
+    let builtin = explicit.is_none();
+    let (policy, digest, created_by_user_id) = if let Some(default) = explicit {
+        let (Some(policy), Some(digest)) = (default.policy, default.digest) else {
+            return Err(invalid("Project review policy default is incomplete"));
+        };
+        (policy, digest, default.updated_by_user_id)
+    } else {
+        if !task_has_writable_repository(tx, task_id).await? {
+            return Ok(());
+        }
+        let Some(owner_id) = verified_project_owner(tx, project_id).await? else {
+            return Ok(());
+        };
+        let policy = builtin_review_policy(default_reviewer_role(tx, project_id).await?);
+        let digest = canonical_review_policy_digest(&policy)?;
+        (policy, digest, owner_id)
     };
-    let (Some(policy), Some(digest)) = (default.policy, default.digest) else {
-        return Err(invalid("Project review policy default is incomplete"));
-    };
+    super::task_repository::ensure_initial_current_revision_in_tx(tx, task_id).await?;
     let record = TaskReviewPolicyRevision {
         task_id: task_id.to_owned(),
         revision: 1,
@@ -537,31 +721,39 @@ pub(super) async fn copy_project_default_policy_in_tx(
         policy,
         digest,
         source: ReviewPolicySource::ProjectDefault,
-        created_by_user_id: default.updated_by_user_id,
+        created_by_user_id,
         created_at: created_at.to_owned(),
         superseded_at: None,
     };
     insert_policy_revision(tx, &record).await?;
+    let (actor_type, actor_id) = if builtin {
+        ("system".to_owned(), None)
+    } else {
+        ("human".to_owned(), Some(record.created_by_user_id.clone()))
+    };
+    let mut payload = serde_json::json!({
+        "task_id": task_id,
+        "revision": 1,
+        "risk_class": record.policy.risk_class.to_string(),
+        "coverage_required": record.policy.coverage_required,
+    });
+    if builtin {
+        payload["policy_origin"] = serde_json::json!("forge_default");
+    }
     let event = CreateDomainEvent {
         id: crate::new_uuid_v4(),
         event_type: "task.review_policy_updated".to_owned(),
         entity_type: "task".to_owned(),
         entity_id: task_id.to_owned(),
-        actor_type: "human".to_owned(),
-        actor_id: Some(record.created_by_user_id.clone()),
+        actor_type,
+        actor_id,
         scope_type: "task".to_owned(),
         scope_id: task_id.to_owned(),
         correlation_id: task_id.to_owned(),
         causation_id: None,
         causation_depth: 0,
         dedupe_key: Some(format!("task-review-policy:{task_id}:1")),
-        payload_json: serde_json::json!({
-            "task_id": task_id,
-            "revision": 1,
-            "risk_class": record.policy.risk_class.to_string(),
-            "coverage_required": record.policy.coverage_required,
-        })
-        .to_string(),
+        payload_json: payload.to_string(),
         created_at: created_at.to_owned(),
     };
     DomainEventRepo::append_event_in_tx(db, tx, &event).await?;
@@ -2133,18 +2325,36 @@ async fn apply_corrections_in_tx(
         report_in_task,
         "rework round requires this Task's range report",
     )?;
+    if let Some(request_id) = round.request_id.as_ref() {
+        // In the recovery path the triage row already exists, so its original
+        // insert guard cannot protect this later write. Check every correction
+        // against the persisted authorized disposition in this transaction.
+        for link in &input.links {
+            let correct: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM review_finding_triage triage
+                 JOIN review_range_correction_request_current source
+                   ON source.request_id = triage.request_id AND source.task_id = triage.task_id
+                  AND source.execution_id = triage.execution_id
+                  AND source.authorization_version = triage.authorization_version
+                 WHERE triage.request_id = ? AND triage.task_id = ?
+                   AND triage.report_artifact_id = ? AND triage.finding_id = ?
+                   AND triage.disposition = 'correct')",
+            )
+            .bind(request_id)
+            .bind(&round.task_id)
+            .bind(&round.report_artifact_id)
+            .bind(&link.finding_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            ensure(
+                correct,
+                "coordinated recovery may correct only exact current correct findings",
+            )?;
+        }
+    }
     let consumed: i64 = sqlx::query_scalar(
-        "SELECT (SELECT COUNT(*) FROM task_rework_receipt WHERE task_id = ?)
-              + (SELECT COUNT(*) FROM review_rework_round WHERE task_id = ?)
-              + (SELECT COUNT(*) FROM task_review_triage triage WHERE triage.task_id = ?
-                   AND (triage.disposition = 'recheck' OR EXISTS (
-                       SELECT 1 FROM review_finding_triage finding_triage
-                       WHERE finding_triage.report_artifact_id = triage.review_report_artifact_id
-                         AND finding_triage.disposition = 'recheck'
-                   )))",
+        "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0)",
     )
-    .bind(&round.task_id)
-    .bind(&round.task_id)
     .bind(&round.task_id)
     .fetch_one(&mut **tx)
     .await?;
@@ -2169,27 +2379,51 @@ async fn apply_corrections_in_tx(
     .execute(&mut **tx)
     .await
     .map_err(write_error)?;
-    let created = |id: &str| input.work_units.iter().any(|unit| unit.id == id);
-    for work_unit in &input.work_units {
+    insert_correction_units_in_tx(
+        tx,
+        &round.task_id,
+        &round.report_artifact_id,
+        &input.work_units,
+        &input.dependencies,
+        &input.links,
+    )
+    .await?;
+    append_events(db, tx, &input.events).await?;
+    Ok(round.clone())
+}
+
+/// Insert correction WorkUnits, their dependencies and finding links. Both the
+/// single round and an appended batch use this exact writer. Callers enforce
+/// that links belong to the report whose round already exists.
+async fn insert_correction_units_in_tx(
+    tx: &mut Tx<'_>,
+    task_id: &str,
+    report_artifact_id: &str,
+    work_units: &[CreateWorkUnit],
+    dependencies: &[AddWorkUnitDependency],
+    links: &[ReviewCorrectionLink],
+) -> Result<()> {
+    let created = |id: &str| work_units.iter().any(|unit| unit.id == id);
+    for work_unit in work_units {
         ensure(
-            work_unit.task_id == round.task_id,
+            work_unit.task_id == task_id,
             "correction WorkUnit belongs to another Task",
         )?;
         super::work_unit::insert_work_unit_with_current_pin_in_tx(tx, work_unit).await?;
     }
-    for dependency in &input.dependencies {
+    for dependency in dependencies {
         ensure(
             created(&dependency.work_unit_id),
             "correction dependencies may only constrain new correction WorkUnits",
         )?;
         super::work_unit::add_dependency_in_tx(tx, dependency).await?;
     }
-    for link in &input.links {
+    for link in links {
         ensure(
-            link.task_id == round.task_id
-                && link.report_artifact_id == round.report_artifact_id
+            link.task_id == task_id
+                && link.report_artifact_id == report_artifact_id
                 && created(&link.correction_work_unit_id),
-            "correction link must join this round's WorkUnit and report",
+            "correction link must join this batch's WorkUnit and report",
         )?;
         let finding_in_scope: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM review_finding
@@ -2221,8 +2455,80 @@ async fn apply_corrections_in_tx(
         .await
         .map_err(write_error)?;
     }
+    Ok(())
+}
+
+async fn apply_correction_batch_in_tx(
+    db: &SqliteDb,
+    tx: &mut Tx<'_>,
+    input: &ApplyReviewCorrectionBatch,
+) -> Result<ReviewCorrectionBatch> {
+    let batch = &input.batch;
+    let round_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM review_rework_round
+         WHERE report_artifact_id = ? AND task_id = ?)",
+    )
+    .bind(&batch.report_artifact_id)
+    .bind(&batch.task_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    ensure(
+        round_exists,
+        "a correction batch requires this report's existing rework round",
+    )?;
+    let consumed: i64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0)",
+    )
+    .bind(&batch.task_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    ensure(
+        consumed < input.max_rework_rounds && batch.round == consumed + 1,
+        "review.rework.round_budget_exhausted",
+    )?;
+    insert_correction_units_in_tx(
+        tx,
+        &batch.task_id,
+        &batch.report_artifact_id,
+        &input.work_units,
+        &input.dependencies,
+        &input.links,
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO review_correction_batch (
+             id, task_id, report_artifact_id, request_id, round,
+             triage_execution_id, triage_authorization_version,
+             triage_decision_digest, source_kind, source_id, finding_ids_json,
+             work_unit_ids_json, idempotency_key, created_by_kind, created_by_id,
+             created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&batch.id)
+    .bind(&batch.task_id)
+    .bind(&batch.report_artifact_id)
+    .bind(&batch.request_id)
+    .bind(batch.round)
+    .bind(&batch.triage_execution_id)
+    .bind(batch.triage_authorization_version)
+    .bind(&batch.triage_decision_digest)
+    .bind(batch.source_kind.to_string())
+    .bind(&batch.source_id)
+    .bind(to_json(&batch.finding_ids)?)
+    .bind(to_json(&batch.work_unit_ids)?)
+    .bind(&batch.idempotency_key)
+    .bind(batch.created_by.kind().to_string())
+    .bind(batch.created_by.id())
+    .bind(&batch.created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(write_error)?;
     append_events(db, tx, &input.events).await?;
-    Ok(round.clone())
+    sqlx::query("SELECT * FROM review_correction_batch WHERE id = ?")
+        .bind(&batch.id)
+        .fetch_one(&mut **tx)
+        .await
+        .map(map_correction_batch)?
 }
 
 #[async_trait]
@@ -2779,17 +3085,8 @@ impl ReviewLedgerRepo for SqliteDb {
                 .any(|finding| finding.disposition == ReviewFindingDisposition::Recheck)
         {
             let consumed: i64 = sqlx::query_scalar(
-                "SELECT (SELECT COUNT(*) FROM task_rework_receipt WHERE task_id = ?)
-                      + (SELECT COUNT(*) FROM review_rework_round WHERE task_id = ?)
-                      + (SELECT COUNT(*) FROM task_review_triage triage WHERE triage.task_id = ?
-                           AND (triage.disposition = 'recheck' OR EXISTS (
-                               SELECT 1 FROM review_finding_triage finding_triage
-                               WHERE finding_triage.report_artifact_id = triage.review_report_artifact_id
-                                 AND finding_triage.disposition = 'recheck'
-                           )))",
+                "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0)",
             )
-            .bind(&aggregate.task_id)
-            .bind(&aggregate.task_id)
             .bind(&aggregate.task_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -2843,6 +3140,34 @@ impl ReviewLedgerRepo for SqliteDb {
             .bind(&finding.rationale)
             .bind(&finding.instructions)
             .bind(&finding.created_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(write_error)?;
+        }
+        for hold_use in &input.hold_uses {
+            ensure(
+                hold_use.task_id == aggregate.task_id
+                    && hold_use.request_id == request_id
+                    && hold_use.report_artifact_id == aggregate.review_report_artifact_id
+                    && hold_use.execution_id == aggregate.execution_id
+                    && hold_use.authorization_version == aggregate.authorization_version,
+                "hold uses must bind the exact triage request",
+            )?;
+            sqlx::query(
+                "INSERT INTO review_finding_hold_use (
+                     id, hold_id, task_id, request_id, report_artifact_id,
+                     execution_id, authorization_version, finding_id, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&hold_use.id)
+            .bind(&hold_use.hold_id)
+            .bind(&hold_use.task_id)
+            .bind(&hold_use.request_id)
+            .bind(&hold_use.report_artifact_id)
+            .bind(&hold_use.execution_id)
+            .bind(hold_use.authorization_version)
+            .bind(&hold_use.finding_id)
+            .bind(&hold_use.created_at)
             .execute(&mut *tx)
             .await
             .map_err(write_error)?;
@@ -2902,23 +3227,224 @@ impl ReviewLedgerRepo for SqliteDb {
         Ok(record)
     }
 
-    async fn count_review_rework_rounds(&self, task_id: &str) -> Result<i64> {
-        Ok(
-            sqlx::query_scalar(
-                "SELECT (SELECT COUNT(*) FROM task_rework_receipt WHERE task_id = ?)
-                      + (SELECT COUNT(*) FROM review_rework_round WHERE task_id = ?)
-                      + (SELECT COUNT(*) FROM task_review_triage triage WHERE triage.task_id = ?
-                           AND (triage.disposition = 'recheck' OR EXISTS (
-                               SELECT 1 FROM review_finding_triage finding_triage
-                               WHERE finding_triage.report_artifact_id = triage.review_report_artifact_id
-                                 AND finding_triage.disposition = 'recheck'
-                           )))",
-            )
-                .bind(task_id)
-                .bind(task_id)
-                .bind(task_id)
-                .fetch_one(&self.pool)
-                .await?,
+    async fn apply_review_correction_batch(
+        &self,
+        input: ApplyReviewCorrectionBatch,
+    ) -> Result<ReviewCorrectionBatch> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(existing) = sqlx::query(
+            "SELECT * FROM review_correction_batch WHERE task_id = ? AND idempotency_key = ?",
         )
+        .bind(&input.batch.task_id)
+        .bind(&input.batch.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(map_correction_batch)
+        .transpose()?
+        {
+            let mut existing_findings = existing.finding_ids.clone();
+            let mut requested_findings = input.batch.finding_ids.clone();
+            existing_findings.sort();
+            requested_findings.sort();
+            let mut existing_work_units = existing.work_unit_ids.clone();
+            let mut requested_work_units = input.batch.work_unit_ids.clone();
+            existing_work_units.sort();
+            requested_work_units.sort();
+            let exact = existing.report_artifact_id == input.batch.report_artifact_id
+                && existing.request_id == input.batch.request_id
+                && existing.round == input.batch.round
+                && existing.triage_execution_id == input.batch.triage_execution_id
+                && existing.triage_authorization_version
+                    == input.batch.triage_authorization_version
+                && existing.triage_decision_digest == input.batch.triage_decision_digest
+                && existing.source_kind == input.batch.source_kind
+                && existing.source_id == input.batch.source_id
+                && existing_findings == requested_findings
+                && existing_work_units == requested_work_units
+                && existing.created_by == input.batch.created_by;
+            return if exact {
+                Ok(existing)
+            } else {
+                Err(DbError::IdempotencyConflict)
+            };
+        }
+        let record = apply_correction_batch_in_tx(self, &mut tx, &input).await?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn list_review_finding_holds(
+        &self,
+        task_id: &str,
+        finding_id: &str,
+        finding_digest: &str,
+    ) -> Result<Vec<ReviewFindingHold>> {
+        sqlx::query(
+            "SELECT * FROM review_finding_hold
+             WHERE task_id = ? AND finding_id = ? AND finding_digest = ?
+             ORDER BY created_at DESC, id DESC",
+        )
+        .bind(task_id)
+        .bind(finding_id)
+        .bind(finding_digest)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(map_finding_hold)
+        .collect()
+    }
+
+    async fn create_review_finding_hold(
+        &self,
+        input: CreateReviewFindingHold,
+    ) -> Result<ReviewFindingHold> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(existing) = sqlx::query(
+            "SELECT * FROM review_finding_hold
+             WHERE task_id = ? AND finding_id = ? AND finding_digest = ? AND decision_id = ?",
+        )
+        .bind(&input.task_id)
+        .bind(&input.finding_id)
+        .bind(&input.finding_digest)
+        .bind(&input.decision_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(map_finding_hold)
+        .transpose()?
+        {
+            tx.commit().await?;
+            return Ok(existing);
+        }
+        sqlx::query(
+            "INSERT INTO review_finding_hold (
+                 id, task_id, repo_id, finding_id, finding_digest, decision_id,
+                 decision_version, source_request_id, source_report_artifact_id,
+                 source_report_digest, authorization_version, team_digest,
+                 envelope_digest, review_policy_revision, review_policy_digest,
+                 answered_by_user_id, answered_at, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&input.id)
+        .bind(&input.task_id)
+        .bind(&input.repo_id)
+        .bind(&input.finding_id)
+        .bind(&input.finding_digest)
+        .bind(&input.decision_id)
+        .bind(input.decision_version)
+        .bind(&input.source_request_id)
+        .bind(&input.source_report_artifact_id)
+        .bind(&input.source_report_digest)
+        .bind(input.authorization_version)
+        .bind(&input.team_digest)
+        .bind(&input.envelope_digest)
+        .bind(input.review_policy_revision)
+        .bind(&input.review_policy_digest)
+        .bind(&input.answered_by_user_id)
+        .bind(&input.answered_at)
+        .bind(&input.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        let hold = sqlx::query("SELECT * FROM review_finding_hold WHERE id = ?")
+            .bind(&input.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map(map_finding_hold)??;
+        tx.commit().await?;
+        Ok(hold)
+    }
+
+    async fn record_review_finding_hold_use(
+        &self,
+        input: CreateReviewFindingHoldUse,
+    ) -> Result<ReviewFindingHoldUse> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(existing) = sqlx::query(
+            "SELECT * FROM review_finding_hold_use WHERE request_id = ? AND finding_id = ?",
+        )
+        .bind(&input.request_id)
+        .bind(&input.finding_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(map_finding_hold_use)
+        .transpose()?
+        {
+            return if existing.hold_id == input.hold_id
+                && existing.task_id == input.task_id
+                && existing.report_artifact_id == input.report_artifact_id
+                && existing.execution_id == input.execution_id
+                && existing.authorization_version == input.authorization_version
+            {
+                Ok(existing)
+            } else {
+                Err(DbError::IdempotencyConflict)
+            };
+        }
+        sqlx::query(
+            "INSERT INTO review_finding_hold_use (
+                 id, hold_id, task_id, request_id, report_artifact_id, execution_id,
+                 authorization_version, finding_id, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&input.id)
+        .bind(&input.hold_id)
+        .bind(&input.task_id)
+        .bind(&input.request_id)
+        .bind(&input.report_artifact_id)
+        .bind(&input.execution_id)
+        .bind(input.authorization_version)
+        .bind(&input.finding_id)
+        .bind(&input.created_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(write_error)?;
+        let use_row = sqlx::query("SELECT * FROM review_finding_hold_use WHERE id = ?")
+            .bind(&input.id)
+            .fetch_one(&mut *tx)
+            .await
+            .map(map_finding_hold_use)??;
+        tx.commit().await?;
+        Ok(use_row)
+    }
+
+    async fn list_review_finding_hold_uses(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<ReviewFindingHoldUse>> {
+        sqlx::query(
+            "SELECT * FROM review_finding_hold_use WHERE request_id = ?
+             ORDER BY finding_id",
+        )
+        .bind(request_id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(map_finding_hold_use)
+        .collect()
+    }
+
+    async fn get_review_correction_batch_by_idempotency(
+        &self,
+        task_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<ReviewCorrectionBatch>> {
+        sqlx::query(
+            "SELECT * FROM review_correction_batch WHERE task_id = ? AND idempotency_key = ?",
+        )
+        .bind(task_id)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(map_correction_batch)
+        .transpose()
+    }
+
+    async fn count_review_rework_rounds(&self, task_id: &str) -> Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0)",
+        )
+        .bind(task_id)
+        .fetch_one(&self.pool)
+        .await?)
     }
 }

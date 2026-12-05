@@ -1,6 +1,9 @@
 import type {
+  HumanDecisionResponse,
+  ReviewFindingResponse,
   TaskCoordinationOverviewResponse,
   TaskCoordinationPlanResponse,
+  TaskCoordinationRequestKind,
   TaskCoordinationRequestResponse,
   TaskCoordinationTeamRoleResponse,
   TaskDispatchIntentResponse,
@@ -52,7 +55,28 @@ const blockerLabels: Record<string, string> = {
     'The Task is paused. Materialization and task launch wait for resume; an already-running read-only turn may finish.',
   'coordination.task_cancelled':
     'The Task is cancelled. No new preparation turn, materialization, or dispatch will be admitted.',
+  'coordination.orchestrator_failure':
+    'A coordinator turn failed and no later durable progress has resolved it.',
+  'integration.pending':
+    'Completed work is waiting for its exact integration into the Task branch.',
+  'integration.running': 'Integration of completed work is running.',
+  'integration.failed':
+    'Integration of completed work failed. Resolve the exact failure before retrying.',
+  'integration.conflict':
+    'Integration of completed work conflicted. Resolve the exact conflict before retrying.',
+  'integration.rejected':
+    'Integration of completed work was rejected. Review the exact reason before retrying.',
 }
+
+const exactCoordinationBlockerCodes = new Set([
+  'review.checkpoint.pending',
+  'coordination.orchestrator_failure',
+  'integration.pending',
+  'integration.running',
+  'integration.failed',
+  'integration.conflict',
+  'integration.rejected',
+])
 
 const dispatchLabels: Record<TaskDispatchIntentResponse['state'], string> = {
   idle: 'No dispatch intent',
@@ -61,11 +85,59 @@ const dispatchLabels: Record<TaskDispatchIntentResponse['state'], string> = {
   cancelled: 'Dispatch cancelled',
 }
 
-export function readableCoordinationCode(code: string): string {
+export function readableCoordinationCode(code: string, message?: string | null): string {
+  if (exactCoordinationBlockerCodes.has(code) && message?.trim()) return message.trim()
   return (
     blockerLabels[code] ??
     (code.replaceAll('.', ' ').replaceAll('_', ' ').trim() || 'Coordination blocker')
   )
+}
+
+const conciseBlockerLabels: Record<string, string> = {
+  'coordination.authorization_revoked':
+    'Coordination authorization is revoked; existing plans and work are preserved.',
+  'coordination.authorization_stale':
+    'The saved Task team changed; coordination needs reauthorization.',
+  'coordination.budget_exhausted': 'The preparation-turn limit is reached.',
+  'coordination.coordinator_capability_missing':
+    'The coordinator role no longer has orchestration capability.',
+  'coordination.coordinator_missing': 'No Agent coordinator is saved for this Task.',
+  'coordination.coordinator_not_member':
+    'The saved coordinator is no longer an active Task member.',
+  'coordination.not_authorized': 'Your Project role cannot change this coordination.',
+  'coordination.paused': 'Task dispatch is paused; new work waits for resume.',
+  'coordination.task_cancelled': 'The Task is cancelled; no new work is admitted.',
+  'coordination.orchestrator_failure': 'The last coordinator turn failed.',
+  'review.checkpoint.pending': 'Waiting for prerequisite range checkpoints to be reviewed.',
+  'integration.pending': 'Completed work is waiting for integration.',
+  'integration.running': 'Integration of completed work is running.',
+  'integration.failed': 'Integration of completed work failed.',
+  'integration.conflict': 'Integration of completed work conflicted.',
+  'integration.rejected': 'Integration of completed work was rejected.',
+}
+
+const uuidPattern = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
+
+function firstSentence(value: string): string {
+  const normalized = value
+    .replaceAll(uuidPattern, 'a recorded reference')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const sentence = normalized.split(/(?<=[.!?])\s+/)[0] ?? normalized
+  return sentence.length > 180 ? `${sentence.slice(0, 177).trimEnd()}…` : sentence
+}
+
+/** Short, non-technical blocker text for the current-action area. */
+export function conciseCoordinationBlocker(code: string, message?: string | null): string {
+  const known = conciseBlockerLabels[code]
+  if (known) return known
+  if (message?.trim()) return firstSentence(message)
+  return readableCoordinationCode(code)
+}
+
+/** Short blocker text for projections that only carry a message string. */
+export function conciseBlockerText(message: string): string {
+  return firstSentence(message)
 }
 
 export function coordinationRoleLabel(role: TaskCoordinationTeamRoleResponse): string {
@@ -84,6 +156,258 @@ export function isProjectBatchScopedCoordination(
   overview: TaskCoordinationOverviewResponse,
 ): boolean {
   return overview.project_plan_batch_scope !== null
+}
+
+export type PlanExecutionAction = 'approve' | 'execute' | 'retry'
+
+export type TypedCoordinationRequestKind = Exclude<TaskCoordinationRequestKind, 'work_unit_plan'>
+
+export const coordinationRequestKindLabels: Record<TaskCoordinationRequestKind, string> = {
+  work_unit_plan: 'WorkUnit plan',
+  review_findings: 'Review findings',
+  validation_findings: 'Validation findings',
+  external_feedback: 'External PR feedback',
+  human_decision_resume: 'Human decision continuation',
+}
+
+export function isTypedCoordinationRequest(
+  request: TaskCoordinationRequestResponse | null | undefined,
+): request is TaskCoordinationRequestResponse & { kind: TypedCoordinationRequestKind } {
+  return Boolean(request && request.kind !== 'work_unit_plan')
+}
+
+export function coordinationRequestKindLabel(
+  request: TaskCoordinationRequestResponse | null | undefined,
+): string {
+  if (!request) return 'Coordination request'
+  return coordinationRequestKindLabels[request.kind]
+}
+
+function typedRequestStateLabel(state: TaskCoordinationRequestResponse['state']): string {
+  switch (state) {
+    case 'requested':
+      return 'Queued'
+    case 'running':
+      return 'Coordinator running'
+    case 'triaged':
+    case 'plan_ready':
+    case 'awaiting_approval':
+    case 'materialized':
+      return 'Continuation recorded'
+    case 'failed':
+      return 'Continuation failed'
+    case 'cancelled':
+      return 'Continuation cancelled'
+    case 'uncertain':
+      return 'Outcome uncertain'
+  }
+}
+
+export type TypedCoordinationProjection = {
+  request: TaskCoordinationRequestResponse & { kind: TypedCoordinationRequestKind }
+  kindLabel: string
+  stateLabel: string
+  queued: boolean
+  running: boolean
+  failed: boolean
+  action: CoordinationNextAction
+}
+
+/**
+ * Presentation projection for coordinator requests that are not WorkUnit-plan
+ * preparation. These requests continue an exact existing flow (review,
+ * validation, external feedback, or an answered Human decision); they never
+ * prepare a replacement plan.
+ */
+export function deriveTypedCoordinationProjection(
+  _overview: TaskCoordinationOverviewResponse,
+  request: TaskCoordinationRequestResponse | null,
+): TypedCoordinationProjection | null {
+  if (!isTypedCoordinationRequest(request) || request.kind === 'review_findings') return null
+
+  const kindLabel = coordinationRequestKindLabels[request.kind]
+  const stateLabel = typedRequestStateLabel(request.state)
+  const humanContinuation = request.kind === 'human_decision_resume'
+  const preserved =
+    'Existing plans, WorkUnits, and recorded evidence are preserved; this request does not prepare a new WorkUnit plan.'
+  let action: CoordinationNextAction
+
+  switch (request.state) {
+    case 'requested':
+      action = {
+        summary: humanContinuation
+          ? 'The Human decision continuation is queued.'
+          : `${kindLabel} is queued.`,
+        detail: humanContinuation
+          ? `The answer is recorded, but no coordinator Agent Execution is recorded for this continuation yet. ${preserved}`
+          : `The request is durable, but no coordinator Agent Execution is recorded yet. ${preserved}`,
+        owner: 'Forge scheduler',
+        kind: 'wait',
+        tone: 'wait',
+      }
+      break
+    case 'running':
+      action = {
+        summary: humanContinuation
+          ? 'The coordinator is continuing from the Human decision.'
+          : `The coordinator is processing ${kindLabel.toLowerCase()}.`,
+        detail: humanContinuation
+          ? `A coordinator Agent Execution is running for the recorded answer. It applies that answer to the existing flow; it is not a queued request and does not prepare a new WorkUnit plan. ${preserved}`
+          : `A coordinator Agent Execution is running for this exact request. It continues the existing flow and does not prepare a new WorkUnit plan. ${preserved}`,
+        owner: 'Coordinator Agent',
+        kind: 'wait',
+        tone: 'wait',
+      }
+      break
+    case 'failed': {
+      const failure = request.failure_message
+        ? conciseBlockerText(request.failure_message)
+        : `Forge recorded a failure for this ${kindLabel.toLowerCase()} continuation.`
+      action = {
+        summary: failure,
+        detail: `The coordinator continuation failed. ${preserved} The exact recorded failure is available in the current request details.`,
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+      break
+    }
+    case 'uncertain':
+      action = {
+        summary: 'The coordinator continuation outcome is uncertain.',
+        detail: `Forge will not repeat the external start automatically. Inspect the exact request before deciding whether another bounded turn is allowed. ${preserved}`,
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+      break
+    case 'cancelled':
+      action = {
+        summary: `${kindLabel} continuation was cancelled.`,
+        detail: `No new plan or correction is inferred from the cancelled request. ${preserved}`,
+        owner: 'You',
+        kind: 'manual',
+        tone: 'info',
+      }
+      break
+    case 'triaged':
+    case 'plan_ready':
+    case 'awaiting_approval':
+    case 'materialized':
+      action = {
+        summary: humanContinuation
+          ? 'The Human decision continuation is recorded.'
+          : `${kindLabel} is recorded.`,
+        detail: `The recorded disposition and its linked durable records govern the next step. The answer or request alone creates no correction, review pass, or new plan. ${preserved}`,
+        owner: 'Forge',
+        kind: 'wait',
+        tone: 'info',
+      }
+      break
+    default:
+      action = {
+        summary: 'The coordinator continuation has an unexpected state.',
+        detail: `Recorded state: ${request.state}. Inspect the exact request before continuing. ${preserved}`,
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+  }
+
+  return {
+    request,
+    kindLabel,
+    stateLabel,
+    queued: request.state === 'requested',
+    running: request.state === 'running',
+    failed: request.state === 'failed',
+    action,
+  }
+}
+
+export function hasOpenAgentWorkUnit(
+  workUnits: WorkUnitResponse[],
+  workUnitsState: ReviewFindingsDataState = 'loaded',
+): boolean {
+  return (
+    workUnitsState === 'loaded' &&
+    workUnits.some((unit) => unit.status === 'open' && unit.assigned_actor?.kind === 'agent')
+  )
+}
+
+/**
+ * The one explicit Human action that can turn the current exact plan into
+ * WorkUnits and normal Task dispatch. A paused, cancelled, revoked, stale,
+ * batch-owned, or terminal Task never exposes this action; the caller must
+ * resume or repair authority first. A materialized plan only offers retry when
+ * its receipt has at least one resolved open Agent-assigned WorkUnit. Completed,
+ * Human-only, unassigned, cancelled, missing, loading, or errored unit data
+ * never offers a no-op retry.
+ */
+export function derivePlanExecutionAction(
+  overview: TaskCoordinationOverviewResponse,
+  plan: TaskCoordinationPlanResponse | null,
+  workUnits: WorkUnitResponse[] = [],
+  workUnitsState: ReviewFindingsDataState = 'loaded',
+): PlanExecutionAction | null {
+  if (
+    !plan ||
+    overview.revoked_at ||
+    overview.mode === 'manual' ||
+    overview.project_plan_batch_scope !== null ||
+    isTypedCoordinationRequest(overview.latest_request)
+  ) {
+    return null
+  }
+  if (
+    overview.lifecycle.state === 'done' ||
+    overview.lifecycle.state === 'merging' ||
+    overview.lifecycle.state === 'ready_to_merge' ||
+    overview.lifecycle.state === 'cancelled' ||
+    overview.dispatch.state === 'cancelled' ||
+    overview.dispatch.state === 'paused'
+  ) {
+    return null
+  }
+  if (overview.blockers.some((blocker) => blocker.code === 'coordination.authorization_stale')) {
+    return null
+  }
+  if (plan.state === 'proposed') return plan.proposal_id ? 'approve' : null
+  if (plan.state === 'approved') return plan.materialization ? null : 'execute'
+  if (plan.state !== 'materialized' || !plan.materialization) return null
+  if (plan.materialization.work_unit_ids.length === 0) return null
+  if (overview.dispatch.state !== 'idle') return null
+  if (workUnitsState !== 'loaded') return null
+
+  const materializedIds = new Set(plan.materialization.work_unit_ids)
+  const relevantUnits = workUnits.filter((unit) => materializedIds.has(unit.id))
+  return hasOpenAgentWorkUnit(relevantUnits, workUnitsState) ? 'retry' : null
+}
+
+export function planExecutionActionLabel(action: PlanExecutionAction | null): string {
+  switch (action) {
+    case 'approve':
+      return 'Approve and execute'
+    case 'execute':
+      return 'Execute approved plan'
+    case 'retry':
+      return 'Retry execution preparation'
+    default:
+      return 'Review plan'
+  }
+}
+
+export function planExecutionGuideLabel(action: PlanExecutionAction | null): string {
+  switch (action) {
+    case 'approve':
+      return 'Review plan to approve and execute'
+    case 'execute':
+      return 'Review approved plan to execute'
+    case 'retry':
+      return 'Review plan to retry execution'
+    default:
+      return 'Review plan'
+  }
 }
 
 export function canEditTaskCoordinationAuthorization(
@@ -113,6 +437,13 @@ function hasCoordinatorProblem(overview: TaskCoordinationOverviewResponse): bool
   )
 }
 
+function firstCoordinationBlocker(
+  overview: TaskCoordinationOverviewResponse,
+  codes: string[],
+): TaskCoordinationOverviewResponse['blockers'][number] | undefined {
+  return overview.blockers.find((blocker) => codes.includes(blocker.code))
+}
+
 /**
  * Presentation-only projection of durable coordination facts. It deliberately
  * does not infer progress from Execution counts or from local UI state.
@@ -126,6 +457,10 @@ export function deriveCoordinationNextAction(
     automationIntentsState?: ReviewFindingsDataState
     workUnits?: WorkUnitResponse[]
     workUnitsState?: ReviewFindingsDataState
+    reviewFindings?: ReviewFindingResponse[]
+    reviewFindingsState?: ReviewFindingsDataState
+    humanDecisions?: HumanDecisionResponse[]
+    humanDecisionsState?: ReviewFindingsDataState
   } = {},
 ): CoordinationNextAction {
   if (overview.lifecycle.state === 'done') {
@@ -179,6 +514,10 @@ export function deriveCoordinationNextAction(
     automationIntentsState: reviewContext.automationIntentsState,
     workUnits: reviewContext.workUnits,
     workUnitsState: reviewContext.workUnitsState,
+    reviewFindings: reviewContext.reviewFindings,
+    reviewFindingsState: reviewContext.reviewFindingsState,
+    humanDecisions: reviewContext.humanDecisions,
+    humanDecisionsState: reviewContext.humanDecisionsState,
   })
   if (reviewFindings) return reviewFindings.action
 
@@ -225,6 +564,27 @@ export function deriveCoordinationNextAction(
       tone: 'blocked',
     }
   }
+
+  const typedRequest = deriveTypedCoordinationProjection(overview, request)
+  if (request?.kind === 'human_decision_resume' && request.state === 'triaged') {
+    const runningUnits =
+      reviewContext.workUnitsState === 'loaded'
+        ? (reviewContext.workUnits ?? []).filter(
+            (unit) =>
+              unit.status === 'open' && (unit.readiness?.active_execution_ids.length ?? 0) > 0,
+          )
+        : []
+    if (runningUnits.length) {
+      return {
+        summary: 'The team is working.',
+        detail: `${runningUnits.length} work ${runningUnits.length === 1 ? 'item is' : 'items are'} running. Forge continues the existing work automatically.`,
+        owner: 'Team',
+        kind: 'wait',
+        tone: 'wait',
+      }
+    }
+  }
+  if (typedRequest) return typedRequest.action
 
   if (isTurnBudgetExhausted(overview)) {
     const batchScope = overview.project_plan_batch_scope
@@ -323,58 +683,6 @@ export function deriveCoordinationNextAction(
     }
   }
 
-  if (plan?.state === 'proposed') {
-    return {
-      summary: 'A plan is ready for your review.',
-      detail:
-        'Inspect the exact plan digest and proposed WorkUnits. Approval records a durable decision; no WorkUnit exists until materialization succeeds.',
-      owner: 'You',
-      kind: 'approve',
-      tone: 'action',
-    }
-  }
-
-  if (plan?.state === 'approved' && !plan.materialization) {
-    if (overview.dispatch.state === 'paused') {
-      return {
-        summary: 'The plan is approved while the Task is paused.',
-        detail:
-          'Resume the Task before materializing. Forge then creates WorkUnits and records the normal task launch intent in one deterministic operation.',
-        owner: 'You',
-        kind: 'resume',
-        tone: 'action',
-      }
-    }
-    return {
-      summary: 'The plan is approved; WorkUnits are not created yet.',
-      detail:
-        'Materialize the exact approved plan to create its WorkUnits, dependencies, review subject, and Artifact inputs. Provider start remains a separate dispatch step.',
-      owner: 'You',
-      kind: 'materialize',
-      tone: 'action',
-    }
-  }
-
-  if (plan?.materialization) {
-    if (overview.dispatch.state === 'paused') {
-      return {
-        summary: 'Work is prepared, but new dispatch is paused.',
-        detail:
-          'Work already running may continue. Resume to let the dispatcher admit eligible WorkUnits.',
-        owner: 'You',
-        kind: 'resume',
-        tone: 'action',
-      }
-    }
-    return {
-      summary: 'Work is prepared; dispatch decides what can start.',
-      detail: `${plan.materialization.work_unit_ids.length} WorkUnit${plan.materialization.work_unit_ids.length === 1 ? '' : 's'} exist from the exact plan. ${dispatchStateLabel(overview.dispatch.state)}.`,
-      owner: 'Forge dispatcher',
-      kind: 'wait',
-      tone: 'info',
-    }
-  }
-
   const batchScope = overview.project_plan_batch_scope
   if (batchScope) {
     if (batchScope.blocker === 'coordination:coordination.budget_exhausted') {
@@ -430,10 +738,248 @@ export function deriveCoordinationNextAction(
     return {
       summary: 'The Project batch controls the next coordination step.',
       detail:
-        'This Task does not accept a generic coordination turn while its authorization is scoped to a Project batch. Resolve the batch blocker before continuing.',
+        'This Task does not accept a generic coordination turn or generic plan execution while its authorization is scoped to a Project batch. Use the Project batch controls to continue.',
       owner: 'Project scheduler',
       kind: 'wait',
       tone: 'wait',
+    }
+  }
+
+  if (plan?.state === 'proposed') {
+    if (overview.dispatch.state === 'paused') {
+      return {
+        summary: 'The plan is ready, but the Task is paused.',
+        detail:
+          'Resume the Task before approving and executing this exact plan. Approval executes through the normal Task dispatcher; Human-assigned work stays pending for its person.',
+        owner: 'You',
+        kind: 'resume',
+        tone: 'action',
+      }
+    }
+    if (!plan.proposal_id) {
+      return {
+        summary: 'This plan requires its exact Human decision.',
+        detail:
+          'Inspect the coordinator replan records and use the linked Human decision; generic plan approval cannot replace it.',
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'action',
+      }
+    }
+    return {
+      summary: 'A plan is ready for your review.',
+      detail:
+        'Inspect the exact plan digest and proposed WorkUnits, then approve and execute or reject. Approval executes through the normal Task dispatcher; Human-assigned work stays pending for its person.',
+      owner: 'You',
+      kind: 'approve',
+      tone: 'action',
+    }
+  }
+
+  if (plan?.state === 'approved' && !plan.materialization) {
+    if (overview.dispatch.state === 'paused') {
+      return {
+        summary: 'The plan is approved while the Task is paused.',
+        detail:
+          'Resume the Task before executing the exact approved plan. Forge then creates its WorkUnits and requests normal Task dispatch in one operation.',
+        owner: 'You',
+        kind: 'resume',
+        tone: 'action',
+      }
+    }
+    return {
+      summary: 'The approved plan is ready to execute.',
+      detail:
+        'Execute the exact approved plan to create its WorkUnits, dependencies, review subject, and Artifact inputs, then request normal Task dispatch. Human-assigned work stays pending for its person.',
+      owner: 'You',
+      kind: 'materialize',
+      tone: 'action',
+    }
+  }
+
+  const integrationBlocker = firstCoordinationBlocker(overview, [
+    'integration.conflict',
+    'integration.failed',
+    'integration.rejected',
+    'integration.running',
+    'integration.pending',
+  ])
+  const reviewCheckpoint = firstCoordinationBlocker(overview, ['review.checkpoint.pending'])
+  const integrationWait = integrationBlocker
+    ? ['integration.running', 'integration.pending'].includes(integrationBlocker.code)
+    : false
+  const integrationHardFailure = Boolean(integrationBlocker && !integrationWait)
+  const deferredByTaskState =
+    !integrationHardFailure && (integrationWait || Boolean(reviewCheckpoint))
+  const deferredDetail = [integrationBlocker?.message, reviewCheckpoint?.message]
+    .filter((value): value is string => Boolean(value))
+    .join(' ')
+  if (deferredByTaskState && overview.lifecycle.state === 'blocked') {
+    const reason = overview.lifecycle.reason_kind
+      ? ` Recorded reason: ${overview.lifecycle.reason_kind.replaceAll('_', ' ')}${overview.lifecycle.reason_ref ? ` (${overview.lifecycle.reason_ref})` : ''}.`
+      : ''
+    return {
+      summary: 'The Task lifecycle is blocked before integration or review can continue.',
+      detail: `Automatic integration and checkpoint review do not run while the Task lifecycle is blocked.${reason} Resolve the lifecycle block before expecting the pending work to progress.${deferredDetail ? ` ${deferredDetail}` : ''}`,
+      owner: 'You',
+      kind: 'blocked',
+      tone: 'blocked',
+    }
+  }
+  if (deferredByTaskState && overview.dispatch.state === 'paused') {
+    return {
+      summary: 'Integration and checkpoint review are paused with Task dispatch.',
+      detail: `Automatic integration runs only while Task dispatch is running and the lifecycle is not blocked. Resume this Task before Forge can continue the pending integration or checkpoint review.${deferredDetail ? ` ${deferredDetail}` : ''}`,
+      owner: 'You',
+      kind: 'resume',
+      tone: 'action',
+    }
+  }
+  if (integrationBlocker) {
+    const activeExecutionCount =
+      reviewContext.workUnitsState === 'loaded'
+        ? (reviewContext.workUnits ?? []).filter(
+            (unit) =>
+              unit.status === 'open' && (unit.readiness?.active_execution_ids.length ?? 0) > 0,
+          ).length
+        : null
+    if (
+      ['integration.conflict', 'integration.failed', 'integration.rejected'].includes(
+        integrationBlocker.code,
+      )
+    ) {
+      return {
+        summary: 'Task integration needs attention.',
+        detail:
+          activeExecutionCount && activeExecutionCount > 0
+            ? `${integrationBlocker.message} ${activeExecutionCount} other WorkUnit${activeExecutionCount === 1 ? '' : 's'} currently record an active Execution.`
+            : integrationBlocker.message,
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+    }
+    if (activeExecutionCount && activeExecutionCount > 0) {
+      return {
+        summary:
+          integrationBlocker.code === 'integration.running'
+            ? 'Agent work is running while integration is in progress.'
+            : 'Agent work is running while completed work waits for integration.',
+        detail: `${integrationBlocker.message} ${activeExecutionCount} WorkUnit${activeExecutionCount === 1 ? '' : 's'} currently record an active Execution.`,
+        owner: 'Forge',
+        kind: 'wait',
+        tone: 'info',
+      }
+    }
+    return {
+      summary:
+        integrationBlocker.code === 'integration.running'
+          ? 'Integration is in progress.'
+          : 'Completed work is waiting for integration.',
+      detail:
+        activeExecutionCount === 0
+          ? `${integrationBlocker.message} No open WorkUnit currently records an active Execution.`
+          : integrationBlocker.message,
+      owner: 'Forge integration',
+      kind: 'wait',
+      tone: 'wait',
+    }
+  }
+
+  if (reviewCheckpoint) {
+    return {
+      summary: 'Waiting for the prerequisite checkpoint review.',
+      detail: reviewCheckpoint.message,
+      owner: 'Forge review',
+      kind: 'wait',
+      tone: 'wait',
+    }
+  }
+
+  const orchestratorFailure = firstCoordinationBlocker(overview, [
+    'coordination.orchestrator_failure',
+  ])
+  if (orchestratorFailure) {
+    return {
+      summary: 'The last coordinator turn failed.',
+      detail: `${orchestratorFailure.message} Later durable progress clears this status; request another bounded turn after correcting the cause if budget and authority allow.`,
+      owner: 'You',
+      kind: 'blocked',
+      tone: 'blocked',
+    }
+  }
+
+  if (plan?.materialization) {
+    if (overview.dispatch.state === 'paused') {
+      return {
+        summary: 'Work is prepared, but new dispatch is paused.',
+        detail:
+          'Work already running may continue. Resume before retrying execution preparation or admitting eligible WorkUnits.',
+        owner: 'You',
+        kind: 'resume',
+        tone: 'action',
+      }
+    }
+    const executionAction = derivePlanExecutionAction(
+      overview,
+      plan,
+      reviewContext.workUnits ?? [],
+      reviewContext.workUnitsState,
+    )
+    if (executionAction === 'retry') {
+      return {
+        summary: 'Work preparation did not start the dispatcher.',
+        detail:
+          'Retry execution preparation with this exact materialized plan. Forge reuses its WorkUnits and receipt, then requests normal Task dispatch; Human-assigned work stays pending for its person.',
+        owner: 'You',
+        kind: 'materialize',
+        tone: 'action',
+      }
+    }
+    if (plan.materialization.work_unit_ids.length === 0) {
+      return {
+        summary: 'The materialized plan has no WorkUnit.',
+        detail:
+          'No dispatcher work can start from this plan. Prepare a new plan or create work in Advanced work.',
+        owner: 'You',
+        kind: overview.can_request ? 'request' : 'blocked',
+        tone: overview.can_request ? 'action' : 'blocked',
+      }
+    }
+    if (reviewContext.workUnitsState === 'loaded') {
+      const materializedIds = new Set(plan.materialization.work_unit_ids)
+      const relevantUnits = (reviewContext.workUnits ?? []).filter((unit) =>
+        materializedIds.has(unit.id),
+      )
+      const currentUnits = relevantUnits.filter((unit) => unit.status !== 'cancelled')
+      if (relevantUnits.length && !currentUnits.length) {
+        return {
+          summary: 'The materialized plan has no current WorkUnit.',
+          detail:
+            'Its WorkUnits are cancelled and remain in history. Prepare a new plan or create work in Advanced work; retrying execution would not create work.',
+          owner: 'You',
+          kind: overview.can_request ? 'request' : 'blocked',
+          tone: overview.can_request ? 'action' : 'blocked',
+        }
+      }
+      const openUnits = currentUnits.filter((unit) => unit.status === 'open')
+      if (openUnits.length && openUnits.every((unit) => unit.assigned_actor?.kind === 'human')) {
+        return {
+          summary: 'Human work is waiting for its assigned person.',
+          detail:
+            'The plan is materialized and no open Agent work is waiting for dispatch. Human-assigned WorkUnits remain pending until that person submits their result.',
+          owner: 'Assigned Human',
+          kind: 'wait',
+          tone: 'info',
+        }
+      }
+    }
+    return {
+      summary: 'Work is prepared; the normal dispatcher decides what can start.',
+      detail: `${plan.materialization.work_unit_ids.length} WorkUnit${plan.materialization.work_unit_ids.length === 1 ? '' : 's'} exist from the exact plan. ${dispatchStateLabel(overview.dispatch.state)}. Human-assigned work stays pending for its person.`,
+      owner: 'Forge dispatcher',
+      kind: 'wait',
+      tone: 'info',
     }
   }
 
@@ -455,7 +1001,7 @@ export function deriveCoordinationNextAction(
     return {
       summary: 'Describe the outcome and prepare a plan.',
       detail:
-        'The saved Task team prepares the breakdown. The request itself creates no WorkUnit and starts no worker.',
+        'The saved Task team prepares the breakdown, including its proposed WorkUnits. The request itself creates no WorkUnit and starts no worker; you approve and execute the exact plan afterwards.',
       owner: 'You',
       kind: 'request',
       tone: 'action',

@@ -663,6 +663,8 @@ impl CodexAdapter {
         let mut summary = run.summary;
         let mut usage = run.usage;
         let mut account_usage = run.account_usage;
+        let mut quota_exhausted = run.quota_exhausted;
+        let mut error = run.error;
 
         if outcome == ExecutionOutcome::Cancelled {
             let _ = client.cancel_turn(thread_id.clone(), turn_id).await;
@@ -687,9 +689,10 @@ impl CodexAdapter {
                 "You have uncommitted changes in the worktree. \
                  Please stage and commit them with a descriptive message before stopping.\n{status_lines}"
             );
-            if let Ok(handle) = client.turn_start(thread_id.clone(), reminder).await {
+            let followup = async {
+                let handle = client.turn_start(thread_id.clone(), reminder).await?;
                 let (_, empty_rx) = mpsc::channel(1);
-                if let Ok(followup) = client
+                client
                     .run_until_turn_complete(
                         &thread_id,
                         handle.turn_id.as_deref(),
@@ -698,8 +701,15 @@ impl CodexAdapter {
                         ctx.heartbeat_interval_seconds,
                     )
                     .await
-                {
+            }
+            .await;
+            match followup {
+                Ok(followup) => {
                     outcome = followup.outcome.unwrap_or(outcome);
+                    // Classification belongs to the final turn, including
+                    // an ordinary failure after a recovered main turn.
+                    quota_exhausted = followup.quota_exhausted;
+                    error = followup.error;
                     if let Some(s) = followup.summary {
                         summary = Some(s);
                     }
@@ -708,15 +718,35 @@ impl CodexAdapter {
                         account_usage = followup.account_usage;
                     }
                 }
+                Err(followup_error) => {
+                    if let Some(error) = followup_quota_error(
+                        followup_error,
+                        usage.clone(),
+                        account_usage.as_ref(),
+                        &config,
+                    ) {
+                        return Err(error);
+                    }
+                }
             }
+        }
+
+        if outcome == ExecutionOutcome::Failed
+            && let Some(signal) = quota_exhausted.as_ref()
+        {
+            return Err(usage_exhausted_error(
+                signal,
+                account_usage.as_ref(),
+                usage,
+                &config,
+            ));
         }
 
         if outcome != ExecutionOutcome::Completed {
             let error = match outcome {
                 ExecutionOutcome::Completed => None,
                 ExecutionOutcome::Cancelled => Some("codex execution cancelled".to_owned()),
-                ExecutionOutcome::Failed => run
-                    .error
+                ExecutionOutcome::Failed => error
                     .or_else(|| summary.clone())
                     .or_else(|| Some("codex turn failed".to_owned())),
             };
@@ -874,6 +904,287 @@ pub(crate) fn codex_event_error_message(raw: &Value) -> Option<String> {
     }
 
     None
+}
+
+/// Structured quota evidence from a provider error channel. Assistant text is
+/// never inspected; only Codex error notifications, system-error statuses, and
+/// terminal turn errors participate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CodexQuotaSignal {
+    pub retry_after: Option<Duration>,
+}
+
+pub(crate) fn codex_quota_signal(raw: &Value) -> Option<CodexQuotaSignal> {
+    if raw.pointer("/params/willRetry").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let message = codex_event_error_message(raw)?;
+    let error_values = codex_error_values(raw);
+    let structured = error_values.iter().any(|value| contains_quota_code(value));
+    if !structured && !quota_message_is_exhausted(&message) {
+        return None;
+    }
+
+    let mut retry_candidates = Vec::new();
+    for value in error_values {
+        collect_structured_retry_after(value, &mut retry_candidates);
+    }
+    Some(CodexQuotaSignal {
+        retry_after: retry_candidates
+            .into_iter()
+            .filter(|delay| !delay.is_zero())
+            .max(),
+    })
+}
+
+// A quota rejection before the reminder turn starts is still an availability
+// failure, and must retain the actual usage from the completed main turn.
+fn followup_quota_error(
+    error: ExecutorError,
+    main_usage: Option<executors::TokenUsage>,
+    account_usage: Option<&Value>,
+    config: &CodexConfig,
+) -> Option<ExecutorError> {
+    let ExecutorError::UsageExhausted { retry_after, usage } = error else {
+        return None;
+    };
+    Some(usage_exhausted_error(
+        &CodexQuotaSignal { retry_after },
+        account_usage,
+        merge_usage(main_usage, usage),
+        config,
+    ))
+}
+
+fn usage_exhausted_error(
+    signal: &CodexQuotaSignal,
+    account_usage: Option<&Value>,
+    usage: Option<executors::TokenUsage>,
+    config: &CodexConfig,
+) -> ExecutorError {
+    let retry_after = signal
+        .retry_after
+        .into_iter()
+        .chain(account_usage.and_then(codex_account_retry_after))
+        .max();
+    ExecutorError::UsageExhausted {
+        retry_after,
+        usage: usage.map(|usage| usage_with_model(usage, config)),
+    }
+}
+
+pub(crate) fn codex_account_retry_after(account_usage: &Value) -> Option<Duration> {
+    fn exhausted_windows(value: &Value, delays: &mut Vec<Duration>) {
+        match value {
+            Value::Object(object) => {
+                // A reset on a non-exhausted window is not a quota recovery
+                // hint. All exhausted windows must reset before retrying.
+                if object
+                    .get("usedPercent")
+                    .and_then(Value::as_f64)
+                    .is_some_and(|used| used >= 100.0)
+                {
+                    collect_structured_retry_after(value, delays);
+                } else {
+                    for nested in object.values() {
+                        exhausted_windows(nested, delays);
+                    }
+                }
+            }
+            Value::Array(values) => {
+                for nested in values {
+                    exhausted_windows(nested, delays);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut delays = Vec::new();
+    exhausted_windows(account_usage, &mut delays);
+    delays.into_iter().filter(|delay| !delay.is_zero()).max()
+}
+
+fn codex_error_values(raw: &Value) -> Vec<&Value> {
+    let paths: &[&[&str]] = if is_error_notification(raw) {
+        &[
+            &["params", "error"],
+            &["params", "error", "data"],
+            &["params", "error", "details"],
+            &["params"],
+        ]
+    } else if is_system_error_status(raw) {
+        &[&["params", "status", "error"], &["params", "status"]]
+    } else if normalize::is_turn_completed(raw) {
+        &[
+            &["params", "turn", "error"],
+            &["params", "turn", "error", "data"],
+            &["params", "turn", "error", "details"],
+            &["params", "error"],
+            &["params", "error", "data"],
+            &["params", "error", "details"],
+        ]
+    } else {
+        &[]
+    };
+
+    paths
+        .iter()
+        .filter_map(|path| value_at_path(raw, path))
+        .filter(|value| !value.is_null())
+        .collect()
+}
+
+fn contains_quota_code(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, value)| {
+            let key = normalize_structured_key(key);
+            if matches!(
+                key.as_str(),
+                "codexerrorinfo"
+                    | "code"
+                    | "errorcode"
+                    | "errortype"
+                    | "kind"
+                    | "reason"
+                    | "status"
+                    | "type"
+            ) && quota_code_value(value)
+            {
+                return true;
+            }
+            if matches!(key.as_str(), "httpstatuscode" | "statuscode")
+                && unsigned_value(value) == Some(429)
+            {
+                return true;
+            }
+            contains_quota_code(value)
+        }),
+        Value::Array(items) => items.iter().any(contains_quota_code),
+        _ => false,
+    }
+}
+
+fn quota_code_value(value: &Value) -> bool {
+    match value {
+        Value::String(value) => quota_code_is_exhausted(value),
+        Value::Object(_) | Value::Array(_) => contains_quota_code(value),
+        _ => false,
+    }
+}
+
+fn quota_code_is_exhausted(value: &str) -> bool {
+    let normalized: String = value
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "usagelimitexceeded"
+            | "usagelimitreached"
+            | "insufficientquota"
+            | "quotaexceeded"
+            | "quotaexhausted"
+            | "ratelimitexceeded"
+            | "ratelimiterror"
+            | "ratelimited"
+            | "toomanyrequests"
+    )
+}
+
+fn quota_message_is_exhausted(message: &str) -> bool {
+    let lowered = message.to_lowercase();
+    [
+        "usage limit",
+        "usage_limit",
+        "insufficient quota",
+        "quota exceeded",
+        "quota exhausted",
+        "rate limit exceeded",
+        "rate_limit_exceeded",
+        "rate limited",
+        "too many requests",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+}
+
+fn collect_structured_retry_after(value: &Value, output: &mut Vec<Duration>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let candidate = match normalize_structured_key(key).as_str() {
+                    "retryafterms" | "retryaftermillis" | "retrydelayms" => {
+                        unsigned_value(value).map(Duration::from_millis)
+                    }
+                    "retryafterseconds" | "retrydelayseconds" | "retryafter" => {
+                        unsigned_value(value).map(Duration::from_secs)
+                    }
+                    "resetsat" | "resetat" | "resettime" | "resetsattime" => {
+                        duration_until_timestamp(value)
+                    }
+                    _ => None,
+                };
+                if let Some(candidate) = candidate {
+                    output.push(candidate);
+                }
+                collect_structured_retry_after(value, output);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_structured_retry_after(item, output);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn normalize_structured_key(key: &str) -> String {
+    key.chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn unsigned_value(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(value) => value.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn duration_until_timestamp(value: &Value) -> Option<Duration> {
+    let target = match value {
+        Value::Number(number) => normalize_epoch_seconds(number.as_i64()?),
+        Value::String(value) => {
+            let value = value.trim();
+            if let Ok(epoch) = value.parse::<i64>() {
+                normalize_epoch_seconds(epoch)
+            } else {
+                // Codex account windows expose epoch timestamps. Unknown
+                // formats keep the normal bounded cooldown as the fallback.
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some(Duration::from_secs(
+        target.saturating_sub(now).try_into().ok()?,
+    ))
+}
+
+fn normalize_epoch_seconds(value: i64) -> i64 {
+    if value > 10_000_000_000 {
+        value / 1000
+    } else {
+        value
+    }
 }
 
 fn is_error_notification(raw: &Value) -> bool {
@@ -1266,6 +1577,256 @@ mod tests {
             codex_event_error_message(&raw).as_deref(),
             Some(CODEX_SYSTEM_ERROR_FALLBACK)
         );
+    }
+
+    #[test]
+    fn followup_quota_rejection_retains_main_turn_usage() {
+        for followup_usage in [
+            None,
+            Some(executors::TokenUsage {
+                input_tokens: 5,
+                output_tokens: 2,
+                ..Default::default()
+            }),
+        ] {
+            let extra_input = followup_usage
+                .as_ref()
+                .map_or(0, |usage| usage.input_tokens);
+            let extra_output = followup_usage
+                .as_ref()
+                .map_or(0, |usage| usage.output_tokens);
+            let error = followup_quota_error(
+                ExecutorError::UsageExhausted {
+                    retry_after: Some(Duration::from_secs(60)),
+                    usage: followup_usage,
+                },
+                Some(executors::TokenUsage {
+                    input_tokens: 120,
+                    output_tokens: 7,
+                    ..Default::default()
+                }),
+                None,
+                &CodexConfig {
+                    model: Some("test-model".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .expect("quota rejection must not become a completed main turn");
+            let ExecutorError::UsageExhausted {
+                retry_after,
+                usage: Some(usage),
+            } = error
+            else {
+                panic!("expected quota with accumulated usage");
+            };
+            assert_eq!(retry_after, Some(Duration::from_secs(60)));
+            assert_eq!(usage.input_tokens, 120 + extra_input);
+            assert_eq!(usage.output_tokens, 7 + extra_output);
+            assert_eq!(usage.model.as_deref(), Some("test-model"));
+        }
+        assert!(
+            followup_quota_error(
+                ExecutorError::Other("ordinary reminder error".to_owned()),
+                None,
+                None,
+                &CodexConfig::default(),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn structured_codex_quota_error_classifies_as_usage_exhausted() {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "method": "error",
+            "params": {
+                "error": {
+                    "codexErrorInfo": "usageLimitExceeded",
+                    "message": "You’ve hit your usage limit. Upgrade to Pro."
+                },
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "willRetry": false
+            }
+        });
+
+        let signal = codex_quota_signal(&raw).expect("structured quota classifies");
+        assert_eq!(signal.retry_after, None);
+
+        let result = usage_exhausted_error(
+            &signal,
+            None,
+            Some(executors::TokenUsage {
+                input_tokens: 120,
+                output_tokens: 7,
+                ..Default::default()
+            }),
+            &CodexConfig::default(),
+        );
+        match result {
+            ExecutorError::UsageExhausted {
+                retry_after,
+                usage: Some(usage),
+            } => {
+                assert_eq!(retry_after, None);
+                assert_eq!(usage.input_tokens, 120);
+                assert_eq!(usage.output_tokens, 7);
+            }
+            other => panic!("expected UsageExhausted with usage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_usage_limit_message_from_error_channel_classifies() {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "method": "error",
+            "params": {
+                "error": {
+                    "codexErrorInfo": "other",
+                    "message": "You’ve hit your usage limit. Upgrade to Pro to continue using Codex, or try again at 8:16 PM."
+                },
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "willRetry": false
+            }
+        });
+
+        let signal = codex_quota_signal(&raw).expect("native error message classifies");
+        assert_eq!(signal.retry_after, None);
+    }
+
+    #[test]
+    fn assistant_quoted_usage_limit_text_never_classifies() {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "method": "turn/completed",
+            "params": {
+                "threadId": "thread-1",
+                "turn": {
+                    "id": "turn-1",
+                    "status": "completed",
+                    "error": null,
+                    "items": [{
+                        "type": "agentMessage",
+                        "text": "You’ve hit your usage limit. Upgrade to Pro, or try again at 8:16 PM."
+                    }]
+                }
+            }
+        });
+
+        assert!(codex_event_error_message(&raw).is_none());
+        assert!(codex_quota_signal(&raw).is_none());
+    }
+
+    #[test]
+    fn unknown_provider_error_remains_an_ordinary_failure() {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "method": "error",
+            "params": {
+                "error": {
+                    "codexErrorInfo": "other",
+                    "message": "The selected model requires a newer version of Codex."
+                },
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "willRetry": false
+            }
+        });
+
+        assert!(codex_quota_signal(&raw).is_none());
+    }
+
+    #[test]
+    fn structured_quota_retry_after_ignores_human_clock_text() {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "method": "error",
+            "params": {
+                "error": {
+                    "codexErrorInfo": "usageLimitExceeded",
+                    "retryAfterMs": 90_000,
+                    "message": "You’ve hit your usage limit. Try again at 8:16 PM."
+                },
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "willRetry": false
+            }
+        });
+
+        let signal = codex_quota_signal(&raw).expect("structured quota classifies");
+        assert_eq!(signal.retry_after, Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn account_rate_limit_reset_supplies_quota_retry_after() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_secs();
+        let account_usage = json!({
+            "planType": "plus",
+            "primary": {
+                "usedPercent": 100,
+                "windowDurationMins": 300,
+                "resetsAt": now + 600
+            }
+        });
+
+        let retry_after =
+            codex_account_retry_after(&account_usage).expect("reset timestamp parses");
+        assert!((598..=600).contains(&retry_after.as_secs()));
+    }
+
+    #[test]
+    fn account_quota_waits_for_all_exhausted_windows_only() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let active = json!({"rateLimits": {
+            "primary": {"usedPercent": 100, "resetsAt": now + 600},
+            "secondary": {"usedPercent": 100, "resetsAt": now + 1800},
+            "other": {"usedPercent": 20, "resetsAt": now + 3600}
+        }});
+        let delay = codex_account_retry_after(&active).unwrap().as_secs();
+        assert!((1798..=1800).contains(&delay));
+        assert_eq!(
+            codex_account_retry_after(
+                &json!({"primary": {"usedPercent": 20, "resetsAt": now + 600}})
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn quota_retry_never_precedes_a_known_exhausted_account_reset() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let error = usage_exhausted_error(
+            &CodexQuotaSignal {
+                retry_after: Some(Duration::from_secs(1)),
+            },
+            Some(&json!({"primary":{"usedPercent":100,"resetsAt":now+600}})),
+            None,
+            &CodexConfig::default(),
+        );
+        assert!(
+            matches!(error, ExecutorError::UsageExhausted { retry_after: Some(delay), .. }
+            if (598..=600).contains(&delay.as_secs()))
+        );
+    }
+
+    #[test]
+    fn unknown_quota_code_and_zero_retry_are_not_invented_signals() {
+        let unknown = json!({"method":"error","params":{"error":{"codexErrorInfo":"rateLimitsUnavailable","message":"Could not inspect account status"}}});
+        assert!(codex_quota_signal(&unknown).is_none());
+        let zero = json!({"method":"error","params":{"error":{"codexErrorInfo":"usageLimitExceeded","message":"Limit exceeded","retryAfterSeconds":0}}});
+        assert_eq!(codex_quota_signal(&zero).unwrap().retry_after, None);
     }
 
     #[derive(Default)]

@@ -141,6 +141,10 @@ Reglas:
 > **DECISIÓN HUMANA DR2 — defecto.** Recomendado: opt-in por Project (sin valor
 > por defecto, nada cambia). Alternativa: R1 para Tasks nuevas con repo
 > (cambio de comportamiento que iría en CHANGELOG como **Changed, breaking**).
+> Actualización autorizada el 2026-12-02: se adopta R1 automático para Tasks
+> nuevas con repo. La creación deriva la política estándar si falta un default
+> explícito y la fija en la Task; no modifica la configuración del Project ni
+> Tasks históricas. Véase Unreleased.
 >
 > **DECISIÓN HUMANA DR3 — R0.** Recomendado: sin cobertura obligatoria; el merge
 > Human es la aceptación. Esto relaja la frase “every line in a pull request
@@ -229,6 +233,13 @@ Por repo cambiado, con `frontier` = nodo cubierto más avanzado:
 
 Un repo sin cambios (árbol igual a la base) no genera checkpoints ni exige
 cobertura (coherente con DM2).
+
+Implementation amendment (2026-12-04, V190): declared plan checkpoints now
+block dependent consumers until the exact integrated boundary has current
+passing review coverage. This supersedes the earlier non-blocking DR6 choice.
+Checkpoint-producing members and their independent reviewers remain eligible;
+workspace preparation, Execution admission and provider Start enforce the
+boundary. See [the current review contract](../concepts/review-and-validation.md).
 
 > **DECISIÓN HUMANA DR6 — checkpoints R2 bloqueantes.** Recomendado: no
 > bloquean a los dependientes (la revisión corre en paralelo y el delta corrige).

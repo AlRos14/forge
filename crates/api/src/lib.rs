@@ -768,6 +768,10 @@ pub fn api_router(state: AppState) -> Router {
             post(routes::task_coordination::materialize_plan),
         )
         .route(
+            "/api/v1/tasks/{id}/coordination/plans/{artifact_id}/execute",
+            post(routes::task_coordination::execute_plan),
+        )
+        .route(
             "/api/v1/tasks/{id}/coordination/quality-requests",
             get(routes::task_coordination::list_quality_requests)
                 .post(routes::task_coordination::create_quality_request),

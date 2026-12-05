@@ -15,7 +15,7 @@ use crate::{
     ActivateReviewCheckpoint, ActorKind, ActorRef, AgentRepo, AgentStatus, ApplyReviewCorrections,
     ArtifactKind, ArtifactStorageKind, CollaborationRepo, CreateAgent, CreateArtifact,
     CreateDecision, CreateDomainEvent, CreateExecution, CreateProposal, CreateRoleMembership,
-    CreateWorkUnit, CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome,
+    CreateTask, CreateWorkUnit, CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome,
     ExecutionStatus, IngestRangeReport, PageRequest, ProjectRepo, ProposalTarget,
     ProposalTargetKind, ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint,
     ReviewCheckpointReason, ReviewCheckpointRepo, ReviewCheckpointState, ReviewCorrectionLink,
@@ -24,15 +24,22 @@ use crate::{
     ReviewPolicyDocument, ReviewPolicyRepo, ReviewPolicySource, ReviewRange,
     ReviewRangeContributor, ReviewRangeReport, ReviewRangeReportRepo, ReviewResolutionOutcome,
     ReviewReworkRound, ReviewRiskClass, ReviewSizeThreshold, ReviewTriggerMode, ReviewVerdict,
-    RoleMembershipRepo, RoleMembershipStatus, SortBy, SortOrder, SqliteDb, TaskRepositoryRole,
-    TaskRepositorySetRepo, TaskRepositoryWrite, UpdateProject, UpsertQueuedReviewCheckpoint,
-    WorkUnitExecutionRepo, WorkUnitReviewRange, WorkspaceRepo, WorkspaceStatus,
-    WriteProjectReviewPolicy, WriteTaskReviewPolicy,
+    RoleMembershipRepo, RoleMembershipStatus, SortBy, SortOrder, SqliteDb, TaskLifecycleState,
+    TaskRepo, TaskRepositoryRole, TaskRepositorySetRepo, TaskRepositoryWrite, UpdateProject,
+    UpsertQueuedReviewCheckpoint, WorkUnitExecutionRepo, WorkUnitReviewRange, WorkspaceRepo,
+    WorkspaceStatus, WriteProjectReviewPolicy, WriteTaskReviewPolicy,
 };
 use sqlx::SqlitePool;
 
 fn digest(character: char) -> String {
     character.to_string().repeat(64)
+}
+
+fn canonical_policy_digest(document: &ReviewPolicyDocument) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(
+        serde_json::to_vec(document).expect("review policy serializes"),
+    ))
 }
 
 fn event(task_id: &str, user_id: &str, entity_id: &str) -> CreateDomainEvent {
@@ -158,6 +165,73 @@ async fn drop_triggers(pool: &SqlitePool, table: &str, keep: &[&str]) {
     }
 }
 
+/// Seeds a repository-backed Task without the automatic default a current
+/// creation would receive, then attaches the repository. This is the shape of a
+/// Task created before review defaults existed.
+async fn seed_existing_repository_task(db: &SqliteDb, project_id: &str, repo_id: &str) -> String {
+    let now = now_rfc3339();
+    let task_id = new_uuid_v4();
+    TaskRepo::create(
+        db,
+        CreateTask {
+            id: task_id.clone(),
+            project_id: project_id.to_owned(),
+            repo_id: None,
+            repositories: Vec::new(),
+            parent_task_id: None,
+            title: "Existing repository Task".to_owned(),
+            description: None,
+            lifecycle_state: TaskLifecycleState::Ready,
+            is_automation: false,
+            priority: 0,
+            subtask_order: None,
+            merge_config: None,
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("existing Task creates without a review default");
+    sqlx::query("UPDATE task SET repo_id = ? WHERE id = ?")
+        .bind(repo_id)
+        .bind(&task_id)
+        .execute(db.pool())
+        .await
+        .expect("existing Task repository attaches");
+    task_id
+}
+
+async fn add_formal_review_default(db: &SqliteDb, project_id: &str, role: &str) {
+    let now = now_rfc3339();
+    ok(
+        db.pool(),
+        "INSERT INTO project_task_role_default_role (
+             project_id, role, coordination_mode, configuration_json, created_at, updated_at
+         ) VALUES (?, ?, 'partitioned', ?, ?, ?)",
+        &[
+            project_id,
+            role,
+            r#"{"schema_version":1,"display_label":null,"capabilities":["formal_review"],"rework":null}"#,
+            &now,
+            &now,
+        ],
+    )
+    .await;
+}
+
+async fn seed_new_repository_task(db: &SqliteDb, project_id: &str, repo_id: &str) -> String {
+    multirepo_seed_task(
+        db,
+        project_id,
+        repo_id,
+        vec![TaskRepositoryWrite {
+            repo_id: repo_id.to_owned(),
+            role: TaskRepositoryRole::Primary,
+        }],
+    )
+    .await
+}
+
 struct World {
     db: SqliteDb,
     owner: String,
@@ -196,16 +270,7 @@ async fn world_keeping(execution_guards: &[&str]) -> World {
     )
     .await;
     let repo = multirepo_seed_repo(&db, &project, "review-primary").await;
-    let task = multirepo_seed_task(
-        &db,
-        &project,
-        &repo,
-        vec![TaskRepositoryWrite {
-            repo_id: repo.clone(),
-            role: TaskRepositoryRole::Primary,
-        }],
-    )
-    .await;
+    let task = seed_existing_repository_task(&db, &project, &repo).await;
     TaskRepositorySetRepo::get_current(&db, &task)
         .await
         .expect("repository set initializes")
@@ -1133,6 +1198,329 @@ async fn review_range_policy_writes_are_versioned_authorized_and_copied() {
         .expect("default is copied at creation");
     assert_eq!(copied.source, ReviewPolicySource::ProjectDefault);
     assert_eq!(copied.digest, digest('d'));
+}
+
+#[tokio::test]
+async fn review_range_new_repository_task_gets_builtin_default_with_canonical_digest() {
+    let db = sqlite_db().await;
+    let owner = seed_user(&db).await;
+    let project = seed_project(&db, "Automatic review default", Some(owner.clone())).await;
+    let repo = multirepo_seed_repo(&db, &project, "automatic-review").await;
+    let task = multirepo_seed_task(
+        &db,
+        &project,
+        &repo,
+        vec![TaskRepositoryWrite {
+            repo_id: repo.clone(),
+            role: TaskRepositoryRole::Primary,
+        }],
+    )
+    .await;
+
+    let expected = policy_document();
+    let expected_digest = canonical_policy_digest(&expected);
+    let copied = ReviewPolicyRepo::get_current_task_review_policy(&db, &task)
+        .await
+        .expect("Task policy lookup")
+        .expect("new repository Task receives the built-in default");
+    assert_eq!(copied.revision, 1);
+    assert_eq!(copied.source, ReviewPolicySource::ProjectDefault);
+    assert_eq!(copied.policy, expected);
+    assert_eq!(copied.digest, expected_digest);
+    assert_eq!(copied.created_by_user_id, owner);
+
+    assert!(
+        ReviewPolicyRepo::get_project_review_policy(&db, &project)
+            .await
+            .expect("Project policy lookup")
+            .is_none(),
+        "the built-in fallback is Task-local and never mutates Project policy"
+    );
+    let coverage_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_review_coverage_state WHERE task_id = ? AND repo_id = ?",
+    )
+    .bind(&task)
+    .bind(&repo)
+    .fetch_one(db.pool())
+    .await
+    .expect("coverage state count");
+    assert_eq!(
+        coverage_rows, 1,
+        "policy insertion initializes the current repository-set revision"
+    );
+
+    let (actor_type, actor_id, payload_json): (String, Option<String>, String) = sqlx::query_as(
+        "SELECT actor_type, actor_id, payload_json FROM domain_event
+         WHERE event_type = 'task.review_policy_updated' AND entity_id = ?",
+    )
+    .bind(&task)
+    .fetch_one(db.pool())
+    .await
+    .expect("review policy event");
+    assert_eq!(actor_type, "system");
+    assert_eq!(actor_id, None);
+    let payload: serde_json::Value =
+        serde_json::from_str(&payload_json).expect("review policy event payload");
+    assert_eq!(payload["policy_origin"], "forge_default");
+}
+
+#[tokio::test]
+async fn review_range_builtin_default_follows_saved_roles_for_future_tasks_only() {
+    let db = sqlite_db().await;
+    let owner = seed_user(&db).await;
+    let project = seed_project(&db, "Review role default", Some(owner)).await;
+    let repo = multirepo_seed_repo(&db, &project, "review-role").await;
+
+    let first = seed_new_repository_task(&db, &project, &repo).await;
+    let first_policy = ReviewPolicyRepo::get_current_task_review_policy(&db, &first)
+        .await
+        .expect("first Task policy lookup")
+        .expect("built-in default");
+    assert_eq!(first_policy.policy.reviewer_role, "reviewer");
+
+    add_formal_review_default(&db, &project, "code_reviewer").await;
+    let second = seed_new_repository_task(&db, &project, &repo).await;
+    let second_policy = ReviewPolicyRepo::get_current_task_review_policy(&db, &second)
+        .await
+        .expect("second Task policy lookup")
+        .expect("built-in default");
+    assert_eq!(second_policy.policy.reviewer_role, "code_reviewer");
+
+    add_formal_review_default(&db, &project, "alpha_reviewer").await;
+    let third = seed_new_repository_task(&db, &project, &repo).await;
+    let third_policy = ReviewPolicyRepo::get_current_task_review_policy(&db, &third)
+        .await
+        .expect("third Task policy lookup")
+        .expect("built-in default");
+    assert_eq!(
+        third_policy.policy.reviewer_role, "alpha_reviewer",
+        "without a literal reviewer the first canonical formal-review Role wins"
+    );
+
+    add_formal_review_default(&db, &project, "reviewer").await;
+    let fourth = seed_new_repository_task(&db, &project, &repo).await;
+    let fourth_policy = ReviewPolicyRepo::get_current_task_review_policy(&db, &fourth)
+        .await
+        .expect("fourth Task policy lookup")
+        .expect("built-in default");
+    assert_eq!(
+        fourth_policy.policy.reviewer_role, "reviewer",
+        "a formal_review-capable reviewer Role is always preferred"
+    );
+
+    let first_again = ReviewPolicyRepo::get_current_task_review_policy(&db, &first)
+        .await
+        .expect("first Task policy lookup after team changes")
+        .expect("first Task keeps its derived policy");
+    assert_eq!(first_again.policy, first_policy.policy);
+    assert_eq!(first_again.digest, first_policy.digest);
+    let second_again = ReviewPolicyRepo::get_current_task_review_policy(&db, &second)
+        .await
+        .expect("second Task policy lookup after team changes")
+        .expect("second Task keeps its derived policy");
+    assert_eq!(second_again.policy.reviewer_role, "code_reviewer");
+    assert!(
+        ReviewPolicyRepo::get_project_review_policy(&db, &project)
+            .await
+            .expect("Project policy lookup")
+            .is_none(),
+        "deriving Task policies never writes the Project policy row"
+    );
+}
+
+#[tokio::test]
+async fn review_range_repository_less_and_existing_tasks_get_no_automatic_policy() {
+    let db = sqlite_db().await;
+    let owner = seed_user(&db).await;
+    let project = seed_project(&db, "No automatic review", Some(owner)).await;
+    let repo = multirepo_seed_repo(&db, &project, "no-automatic-review").await;
+    let now = now_rfc3339();
+    let repo_less_task = new_uuid_v4();
+    TaskRepo::create(
+        &db,
+        CreateTask {
+            id: repo_less_task.clone(),
+            project_id: project.clone(),
+            repo_id: None,
+            repositories: Vec::new(),
+            parent_task_id: None,
+            title: "Repository-less Task".to_owned(),
+            description: None,
+            lifecycle_state: TaskLifecycleState::Ready,
+            is_automation: false,
+            priority: 0,
+            subtask_order: None,
+            merge_config: None,
+            created_at: now.clone(),
+            updated_at: now,
+        },
+    )
+    .await
+    .expect("repository-less Task creates");
+    assert!(
+        ReviewPolicyRepo::get_project_review_policy(&db, &project)
+            .await
+            .expect("Project policy lookup")
+            .is_none(),
+        "a repository-less Task does not materialize a Project default"
+    );
+    assert!(
+        ReviewPolicyRepo::get_current_task_review_policy(&db, &repo_less_task)
+            .await
+            .expect("Task policy lookup")
+            .is_none()
+    );
+
+    let existing = seed_existing_repository_task(&db, &project, &repo).await;
+    assert!(
+        ReviewPolicyRepo::get_project_review_policy(&db, &project)
+            .await
+            .expect("Project policy lookup")
+            .is_none(),
+        "an existing Task is never a reason to create a default"
+    );
+    assert!(
+        ReviewPolicyRepo::get_current_task_review_policy(&db, &existing)
+            .await
+            .expect("existing Task policy lookup")
+            .is_none()
+    );
+
+    let new_task = multirepo_seed_task(
+        &db,
+        &project,
+        &repo,
+        vec![TaskRepositoryWrite {
+            repo_id: repo.clone(),
+            role: TaskRepositoryRole::Primary,
+        }],
+    )
+    .await;
+    assert!(
+        ReviewPolicyRepo::get_current_task_review_policy(&db, &new_task)
+            .await
+            .expect("new Task policy lookup")
+            .is_some(),
+        "a new repository Task derives the default"
+    );
+    for task in [&repo_less_task, &existing] {
+        assert!(
+            ReviewPolicyRepo::get_current_task_review_policy(&db, task)
+                .await
+                .expect("historical Task policy lookup")
+                .is_none(),
+            "existing Tasks are not retrofitted"
+        );
+    }
+    assert!(
+        ReviewPolicyRepo::get_project_review_policy(&db, &project)
+            .await
+            .expect("Project policy lookup after derivation")
+            .is_none(),
+        "deriving a Task policy does not create a Project policy row"
+    );
+}
+
+#[tokio::test]
+async fn review_range_explicit_project_default_wins_and_null_reset_falls_back() {
+    let db = sqlite_db().await;
+    let owner = seed_user(&db).await;
+    let project = seed_project(&db, "Explicit review default", Some(owner.clone())).await;
+    let repo = multirepo_seed_repo(&db, &project, "explicit-review").await;
+    let explicit = {
+        let mut policy = policy_document();
+        policy.risk_class = ReviewRiskClass::R2;
+        policy.reviewer_role = "security_reviewer".to_owned();
+        policy.size_threshold.changed_lines = 1200;
+        policy
+    };
+    let explicit_digest = canonical_policy_digest(&explicit);
+    ReviewPolicyRepo::write_project_review_policy(
+        &db,
+        WriteProjectReviewPolicy {
+            project_id: project.clone(),
+            expected_version: None,
+            policy: Some((explicit.clone(), explicit_digest.clone())),
+            updated_by_user_id: owner.clone(),
+            updated_at: now_rfc3339(),
+        },
+    )
+    .await
+    .expect("explicit Project default");
+    let first = multirepo_seed_task(
+        &db,
+        &project,
+        &repo,
+        vec![TaskRepositoryWrite {
+            repo_id: repo.clone(),
+            role: TaskRepositoryRole::Primary,
+        }],
+    )
+    .await;
+    let copied = ReviewPolicyRepo::get_current_task_review_policy(&db, &first)
+        .await
+        .expect("first Task policy lookup")
+        .expect("explicit default is copied");
+    assert_eq!(copied.policy, explicit);
+    assert_eq!(copied.digest, explicit_digest);
+    assert_eq!(
+        ReviewPolicyRepo::get_project_review_policy(&db, &project)
+            .await
+            .expect("Project policy lookup")
+            .expect("Project policy exists")
+            .version,
+        1,
+        "an explicit default is not replaced by the built-in policy"
+    );
+
+    let reset = ReviewPolicyRepo::write_project_review_policy(
+        &db,
+        WriteProjectReviewPolicy {
+            project_id: project.clone(),
+            expected_version: Some(1),
+            policy: None,
+            updated_by_user_id: owner.clone(),
+            updated_at: now_rfc3339(),
+        },
+    )
+    .await
+    .expect("explicit default resets to a tombstone");
+    assert_eq!(reset.version, 2);
+    assert_eq!(reset.policy, None);
+    assert_eq!(reset.digest, None);
+
+    let second = multirepo_seed_task(
+        &db,
+        &project,
+        &repo,
+        vec![TaskRepositoryWrite {
+            repo_id: repo.clone(),
+            role: TaskRepositoryRole::Primary,
+        }],
+    )
+    .await;
+    let fallback = ReviewPolicyRepo::get_current_task_review_policy(&db, &second)
+        .await
+        .expect("second Task policy lookup")
+        .expect("null reset derives the built-in default for the new Task");
+    let builtin = policy_document();
+    assert_eq!(fallback.policy, builtin);
+    assert_eq!(fallback.digest, canonical_policy_digest(&builtin));
+    let project_policy = ReviewPolicyRepo::get_project_review_policy(&db, &project)
+        .await
+        .expect("Project policy lookup after fallback")
+        .expect("the explicit tombstone remains");
+    assert_eq!(project_policy.version, 2);
+    assert_eq!(project_policy.policy, None);
+    assert_eq!(project_policy.digest, None);
+    assert_eq!(project_policy.updated_by_user_id, owner);
+
+    let first_again = ReviewPolicyRepo::get_current_task_review_policy(&db, &first)
+        .await
+        .expect("first Task policy lookup after reset")
+        .expect("first Task keeps its copied policy");
+    assert_eq!(first_again.policy, explicit);
+    assert_eq!(first_again.digest, explicit_digest);
 }
 
 #[tokio::test]

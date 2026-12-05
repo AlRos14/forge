@@ -204,14 +204,52 @@ impl TaskCoordinationService {
                 _ => {}
             }
         }
-        if actual_human != expected_human || actual_correct != expected_correct {
+        if !expected_human.is_subset(&actual_human) || actual_correct != expected_correct {
             return Err(output_not_permitted(
                 "the Human decision finding set no longer matches persisted range triage",
             ));
         }
+        let report = ReviewRangeReportRepo::get_review_range_report(&*self.db, report_id)
+            .await?
+            .filter(|report| {
+                report.task_id == request.task_id && report.report_digest == report_digest
+            })
+            .ok_or_else(|| ServiceError::not_found("ReviewRangeReport", report_id.to_owned()))?;
+        let rework = crate::task_rework::TaskReworkService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.event_bus),
+        );
+        let mut human_findings = Vec::with_capacity(actual_human.len());
+        for finding_id in &actual_human {
+            let finding = ReviewLedgerRepo::get_review_finding(&*self.db, finding_id)
+                .await?
+                .filter(|finding| {
+                    finding.task_id == request.task_id && finding.repo_id == report.repo_id
+                })
+                .ok_or_else(|| {
+                    output_not_permitted(
+                        "persisted Human range triage finding is missing from the exact report",
+                    )
+                })?;
+            human_findings.push(finding);
+        }
+        let held_now = rework
+            .held_human_findings(paused, &report, &human_findings)
+            .await?;
+        let held_now_ids = held_now.keys().cloned().collect::<BTreeSet<_>>();
+        if actual_human.iter().any(|finding_id| {
+            !expected_human.contains(finding_id) && !held_now_ids.contains(finding_id)
+        }) {
+            return Err(output_not_permitted(
+                "the range Human decision no longer covers every Human-routed finding",
+            ));
+        }
+        // An explicit new Human answer applies to its exact bound set. A prior
+        // hold must never subtract findings from a subsequent `correct` answer.
+        let answerable = expected_human.clone();
         let mut selected = expected_correct;
         if answered_option_id == "correct" {
-            selected.extend(expected_human);
+            selected.extend(answerable.iter().cloned());
         }
         let user_id = decision.answered_by_user_id.as_deref().ok_or_else(|| {
             output_not_permitted("range Human decision has no authenticated answerer")
@@ -253,11 +291,6 @@ impl TaskCoordinationService {
             let lifecycle = TaskLifecycleRepo::get_task_lifecycle(&*self.db, &task.id)
                 .await?
                 .ok_or_else(|| ServiceError::not_found("task lifecycle", task.id.clone()))?;
-            let report = ReviewRangeReportRepo::get_review_range_report(&*self.db, report_id)
-                .await?
-                .ok_or_else(|| {
-                    ServiceError::not_found("ReviewRangeReport", report_id.to_owned())
-                })?;
             let review_work_unit =
                 db::WorkUnitRepo::get_by_id(&*self.db, &report.review_work_unit_id)
                     .await?
@@ -275,37 +308,46 @@ impl TaskCoordinationService {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let result = crate::task_rework::TaskReworkService::new(
-                Arc::clone(&self.db),
-                Arc::clone(&self.event_bus),
-            )
-            .request_manual_range_rework_for_findings(
-                crate::collaboration_service::CollaborationActorSource::Human(user_id.to_owned()),
-                crate::task_rework::RequestReworkInput {
-                    task_id: task.id.clone(),
-                    expected_task_version: task.version,
-                    expected_lifecycle_version: lifecycle.version,
-                    review_report_artifact_id: report_id.to_owned(),
-                    reviewed_work_unit_id: review_work_unit.id,
-                    reviewed_work_unit_version: review_work_unit.version,
-                    correction_title: "Human-approved range correction".to_owned(),
-                    correction_scope: instructions,
-                    correction_role_id: String::new(),
-                    correction_actor: None,
-                    review_title: String::new(),
-                    review_scope: String::new(),
-                    review_actor: None,
-                    idempotency_key: format!("human-decision:{}", decision.id),
-                    expected_source_configuration_json: None,
-                },
-                Some(selected),
-            )
-            .await?;
+            let result = rework
+                .request_manual_range_rework_for_findings(
+                    crate::collaboration_service::CollaborationActorSource::Human(
+                        user_id.to_owned(),
+                    ),
+                    crate::task_rework::RequestReworkInput {
+                        task_id: task.id.clone(),
+                        expected_task_version: task.version,
+                        expected_lifecycle_version: lifecycle.version,
+                        review_report_artifact_id: report_id.to_owned(),
+                        reviewed_work_unit_id: review_work_unit.id,
+                        reviewed_work_unit_version: review_work_unit.version,
+                        correction_title: "Human-approved range correction".to_owned(),
+                        correction_scope: instructions,
+                        correction_role_id: String::new(),
+                        correction_actor: None,
+                        review_title: String::new(),
+                        review_scope: String::new(),
+                        review_actor: None,
+                        idempotency_key: format!("human-decision:{}", decision.id),
+                        expected_source_configuration_json: None,
+                    },
+                    Some(selected),
+                    Some((
+                        db::ReviewCorrectionBatchSource::HumanDecisionCorrect,
+                        decision.id.clone(),
+                    )),
+                )
+                .await?;
             correction_work_units = result
                 .correction_work_units
-                .into_iter()
-                .map(|unit| unit.id)
+                .iter()
+                .map(|unit| unit.id.clone())
                 .collect();
+        }
+        if answered_option_id == "keep_open" && !answerable.is_empty() {
+            let answerable_ids = answerable.iter().cloned().collect::<Vec<_>>();
+            rework
+                .ensure_keep_open_holds_for_decision(decision, &report, &answerable_ids)
+                .await?;
         }
 
         let now = now_rfc3339();
@@ -498,7 +540,7 @@ impl TaskCoordinationService {
                     .map(|decision| (*ordinal, decision.clone()))
             })
             .collect::<Vec<_>>();
-        let human_finding_ids = ordered
+        let all_human_finding_ids = ordered
             .iter()
             .filter(|(_, decision)| decision.disposition == api_types::TaskReviewDisposition::Human)
             .map(|(_, decision)| decision.finding_id.clone())
@@ -526,6 +568,48 @@ impl TaskCoordinationService {
             .await?
             .ok_or_else(|| ServiceError::not_found("ReviewRangeReport", report_id.to_owned()))?;
         let now = now_rfc3339();
+        let rework = crate::task_rework::TaskReworkService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.event_bus),
+        );
+        let mut held_findings = BTreeMap::new();
+        if !all_human_finding_ids.is_empty() {
+            let mut human_findings = Vec::with_capacity(all_human_finding_ids.len());
+            for finding_id in &all_human_finding_ids {
+                let finding = ReviewLedgerRepo::get_review_finding(&*self.db, finding_id)
+                    .await?
+                    .filter(|finding| {
+                        finding.task_id == request.task_id && finding.repo_id == report.repo_id
+                    })
+                    .ok_or_else(|| {
+                        invalid_plan("Human-routed range finding is missing from the exact report")
+                    })?;
+                human_findings.push(finding);
+            }
+            held_findings = rework
+                .held_human_findings(request, &report, &human_findings)
+                .await?;
+        }
+        let held_human_ids = held_findings.keys().cloned().collect::<BTreeSet<_>>();
+        let human_finding_ids = all_human_finding_ids
+            .iter()
+            .filter(|finding_id| !held_human_ids.contains(*finding_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut hold_uses = Vec::with_capacity(held_findings.len());
+        for (finding_id, hold) in &held_findings {
+            hold_uses.push(db::CreateReviewFindingHoldUse {
+                id: db::new_uuid_v4(),
+                hold_id: hold.id.clone(),
+                task_id: request.task_id.clone(),
+                request_id: request.id.clone(),
+                report_artifact_id: report_id.to_owned(),
+                execution_id: execution.id.clone(),
+                authorization_version: request.authorization_version,
+                finding_id: finding_id.clone(),
+                created_at: now.clone(),
+            });
+        }
         let finding_rows = ordered
             .iter()
             .map(|(_, decision)| ReviewFindingTriage {
@@ -544,7 +628,7 @@ impl TaskCoordinationService {
         let has_correct = ordered
             .iter()
             .any(|(_, decision)| decision.disposition == api_types::TaskReviewDisposition::Correct);
-        let corrections = if has_correct && human_finding_ids.is_empty() {
+        let corrections = if has_correct {
             Some(
                 self.build_range_corrections(request, execution, &report, &context, &ordered, &now)
                     .await?,
@@ -586,6 +670,7 @@ impl TaskCoordinationService {
                 "correct": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Correct).count(),
                 "recheck": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Recheck).count(),
                 "human": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Human).count(),
+                "held_human": held_human_ids.len(),
                 "defer": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Defer).count(),
             }),
             &now,
@@ -628,6 +713,7 @@ impl TaskCoordinationService {
                 created_at: now,
             },
             findings: finding_rows,
+            hold_uses,
             corrections,
             recheck,
             expected_request_version: fresh_request.version,
@@ -700,6 +786,7 @@ impl TaskCoordinationService {
                                 "review_report_artifact_id": report_id,
                                 "report_digest": report_digest,
                                 "human_finding_ids": human_finding_ids,
+                                "held_human_finding_ids": held_human_ids.iter().cloned().collect::<Vec<_>>(),
                                 "correct_finding_ids": correct_finding_ids,
                             }),
                         },
@@ -746,6 +833,393 @@ impl TaskCoordinationService {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Recover a range report that was already triaged under the old mixed
+    /// behavior: materialize missing correct-finding corrections from the
+    /// persisted schema-3 triage (no model rerun, no coordination turn) and
+    /// reuse valid prior keep_open holds. A redundant still-open Human question
+    /// is superseded only through the explicit HumanDecision domain operation
+    /// and only when every Human ID in its binding has a valid hold.
+    pub(super) async fn recover_triaged_range_reports(&self, limit: i64) -> Result<usize> {
+        let rows = sqlx::query(
+            "SELECT DISTINCT triage.review_report_artifact_id, triage.task_id
+             FROM task_review_triage triage
+             JOIN review_range_report report
+               ON report.report_artifact_id = triage.review_report_artifact_id
+              AND report.task_id = triage.task_id
+             JOIN task task ON task.id = triage.task_id AND task.deleted_at IS NULL
+             JOIN task_coordination coordination
+               ON coordination.task_id = triage.task_id
+              AND coordination.authorization_version = triage.authorization_version
+             JOIN task_dispatch dispatch
+               ON dispatch.task_id = triage.task_id AND dispatch.state = 'running'
+             JOIN task_lifecycle lifecycle
+               ON lifecycle.task_id = triage.task_id
+              AND lifecycle.state NOT IN ('done', 'cancelled', 'merging')
+             WHERE coordination.revoked_at IS NULL AND coordination.team_stale = 0
+               AND coordination.mode != 'manual'
+               AND COALESCE(json_extract(coordination.envelope_json,
+                                         '$.orchestrator_reviews_findings'), 0) = 1
+               AND EXISTS (
+                   SELECT 1 FROM review_finding_triage human_triage
+                   WHERE human_triage.report_artifact_id = triage.review_report_artifact_id
+                     AND human_triage.task_id = triage.task_id
+                     AND human_triage.execution_id = triage.execution_id
+                     AND human_triage.authorization_version = triage.authorization_version
+                     AND human_triage.disposition = 'human'
+               )
+               AND EXISTS (
+                   SELECT 1 FROM review_finding_triage correct_triage
+                   WHERE correct_triage.report_artifact_id = triage.review_report_artifact_id
+                     AND correct_triage.task_id = triage.task_id
+                     AND correct_triage.execution_id = triage.execution_id
+                     AND correct_triage.authorization_version = triage.authorization_version
+                     AND correct_triage.disposition = 'correct'
+               )
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM review_finding_triage correct_triage
+                       WHERE correct_triage.report_artifact_id = triage.review_report_artifact_id
+                         AND correct_triage.task_id = triage.task_id
+                         AND correct_triage.execution_id = triage.execution_id
+                         AND correct_triage.authorization_version = triage.authorization_version
+                         AND correct_triage.disposition = 'correct'
+                         AND NOT EXISTS (
+                             SELECT 1 FROM review_correction_link link
+                             WHERE link.report_artifact_id = correct_triage.report_artifact_id
+                               AND link.task_id = correct_triage.task_id
+                               AND link.finding_id = correct_triage.finding_id
+                         )
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM human_decision_request decision
+                       JOIN task_coordination_request request
+                         ON request.id = decision.source_id
+                        AND request.task_id = decision.task_id
+                       WHERE decision.task_id = triage.task_id AND decision.state = 'open'
+                         AND decision.source_kind = 'coordination_request'
+                         AND request.kind = 'review_findings'
+                         AND request.review_report_artifact_id = triage.review_report_artifact_id
+                         AND request.authorization_version = triage.authorization_version
+                   )
+               )
+             ORDER BY triage.created_at, triage.review_report_artifact_id
+             LIMIT ?",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut recovered = 0;
+        for row in rows {
+            let task_id: String = row.try_get("task_id")?;
+            let report_id: String = row.try_get("review_report_artifact_id")?;
+            match self
+                .recover_triaged_range_report(&task_id, &report_id)
+                .await
+            {
+                Ok(true) => recovered += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        task_id,
+                        review_report_artifact_id = report_id,
+                        %error,
+                        "triaged range recovery remains pending after a source-local error"
+                    );
+                }
+            }
+        }
+        Ok(recovered)
+    }
+
+    pub(super) async fn recover_triaged_range_report(
+        &self,
+        task_id: &str,
+        report_id: &str,
+    ) -> Result<bool> {
+        let request_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT triage.request_id FROM review_finding_triage triage
+             JOIN task_coordination_request request
+               ON request.id = triage.request_id AND request.task_id = triage.task_id
+             WHERE triage.report_artifact_id = ? AND triage.task_id = ?
+               AND request.kind = 'review_findings' AND request.state = 'triaged'
+             ORDER BY triage.request_id",
+        )
+        .bind(report_id)
+        .bind(task_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let [request_id] = request_ids.as_slice() else {
+            return Ok(false);
+        };
+        let Some(request) =
+            TaskCoordinationRepo::get_task_coordination_request(&*self.db, request_id)
+                .await?
+                .filter(|request| request.task_id == task_id)
+        else {
+            return Ok(false);
+        };
+        let triage: (String, i64, String) = sqlx::query_as(
+            "SELECT execution_id, authorization_version, decision_digest
+             FROM task_review_triage
+             WHERE review_report_artifact_id = ? AND task_id = ?",
+        )
+        .bind(report_id)
+        .bind(task_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        if triage.1 != request.authorization_version {
+            return Ok(false);
+        }
+        let Some(execution) = db::ExecutionRepo::get_by_id(&*self.db, &triage.0).await? else {
+            return Ok(false);
+        };
+        if execution.task_id != task_id || execution.actor_ref().is_none() {
+            return Ok(false);
+        }
+        let Some(report) = ReviewRangeReportRepo::get_review_range_report(&*self.db, report_id)
+            .await?
+            .filter(|report| report.task_id == task_id)
+        else {
+            return Ok(false);
+        };
+        let rework = crate::task_rework::TaskReworkService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.event_bus),
+        );
+        let context = rework.exact_review_findings_context(&request).await?;
+        let context_findings = context
+            .get("findings")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid_plan("recovery range context has no findings"))?;
+        let rows = sqlx::query(
+            "SELECT finding_id, disposition, rationale, instructions
+             FROM review_finding_triage
+             WHERE request_id = ? AND task_id = ? AND report_artifact_id = ?
+               AND execution_id = ? AND authorization_version = ?
+             ORDER BY finding_id",
+        )
+        .bind(&request.id)
+        .bind(task_id)
+        .bind(report_id)
+        .bind(&triage.0)
+        .bind(triage.1)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut ordered = Vec::with_capacity(rows.len());
+        let mut human_findings = Vec::new();
+        let mut missing_correct = BTreeSet::new();
+        for row in rows {
+            let finding_id: String = row.try_get("finding_id")?;
+            let disposition: String = row.try_get("disposition")?;
+            let rationale: String = row.try_get("rationale")?;
+            let instructions: String = row.try_get("instructions")?;
+            let finding = context_findings
+                .iter()
+                .find(|finding| {
+                    finding.get("finding_id").and_then(Value::as_str) == Some(finding_id.as_str())
+                })
+                .ok_or_else(|| {
+                    invalid_plan("recovered triage finding is absent from its exact context")
+                })?;
+            let ordinal = finding
+                .get("ordinal")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| invalid_plan("recovered triage finding has no ordinal"))?;
+            let disposition = match disposition.as_str() {
+                "correct" => api_types::TaskReviewDisposition::Correct,
+                "recheck" => api_types::TaskReviewDisposition::Recheck,
+                "human" => api_types::TaskReviewDisposition::Human,
+                "defer" => api_types::TaskReviewDisposition::Defer,
+                _ => return Err(invalid_plan("recovered triage disposition is invalid")),
+            };
+            if disposition == api_types::TaskReviewDisposition::Human {
+                let finding = ReviewLedgerRepo::get_review_finding(&*self.db, &finding_id)
+                    .await?
+                    .filter(|finding| {
+                        finding.task_id == task_id && finding.repo_id == report.repo_id
+                    })
+                    .ok_or_else(|| {
+                        invalid_plan("recovered Human finding is missing from the exact report")
+                    })?;
+                human_findings.push(finding);
+            }
+            if disposition == api_types::TaskReviewDisposition::Correct {
+                let linked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM review_correction_link
+                     WHERE report_artifact_id = ? AND task_id = ? AND finding_id = ?)",
+                )
+                .bind(report_id)
+                .bind(task_id)
+                .bind(&finding_id)
+                .fetch_one(self.db.pool())
+                .await?;
+                if !linked {
+                    missing_correct.insert(finding_id.clone());
+                }
+            }
+            ordered.push((
+                ordinal,
+                RangeFindingDecisionV3 {
+                    finding_id,
+                    disposition,
+                    rationale,
+                    instructions,
+                },
+            ));
+        }
+        ordered.sort_by_key(|(ordinal, _)| *ordinal);
+        let held = rework
+            .valid_range_holds(&request, &report, &human_findings)
+            .await?;
+        let mut changed = false;
+        let now = now_rfc3339();
+        for (finding_id, hold) in &held {
+            ReviewLedgerRepo::record_review_finding_hold_use(
+                &*self.db,
+                db::CreateReviewFindingHoldUse {
+                    id: db::new_uuid_v4(),
+                    hold_id: hold.id.clone(),
+                    task_id: task_id.to_owned(),
+                    request_id: request.id.clone(),
+                    report_artifact_id: report_id.to_owned(),
+                    execution_id: execution.id.clone(),
+                    authorization_version: request.authorization_version,
+                    finding_id: finding_id.clone(),
+                    created_at: now.clone(),
+                },
+            )
+            .await?;
+            changed = true;
+        }
+        if !missing_correct.is_empty() {
+            let corrections = ordered
+                .iter()
+                .filter(|(_, decision)| {
+                    decision.disposition == api_types::TaskReviewDisposition::Correct
+                        && missing_correct.contains(&decision.finding_id)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let built = self
+                .build_range_corrections(
+                    &request,
+                    &execution,
+                    &report,
+                    &context,
+                    &corrections,
+                    &now,
+                )
+                .await?;
+            let round_exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM review_rework_round
+                 WHERE report_artifact_id = ? AND task_id = ?)",
+            )
+            .bind(report_id)
+            .bind(task_id)
+            .fetch_one(self.db.pool())
+            .await?;
+            if round_exists {
+                let batch_id = db::new_uuid_v4();
+                let finding_digest = sha256_hex(
+                    serde_json::to_string(&missing_correct.iter().cloned().collect::<Vec<_>>())
+                        .map_err(|error| ServiceError::invalid_operation(error.to_string()))?
+                        .as_bytes(),
+                );
+                let mut built = built;
+                for event in &mut built.events {
+                    if event.event_type == "task.rework_requested" {
+                        event.dedupe_key = Some(format!(
+                            "task.rework_requested:range-review:{}:{}",
+                            report_id, batch_id
+                        ));
+                    }
+                }
+                let work_unit_ids = built
+                    .work_units
+                    .iter()
+                    .map(|unit| unit.id.clone())
+                    .collect::<Vec<_>>();
+                let actor = execution
+                    .actor_ref()
+                    .ok_or_else(|| invalid_plan("recovery Execution has no Actor"))?;
+                ReviewLedgerRepo::apply_review_correction_batch(
+                    &*self.db,
+                    db::ApplyReviewCorrectionBatch {
+                        batch: db::CreateReviewCorrectionBatch {
+                            id: batch_id,
+                            task_id: task_id.to_owned(),
+                            report_artifact_id: report_id.to_owned(),
+                            request_id: request.id.clone(),
+                            round: built.round.round,
+                            triage_execution_id: triage.0.clone(),
+                            triage_authorization_version: triage.1,
+                            triage_decision_digest: triage.2.clone(),
+                            source_kind: db::ReviewCorrectionBatchSource::RecoveryTriage,
+                            source_id: request.id.clone(),
+                            finding_ids: missing_correct.iter().cloned().collect(),
+                            work_unit_ids,
+                            idempotency_key: format!(
+                                "recovery-range-correction:{report_id}:{finding_digest}"
+                            ),
+                            created_by: actor,
+                            created_at: now.clone(),
+                        },
+                        work_units: built.work_units,
+                        dependencies: built.dependencies,
+                        links: built.links,
+                        max_rework_rounds: built.max_rework_rounds,
+                        events: built.events,
+                    },
+                )
+                .await?;
+            } else {
+                ReviewLedgerRepo::apply_review_corrections(&*self.db, built).await?;
+            }
+            changed = true;
+        }
+        let open_decisions = sqlx::query(
+            "SELECT id, version FROM human_decision_request
+             WHERE task_id = ? AND source_kind = 'coordination_request'
+               AND source_id = ? AND state = 'open'
+             ORDER BY created_at, id",
+        )
+        .bind(task_id)
+        .bind(&request.id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let human_decisions =
+            HumanDecisionService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
+        for row in open_decisions {
+            let decision_id: String = row.try_get("id")?;
+            let version: i64 = row.try_get("version")?;
+            let Some(decision) =
+                db::HumanDecisionRepo::get_human_decision_request(&*self.db, &decision_id).await?
+            else {
+                continue;
+            };
+            let binding: ResumeBinding = serde_json::from_str(&decision.resume_binding_json)
+                .map_err(|_| invalid_plan("redundant Human decision binding is invalid"))?;
+            let human_ids = binding
+                .source_subject
+                .get("human_finding_ids")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default();
+            if !human_ids.is_empty() && human_ids.iter().all(|id| held.contains_key(id)) {
+                human_decisions
+                    .supersede_held_range_decision(&decision.id, version)
+                    .await?;
+                changed = true;
+            }
+        }
+        Ok(changed)
     }
 
     async fn build_range_corrections(
@@ -1033,17 +1507,8 @@ impl TaskCoordinationService {
             work_units.push(work_unit);
         }
         let consumed: i64 = sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM task_rework_receipt WHERE task_id = ?)
-                  + (SELECT COUNT(*) FROM review_rework_round WHERE task_id = ?)
-                  + (SELECT COUNT(*) FROM task_review_triage triage WHERE triage.task_id = ?
-                       AND (triage.disposition = 'recheck' OR EXISTS (
-                           SELECT 1 FROM review_finding_triage finding_triage
-                           WHERE finding_triage.report_artifact_id = triage.review_report_artifact_id
-                             AND finding_triage.disposition = 'recheck'
-                       )))",
+            "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0)",
         )
-        .bind(&request.task_id)
-        .bind(&request.task_id)
         .bind(&request.task_id)
         .fetch_one(self.db.pool())
         .await?;

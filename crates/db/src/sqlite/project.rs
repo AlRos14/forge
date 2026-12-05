@@ -369,6 +369,22 @@ impl ProjectRepo for SqliteDb {
             .await?;
 
         for statement in [
+            "DELETE FROM task_coordination_request_retry WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM work_unit_range_correction_source WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_coordination_plan_authorization_binding WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_coordination_materialization WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_coordination_receipt WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_correction_batch WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_finding_hold_use WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_finding_hold WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_correction_link WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_rework_round WHERE task_id IN
@@ -506,6 +522,8 @@ impl ProjectRepo for SqliteDb {
             "DELETE FROM message_work_unit WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM handoff_work_unit WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM work_unit_auto_integration_receipt WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM work_unit_integration WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",

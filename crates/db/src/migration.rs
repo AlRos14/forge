@@ -98,6 +98,15 @@ use std::{
 // V187 admits a WorkUnit integration parent row from the exact persisted
 // repository result when the completed Execution has no scalar Workspace/SHA,
 // while preserving the historical scalar binding.
+// V188 records immutable Human authorization bindings when an existing plan
+// is explicitly executed after a compatible coordination authorization change.
+// V189 records the exact current authorization, source, and terminal outcome
+// of deterministic automatic local WorkUnit integration continuations, with
+// successful receipts constrained to their exact successful parent.
+// V190 enforces declared plan review checkpoints before dependent consumption,
+// including successful unchanged results and current reviewed coverage.
+// V191 adds immutable provenance for range-review corrections and admits their
+// exact results through the existing automatic local-integration receipt.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

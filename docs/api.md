@@ -26,7 +26,7 @@ own workspace. Gate evaluation verifies the report against the durable
 review-subject relation and source attempt. A WorkUnit-scoped review Gate
 targets the reviewed WorkUnit, rather than its separate reviewer WorkUnit.
 
-Forge exposes the versioned REST API at `/api/v1`. This reference describes the 0.9.3 public contract through migration V187 for Project, Task, Actor, TaskRole, RoleMembership, Execution, HarnessSession, WorkUnit, Workspace, collaboration, Artifact, Review, Validation, Evidence, Gate, and TaskLifecycle records. M1 adds Task and WorkUnit repository associations from V181; M2 adds grouped WorkUnit workspaces, exact per-repository Execution results, and repository-scoped review and validation projections from V182; M3 adds per-repository integration/PR batches, repository-aware dependency handoffs, and repository-set replan projections from V183; review ranges, coverage, policy and finding authority are recorded from V184–V185.
+Forge exposes the versioned REST API at `/api/v1`. This reference describes the 0.9.3 public contract through migration V190 for Project, Task, Actor, TaskRole, RoleMembership, Execution, HarnessSession, WorkUnit, Workspace, collaboration, Artifact, Review, Validation, Evidence, Gate, and TaskLifecycle records. M1 adds Task and WorkUnit repository associations from V181; M2 adds grouped WorkUnit workspaces, exact per-repository Execution results, and repository-scoped review and validation projections from V182; M3 adds per-repository integration/PR batches, repository-aware dependency handoffs, and repository-set replan projections from V183; review ranges, coverage, policy and finding authority are recorded from V184–V185.
 
 > The orchestrator owns work. The harness owns cognition.
 
@@ -118,7 +118,7 @@ the maximum is 100.
 | `POST /projects` | Create an ordinary Project from `{ name }`. It does not create a Charter, Genesis session, baseline, Agent binding, or Task. |
 | `GET /projects` | List Projects visible to the authenticated user. |
 | `GET /projects/{id}` | Read a Project and its generic Project hook configuration. |
-| `PATCH /projects/{id}` | Update Project identity, pause state, supported generic hooks, nullable `primary_repo_id`, or nullable `default_review_policy`; include the expected `version`. The selected repository must belong to the Project. A primary or review-policy default change affects future Tasks only. A configured review policy is copied into each new Task, not inherited live. |
+| `PATCH /projects/{id}` | Update Project identity, pause state, supported generic hooks, nullable `primary_repo_id`, or nullable `default_review_policy`; include the expected `version`. The selected repository must belong to the Project. A primary or review-policy default change affects future Tasks only. A configured review policy is copied into each new Task, not inherited live. A null policy restores the standard automatic R1 fallback for future repository Tasks. |
 | `GET /projects/{id}/task-role-defaults`, `PUT /projects/{id}/task-role-defaults` | Read or replace the role-to-worker template copied into new ordinary Tasks. Reads require Project visibility; updates require owner/admin membership and `expected_version`. Humans must be current Project members. Agents must be owned by the canonical Project owner; global visibility alone is not consent to run an Agent from another account. |
 | `GET /projects/{id}/copilot`, `PUT /projects/{id}/copilot` | Read or assign the Project Copilot. Assignment accepts `expected_version` and nullable `agent_id`, requires current Project owner/admin authority and same-account Agent ownership. |
 | `GET /projects/{id}/copilot/messages`, `POST /projects/{id}/copilot/messages` | Read the durable Project conversation using an opaque cursor, or send `{content, idempotency_key, task_id?}`. Sending requires Project write authority and enabled MCP, returns HTTP 202 with the durable run and user message. An optional Task must belong to the same Project. |
@@ -226,7 +226,7 @@ provenance and active defaults use an exact `default_implementer` ActorRef.
 
 | Method and path | Contract |
 | --- | --- |
-| `POST /projects/{project_id}/tasks` | Create a Task. Supported fields include `title`, `description`, `parent_task_id`, `priority`, and optional `repositories: [{repo_id, role}]`, where role is `primary`, `affected`, or `context`. Omission inherits the parent scope or Project primary; `repositories: []` creates a repo-less Task. Project task-role defaults are copied atomically. |
+| `POST /projects/{project_id}/tasks` | Create a Task. Supported fields include `title`, `description`, `parent_task_id`, `priority`, and optional `repositories: [{repo_id, role}]`, where role is `primary`, `affected`, or `context`. Omission inherits the parent scope or Project primary; `repositories: []` creates a repo-less Task. Project task-role defaults are copied atomically. Tasks copy an explicit Project review policy. If absent, repository Task creation atomically pins the standard R1 automatic commit-range policy (required coverage, one reviewer, thresholds 800 lines/25 files) without changing Project configuration; the Task source is `project_default` and a system event records `policy_origin: forge_default`. Saved team defaults determine its reviewer role for each new Task. Clearing a Project policy restores this fallback for future repository Tasks; existing Tasks remain unchanged. Fallback requires a canonical Project owner; historical ownerless Projects retain their previous behavior. |
 | `PATCH /tasks/{id}/repositories` | Replace the repository scope with `{expected_version, repositories}`. A non-empty set has exactly one primary; all repositories must belong to the Task Project. After an Execution, an authorized replan is required. Before an Execution, the update cannot remove or make read-only a repository explicitly selected by an existing WorkUnit. |
 | `GET /tasks/{id}` and Task list responses | Include the active `repository_set_revision` and `repository_set_digest`, repository rows with `change_state` (`pending`, `changed`, or `unchanged`) and exact integration/merge/PR identity, plus the full `repository_merge_batches` history. Context repositories remain read-only. |
 | `GET /projects/{project_id}/tasks` | List Tasks. Filter with `lifecycle_state`, `priority`, and `q`; order with the supported Task sort fields. Task classification is not a filter. `status`, `include_cancelled`, and `include_archived` are rejected. |
@@ -332,11 +332,12 @@ are in [the PR0 contract](plans/pr0-task-coordination-contract.md).
 | `GET /tasks/{id}/coordinator-replans` | Read coordinator replan ordinal, reason, evidence links, deterministic classification and measured facts, state, and any linked Human decision. |
 | `POST /tasks/{id}/coordination/authorize` | Create or replace the versioned authorization. Body: `expected_task_version`, `expected_coordination_version`, `mode`, optional exact `coordinator_task_role_id` and `coordinator_actor`, optional `envelope`, `idempotency_key`. The coordinator TaskRole must currently have `orchestration` capability, the Actor must be an active member, and automatic modes require a Codex CLI Agent accepted by the PR6 dispatcher (`422 coordination.coordinator_harness_unsupported` otherwise). If the current authorization is bound to a running or paused Project batch, the generic route returns `409 project_plan_batch_inactive`. Explicitly revoke the Task authorization or revoke/complete the Project batch before creating a fresh standalone Human authorization. The old batch grant then becomes stale and admits no further work; the new authorization does not revive it. |
 | `POST /tasks/{id}/coordination/revoke` | Revoke the authorization, advance its version, and preserve existing WorkUnits, plans, and history. Running Executions are not silently stopped. |
-| `POST /tasks/{id}/coordination/requests` | Request one bounded turn. Body: expected Task/coordination versions, `objective`, optional `constraints`/`context`, `acceptance_criteria`, idempotency key. A Human coordinator returns `422 coordination.human_turn_unsupported`; use manual editing. Replays return the same request. A version minted by a Project batch is scoped to that batch and returns `409 project_plan_batch_inactive` through this generic route, even after batch revocation or completion; create a fresh explicit TaskCoordination authorization to restore the standalone request flow. |
+| `POST /tasks/{id}/coordination/requests` | Request one bounded turn. Body: expected Task/coordination versions, `objective`, optional free-text `constraints`/`context`, `acceptance_criteria`, idempotency key. Plain context is not treated as an internal replan binding. Required range-review policy also checks reviewer role capability and assignment before admitting the planning turn; `review.checkpoint.reviewer_unavailable` reports missing or ambiguous configuration. A Human coordinator returns `422 coordination.human_turn_unsupported`; use manual editing. Replays return the same request. A version minted by a Project batch is scoped to that batch and returns `409 project_plan_batch_inactive` through this generic route, even after batch revocation or completion; create a fresh explicit TaskCoordination authorization to restore the standalone request flow. |
 | `GET /tasks/{id}/coordination/requests/{request_id}` | Read the exact turn state, wake, Execution, failure reason, plan Artifact, and brief. |
 | `GET /tasks/{id}/coordination/plans/{artifact_id}` | Read the inspectable plan and its parsed WorkUnits, roles, Actors, dependencies, review subjects, optional per-WorkUnit `repository_ids`, optional complete `repository_set` proposal, proposal/decision, and materialization receipt. Omitted or empty `repository_ids` means all writable repositories in the effective Task set. When the plan omits `repository_set`, the response omits it and uses the current Task set. |
 | `POST /tasks/{id}/coordination/plans/{artifact_id}/approve` | Approve or reject one exact plan by digest. Approval records a `Decision` on the exact open Proposal; a changed digest or Proposal version returns a typed conflict. |
-| `POST /tasks/{id}/coordination/plans/{artifact_id}/materialize` | Atomically create WorkUnits, dependencies, review subjects, and Artifact input pins from one approved plan, with a deterministic replay receipt. Every non-empty `repository_ids` list must contain unique writable IDs from the current Task set or proposed `repository_set`; duplicate, unknown, or `context` IDs return `422 coordination.invalid_plan`. A non-review WorkUnit with non-empty `repository_ids` and `requires_integration: false` returns `422 coordination.plan_repository_requires_integration`. The selection and immutable repository-set revision pin are written in this transaction. An approved coordinator replan may also materialize its complete `repository_set`; the exact Human decision and base revision are revalidated in the same transaction, and new WorkUnits pin the new immutable revision. Removing a repository or downgrading a writable repository to `context` while open WorkUnits, running Executions, active leases/batches, or nonterminal PR/admission state may depend on it returns `409 task.repositories.replan_removal_blocked`. Primary changes return `409 task.repositories.replan_primary_immutable`. The operation also records the normal launch intent; dispatch still revalidates every worker assignment, capability, and lease. A paused Task returns `409 coordination.paused`. |
+| `POST /tasks/{id}/coordination/plans/{artifact_id}/materialize` | Atomically create WorkUnits, dependencies, review subjects, and Artifact input pins from one approved plan, with a deterministic replay receipt. Every non-empty `repository_ids` list must contain unique writable IDs from the current Task set or proposed `repository_set`; duplicate, unknown, or `context` IDs return `422 coordination.invalid_plan`. A non-review WorkUnit with non-empty `repository_ids` and `requires_integration: false` returns `422 coordination.plan_repository_requires_integration`. The selection and immutable repository-set revision pin are written in this transaction. An approved coordinator replan may also materialize its complete `repository_set`; the exact Human decision and base revision are revalidated in the same transaction, and new WorkUnits pin the new immutable revision. Removing a repository or downgrading a writable repository to `context` while open WorkUnits, running Executions, active leases/batches, or nonterminal PR/admission state may depend on it returns `409 task.repositories.replan_removal_blocked`. Primary changes return `409 task.repositories.replan_primary_immutable`. The operation also records the normal launch intent; dispatch still revalidates every worker assignment, capability, and lease. A paused Task returns `409 coordination.paused`. This route keeps its strict binding to the plan's original authorization version; it never rebinds a changed authorization. |
+| `POST /tasks/{id}/coordination/plans/{artifact_id}/execute` | Explicit current Human approval and execution of one exact plan. Body: `expected_task_version`, `expected_coordination_version`, `expected_plan_digest`, `expected_plan_version`, `expected_request_version`, `idempotency_key`. A `proposed` plan is approved by this exact action before execution; an already approved plan is reused without a new planner Execution. If the plan's original authorization version differs from the current one, Forge records a durable binding of the exact original plan digest to the current authorization in the same `BEGIN IMMEDIATE` transaction as WorkUnit materialization. Reuse requires a non-manual authorization with the same Task version, team digest, envelope digest, coordinator TaskRole/Actor (proved from the request's coordinator Execution authority), and current review policy. Revoked, stale, manual, team, envelope, Task, coordinator, or review-policy changes return a typed `409` and create no WorkUnits. The plan Artifact, its original authorization version, request identity, instructions, and digest remain immutable; the materialization and launch intent use the current authorization with the binding proof. A replay returns the same materialization and WorkUnit IDs, retries only launch preparation, and does not duplicate WorkUnits, Decisions, or bindings. Failed preparation or dispatch remains retryable with that exact receipt. Generic execution rejects Project-batch authorizations (`409 coordination.batch_execution_not_permitted`); use the Project batch controls. Scope/authority replans require their exact Human decision before execution; generic approve/reject returns `409 coordination.replan_human_decision_required`. Paused, ready-to-merge and terminal Tasks admit no new plan work. Late transactional races can return generic `version_conflict`; refresh the current facts before retrying. |
 | `GET/POST /tasks/{id}/coordination/quality-requests` | List or create structured quality requests. Categories are `delivery_correction`, `plan_revision`, `specialist`, and `human_decision`; targets are `implementation`, `orchestrator`, `specialist`, or `human`. Creation records routing facts and consumes the Task-global and exact-route budgets atomically; a deterministic Handoff is informational. An optional `source_execution_id` attributes a ReviewReport-sourced request to the exact reviewer Execution instead of the calling Human. The durable consumer creates or links a correction/specialist WorkUnit or opens a plan-revision turn. Responses include `work_unit_id`, `coordination_request_id`, exact resolution evidence, and `quality_route` with stable `id`, `round`, `limit`, and source TaskRole. Review reports on the same review line share a route even when category or destination role changes. |
 | `POST /tasks/{id}/coordination/quality-requests/{request_id}/resolve` | Resolve, cancel, or escalate one exact request using its version. |
 | `GET/POST /tasks/{id}/coordination/interventions` | Read or create one versioned Human/Copilot intervention. Kinds are `instruction`, `decision`, `pause`, `resume`, `cancel`, `revoke_authorization`, and `request_replan`. Project Copilot may record an instruction through this same circuit; it cannot request a replan, pause, cancel, revoke, approve, or decide. |
@@ -410,6 +411,7 @@ Typed coordination errors use `403 coordination.not_authorized`,
 `409 coordination.version_conflict`, `409 coordination.authorization_stale`,
 `409 coordination.plan_digest_mismatch`, `409 coordination.idempotency_conflict`,
 `409 coordination.already_materialized`, `409 coordination.plan_not_approved`,
+`409 coordination.plan_authorization_incompatible`,
 `409 coordination.turn_running`, `409 coordination.plan_pending_materialization`,
 `409 coordination.paused`, `422 coordination.invalid_plan`,
 `422 coordination.unsupported_plan_item`, `422 coordination.human_turn_unsupported`,
@@ -519,6 +521,22 @@ TaskLifecycle authority and does not create Executions directly in the request.
 | `POST /tasks/{id}/rework` | Create or replay one correction plus new-review round from an exact request-changes ReviewReport whose subject names the reviewed WorkUnit and version. Supply `correction_role_id`; the next review role comes from the producer role's persisted route. The operation checks current authority, independence, and the per-Task rework budget, then returns the exact units and review subject. A transaction that observes concurrent pause or cancellation returns `409 task_dispatch_paused` or `409 task_dispatch_cancelled`. |
 | `GET /tasks/{id}/rework/automation` | Read durable automatic rework intents and their `pending`, `completed`, `blocked`, or `cancelled` state. A paused Task retains a pending intent; after resume the processor revalidates the captured TaskRole configuration, Execution snapshot, membership, exact subject, Actors, and round budget. `reconciled_manual_receipt_id` identifies the exact manual receipt when it fulfilled an automatic intent. |
 
+While dispatch is `running`, a current `prepare_and_execute` authorization
+with repository-write and integration grants also permits deterministic local
+integration of exact completed plan, quality, and rework results. V189 records
+the exact source, WorkUnit version, completed Execution, authorization and
+idempotency key alongside integration admission. A compatible V188 plan binding
+preserves the original plan. Pause, revocation, stale authority, and terminal
+integration failures prevent a fresh automatic attempt. This operation updates
+the local Task integration workspace; publication and final Task merge retain
+their separate authority.
+
+Coordination overview blockers include `integration.pending`,
+`integration.running`, `integration.conflict`, `integration.failed`, and
+`integration.rejected`, plus `coordination.orchestrator_failure` for an
+unresolved failed coordinator wake. Their messages identify the durable cause.
+Dispatch intent alone does not establish an active Agent Execution.
+
 Automatic rework is created only from a newly recorded exact `request_changes`
 ReviewReport produced under an unchanged admitted role configuration. Replay and
 concurrent consumers share one policy/report/subject key and the atomic rework
@@ -536,11 +554,17 @@ advances the line and makes the earlier evaluation ineligible for a consumer.
 
 A WorkUnit state in the preflight response is one of `ready`, `running`,
 `waiting_dependency`, `waiting_human`, `awaiting_acceptance`,
-`awaiting_review_approval`, `awaiting_integration`, `unassigned`, `blocked`,
+`awaiting_review_approval`, `awaiting_review_checkpoint`, `awaiting_integration`, `unassigned`, `blocked`,
 `completed`, or `cancelled`.
 An open WorkUnit with a completed result is `awaiting_acceptance` and receives
 no automatic retry. A Human-assigned WorkUnit is `waiting_human` and creates no
-synthetic Execution.
+synthetic Execution. A consumer waiting for a declared plan boundary is
+`awaiting_review_checkpoint`; its reason names the checkpoint, repository and
+integrated head. The coordination overview exposes the same cause as
+`review.checkpoint.pending`. Its workspace preparation and Execution admission
+wait for that exact boundary's current passing review. Reviewer WorkUnits and
+members still producing the boundary can run without waiting on their own pass.
+Provider Start rechecks the boundary after admission.
 
 ## Executions and HarnessSessions
 
@@ -604,7 +628,7 @@ Validation definitions are immutable Project catalog versions. A check request m
 
 ValidationRunResponse includes `repo_id` resolved from the exact Workspace, `run_origin` (legacy_command|coordinator_request|after_integration|baseline), `definition_digest`, `catalog_check_id`, and `check_request_id`. A requested catalog check binds `(repo_id, check_key)` to that repository's exact Workspace, commit, and snapshot. Coordination request responses include exact nullable source_subject_kind/id/digest and resumes_request_id fields.
 
-A terminal run in failed, error, or stale state, or a baseline comparison in regression or inconclusive state, can create an exact validation_findings coordinator request. The coordinator may choose correct, recheck, or human. A recheck stays on the pinned check and subject. Passing checks and non-regression comparisons do not wake the coordinator. Answering a resumable decision creates at most one resume request for its original authorization; Project Copilot never answers Human decisions.
+A terminal run in failed, error, or stale state, or a baseline comparison in regression or inconclusive state, can create an exact validation_findings coordinator request. The coordinator may choose correct, recheck, or human. A recheck stays on the pinned check and subject. Passing checks and non-regression comparisons do not wake the coordinator. Answering a resumable decision creates at most one resume request for its original authorization; Project Copilot never answers Human decisions. Its `task.coordination_requested` event addresses the `task_coordination_request` entity, so normal coordinator admission can dispatch it. Recovery appends one canonical event for an exact pending resume whose historical event incorrectly addressed `human_decision_request`; the original event, saved answer, request, authorization and turn count are preserved. Paused, cancelled, revoked and stale coordination is not resumed by this repair, and normal admission checks remain authoritative.
 
 Gate policy schema_version 2 adds required_checks entries with check_key, definition_digest, and required_outcome=passed. POST /tasks/{id}/gates and PUT /gates/{id}/policy accept the schema-2 policy. A required check is resolved for the exact Gate candidate and pinned definition; a latest or mismatched run cannot satisfy it. Schema 1 behavior is unchanged and does not accept required_checks.
 
@@ -1001,3 +1025,33 @@ and resolves each within its registered filesystem root. OpenCode's separate
 `external_directory` gate is limited to those exact roots; edit, shell and MCP
 permissions remain denied. Server and daemon must be updated together for this
 review capability.
+
+### Range correction recovery semantics
+
+Commit-range ReviewFindings coordinator turns use the schema-3 finding-level
+contract. The rejected historical schema-2 range-prompt response can receive one
+fresh coordinator request under the same current authorization and exact report
+source. The retry relationship is durable; the original failed request, wake,
+Execution, and response remain queryable. This is a bounded internal recovery,
+uses the normal turn budget, and excludes Project batch origins.
+
+A generic coordinator WorkUnit creation cannot replace a pending typed review
+triage. Runtime rejection uses `coordination.output_not_permitted`; a concurrent
+source change rejected by the WorkUnit writer maps to the existing version
+conflict. Range-correction workspace preparation, local integration, and review
+use the normal Task dispatch and WorkUnit contracts. Checkpoint release requires
+a current passing integrated range and explicit valid resolutions for blocking
+findings; technical completion alone leaves the consumer pending.
+
+
+Mixed range triage exposes `review_triage[].retained_hold_finding_ids` in the
+Task coordination overview. These are explicit hold-use receipts whose prior
+Human decision remains valid under the current authority and review policy.
+Clients must not derive current applicability from historical `keep_open`
+answers alone. A retained hold keeps the finding open and does not satisfy
+review coverage, a required check or a Gate. Authorized local corrections may
+continue independently of Human-routed findings.
+
+`review_triage[].reviewed_repo_id` identifies the exact repository for range
+reports (null for result-based reviews). Clients scope mixed-finding progress to
+that repository rather than importing unrelated findings from the Task.

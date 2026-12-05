@@ -133,6 +133,21 @@ pub trait TaskLifecycleRepo: Send + Sync {
     ) -> Result<TaskDispatchWrite>;
 }
 
+/// Exact known range ReviewFindings prompt/validator mismatch. Automatic repair
+/// is deliberately limited to these persisted failures.
+pub const REVIEW_FINDINGS_SCHEMA3_PROMPT_FAILURE_CODE: &str = "coordination.plan_invalid";
+pub const REVIEW_FINDINGS_SCHEMA3_PROMPT_FAILURE_MESSAGES: [&str; 2] = [
+    "coordination coordination.invalid_plan: range ReviewFindings requires its schema 3 typed JSON envelope",
+    "coordination coordination.invalid_plan: range ReviewFindings requires schema 3 for its exact request and authorization",
+];
+
+/// Exact failed request that one bounded range ReviewFindings retry repairs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFindingsRetryBinding {
+    pub failed_request_id: String,
+    pub expected_failed_version: i64,
+}
+
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait TaskCoordinationRepo: Send + Sync {
@@ -193,6 +208,24 @@ pub trait TaskCoordinationRepo: Send + Sync {
         binding: Option<ProjectPlanBatchRequestBinding>,
         entries: Vec<ExternalFeedbackSetEntry>,
     ) -> Result<(TaskCoordinationRequest, Option<DomainEvent>)>;
+    /// Create one explicit successor for a known failed range ReviewFindings
+    /// request. The writer validates the failed terminal request, current source,
+    /// authority, turn budget and one-repair ledger in the same transaction.
+    async fn create_review_findings_retry_request(
+        &self,
+        input: CreateTaskCoordinationRequestInput,
+        binding: ReviewFindingsRetryBinding,
+    ) -> Result<(TaskCoordinationRequest, Option<DomainEvent>)>;
+    async fn get_review_findings_retry_by_failed_request(
+        &self,
+        failed_request_id: &str,
+    ) -> Result<Option<TaskCoordinationRequest>>;
+    async fn get_review_findings_retry_by_source(
+        &self,
+        task_id: &str,
+        authorization_version: i64,
+        review_report_artifact_id: &str,
+    ) -> Result<Option<TaskCoordinationRequest>>;
     async fn get_task_coordination_request(
         &self,
         id: &str,
@@ -259,6 +292,11 @@ pub trait TaskCoordinationRepo: Send + Sync {
         &self,
         input: MaterializeTaskCoordinationPlanInput,
     ) -> Result<TaskCoordinationMaterialization>;
+    async fn get_task_coordination_plan_authorization_binding(
+        &self,
+        plan_artifact_id: &str,
+        authorization_version: i64,
+    ) -> Result<Option<TaskCoordinationPlanAuthorizationBinding>>;
     async fn get_task_coordination_materialization(
         &self,
         plan_artifact_id: &str,
@@ -913,6 +951,53 @@ pub trait WorkUnitRepo: Send + Sync {
         input: CreateWorkUnitIntegration,
         event: CreateDomainEvent,
     ) -> Result<CollaborationWrite<WorkUnitIntegration>>;
+    async fn get_auto_integration_receipt_by_key(
+        &self,
+        task_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>>;
+    async fn get_auto_integration_receipt_for_result(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+        execution_id: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>>;
+    async fn get_running_auto_integration_receipt_for_work_unit(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>>;
+    /// Revalidate only the authority pinned by an already-admitted automatic
+    /// continuation, without requiring its original source to still be the
+    /// fresh selectable origin.
+    async fn automatic_integration_receipt_authority_is_current(
+        &self,
+        receipt: &WorkUnitAutoIntegrationReceipt,
+    ) -> Result<bool>;
+    /// Admit one automatic local continuation and insert the parent
+    /// integration row and its immutable receipt in one `BEGIN IMMEDIATE`
+    /// transaction. Every authorization and exact-source fence is revalidated
+    /// against durable state here, not only in the caller's preflight.
+    async fn begin_automatic_integration(
+        &self,
+        input: CreateWorkUnitIntegration,
+        admission: AdmitWorkUnitAutoIntegration,
+        event: CreateDomainEvent,
+    ) -> Result<AutomaticWorkUnitIntegrationWrite>;
+    /// Record a terminal failure that happened before the parent integration
+    /// row could be admitted. The deterministic key prevents a fresh automatic
+    /// attempt for the same exact source and result.
+    async fn record_auto_integration_failure(
+        &self,
+        admission: AdmitWorkUnitAutoIntegration,
+        failure_code: &str,
+        failure_message: &str,
+        finished_at: &str,
+    ) -> Result<WorkUnitAutoIntegrationReceipt>;
+    async fn finish_auto_integration_receipt(
+        &self,
+        input: FinishWorkUnitAutoIntegration,
+    ) -> Result<WorkUnitAutoIntegrationReceipt>;
     async fn record_integration(
         &self,
         input: RecordWorkUnitIntegration,
@@ -2574,6 +2659,22 @@ pub struct CreateWorkUnitIntegration {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutomaticWorkUnitIntegrationWrite {
+    pub integration: CollaborationWrite<WorkUnitIntegration>,
+    pub receipt: WorkUnitAutoIntegrationReceipt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishWorkUnitAutoIntegration {
+    pub task_id: String,
+    pub idempotency_key: String,
+    pub state: WorkUnitAutoIntegrationState,
+    pub failure_code: Option<String>,
+    pub failure_message: Option<String>,
+    pub finished_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateWorkUnitRepositoryIntegration {
     pub id: String,
     pub work_unit_integration_id: String,
@@ -3306,6 +3407,16 @@ pub trait HumanDecisionRepo: Send + Sync {
         updated_at: &str,
         event: Option<CreateDomainEvent>,
     ) -> Result<HumanDecisionWrite>;
+    /// Supersede an unanswered range question only while every exact bound
+    /// Human finding has a recorded hold use that remains currently valid.
+    /// Proof and the state transition are revalidated in one write transaction.
+    async fn supersede_held_range_decision(
+        &self,
+        id: &str,
+        expected_version: i64,
+        updated_at: &str,
+        event: Option<CreateDomainEvent>,
+    ) -> Result<HumanDecisionWrite>;
     /// Record the exact `human_decision_resume` request once, on an answered row.
     async fn bind_human_decision_resume_request(
         &self,
@@ -3757,6 +3868,9 @@ pub struct ReviewFindingFilter {
 pub struct ApplyReviewTriage {
     pub aggregate: CreateTaskReviewTriage,
     pub findings: Vec<ReviewFindingTriage>,
+    /// Exact prior keep_open holds reused by this triage. Inserted in the same
+    /// transaction as the triage rows they describe.
+    pub hold_uses: Vec<CreateReviewFindingHoldUse>,
     pub corrections: Option<ApplyReviewCorrections>,
     pub recheck: Option<UpsertQueuedReviewCheckpoint>,
     pub expected_request_version: i64,
@@ -3766,6 +3880,16 @@ pub struct ApplyReviewTriage {
 #[derive(Debug, Clone)]
 pub struct ApplyReviewCorrections {
     pub round: ReviewReworkRound,
+    pub work_units: Vec<CreateWorkUnit>,
+    pub dependencies: Vec<AddWorkUnitDependency>,
+    pub links: Vec<ReviewCorrectionLink>,
+    pub max_rework_rounds: i64,
+    pub events: Vec<CreateDomainEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyReviewCorrectionBatch {
+    pub batch: CreateReviewCorrectionBatch,
     pub work_units: Vec<CreateWorkUnit>,
     pub dependencies: Vec<AddWorkUnitDependency>,
     pub links: Vec<ReviewCorrectionLink>,
@@ -3846,5 +3970,32 @@ pub trait ReviewLedgerRepo: Send + Sync {
         &self,
         input: ApplyReviewCorrections,
     ) -> Result<ReviewReworkRound>;
+    async fn apply_review_correction_batch(
+        &self,
+        input: ApplyReviewCorrectionBatch,
+    ) -> Result<ReviewCorrectionBatch>;
+    async fn list_review_finding_holds(
+        &self,
+        task_id: &str,
+        finding_id: &str,
+        finding_digest: &str,
+    ) -> Result<Vec<ReviewFindingHold>>;
+    async fn create_review_finding_hold(
+        &self,
+        input: CreateReviewFindingHold,
+    ) -> Result<ReviewFindingHold>;
+    async fn record_review_finding_hold_use(
+        &self,
+        input: CreateReviewFindingHoldUse,
+    ) -> Result<ReviewFindingHoldUse>;
+    async fn list_review_finding_hold_uses(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<ReviewFindingHoldUse>>;
+    async fn get_review_correction_batch_by_idempotency(
+        &self,
+        task_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<ReviewCorrectionBatch>>;
     async fn count_review_rework_rounds(&self, task_id: &str) -> Result<i64>;
 }

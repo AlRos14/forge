@@ -133,6 +133,43 @@ resuming a compatible task-scoped HarnessSession; PR6 always uses Start with a
 fresh, Execution-bound HarnessSession. The Execution remains independently
 auditable.
 
+## Harness quota and availability waits
+
+A provider quota error is an availability failure, not a failed implementation
+or an adverse ReviewReport. Codex recognizes quota only on its native scoped
+error channels; an assistant discussing a quota error cannot activate this
+path. Structured retry delays and exhausted account-window reset timestamps
+supply the wait deadline. Unknown reset information uses the normal bounded
+cooldown; Forge does not guess a reset time from human-readable clock text.
+When multiple account windows are exhausted, the wait covers all of them.
+
+Persisted routing records retain the `executor_unavailable` disposition and
+retry deadline. Waiting does not start another Execution or coordination turn.
+After the deadline, normal admission revalidates the exact Actor, WorkUnit,
+TaskRole, authorization, dispatch, lifecycle and provider-Start authority. A
+same-Agent retry needs no cross-Agent fallback grant. Moving to a different
+Agent still requires the current explicit fallback policy. Unknown or invalid
+scope, an uncertain provider start, and unrelated Task blocks remain fenced.
+
+A typed availability failure does not consume the ordinary cognitive-failure
+retry budget. Its failed technical Execution and actual token usage remain
+recorded. A quota rejection when starting a commit reminder retains the main
+turn's actual usage. Orchestrator wakes wait durably until their availability
+deadline rather than immediately spending ordinary failure retries. Existing attempts
+and admitted coordination turns are never refunded or reset; each renewed
+coordinator admission still obeys the current turn budget.
+
+The coordination counter is a distinct bound. At `turn_count == max_turns`,
+Forge rejects new coordinator turns. It does not cancel already admitted work,
+approve a review, release a Gate, or mark the Task delivered. Reauthorization
+and quota recovery do not reset this counter. A current Project owner or admin
+can explicitly increase the limit through `PUT /tasks/{id}/coordination/limits`
+or **Autonomy limits and extra rounds** in the UI. The UI offers **Authorize 8
+extra coordinator turns**; consumed turns, current authorization and other
+limits remain unchanged. Increasing the limit does not itself create a generic
+RequestTurn. There is no automatic increase. These fences preserve INV-016,
+INV-029 and INV-030.
+
 ## Multiple orchestrators
 
 Several orchestrators may occupy one collaborative TaskRole. They communicate

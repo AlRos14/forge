@@ -1,8 +1,9 @@
 use super::*;
 use crate::CreateWorkUnitReviewSubject;
 use crate::FollowUpExecutionReceipt;
+use sha2::{Digest, Sha256};
 use sqlx::Column;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 async fn task_role_has_capability_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
@@ -577,6 +578,10 @@ fn work_unit_write_error(error: sqlx::Error) -> DbError {
         }
         if message.contains("unique constraint failed: work_unit_dependency") {
             return DbError::IdempotencyConflict;
+        }
+        if message.contains("unique constraint failed") && message.contains("work_unit_integration")
+        {
+            return DbError::TaskIntegrationOperationBusy;
         }
         if message.contains("version") || message.contains("immutable") {
             return DbError::VersionConflict;
@@ -1449,7 +1454,180 @@ impl WorkUnitRepo for SqliteDb {
         input: CreateWorkUnitIntegration,
         event_input: CreateDomainEvent,
     ) -> Result<CollaborationWrite<WorkUnitIntegration>> {
-        let mut tx = self.pool.begin().await?;
+        begin_integration_inner(self, input, None, event_input, false)
+            .await
+            .map(|(write, _)| write)
+    }
+
+    async fn get_auto_integration_receipt_by_key(
+        &self,
+        task_id: &str,
+        idempotency_key: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>> {
+        sqlx::query(
+            "SELECT * FROM work_unit_auto_integration_receipt
+             WHERE task_id = ? AND idempotency_key = ?",
+        )
+        .bind(task_id)
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(map_auto_integration_receipt)
+        .transpose()
+    }
+
+    async fn get_auto_integration_receipt_for_result(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+        execution_id: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>> {
+        sqlx::query(
+            "SELECT * FROM work_unit_auto_integration_receipt
+             WHERE task_id = ? AND work_unit_id = ? AND execution_id = ?",
+        )
+        .bind(task_id)
+        .bind(work_unit_id)
+        .bind(execution_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(map_auto_integration_receipt)
+        .transpose()
+    }
+
+    async fn get_running_auto_integration_receipt_for_work_unit(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+    ) -> Result<Option<WorkUnitAutoIntegrationReceipt>> {
+        sqlx::query(
+            "SELECT * FROM work_unit_auto_integration_receipt
+             WHERE task_id = ? AND work_unit_id = ? AND state = 'running'
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(work_unit_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(map_auto_integration_receipt)
+        .transpose()
+    }
+
+    async fn automatic_integration_receipt_authority_is_current(
+        &self,
+        receipt: &WorkUnitAutoIntegrationReceipt,
+    ) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let authorized: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM work_unit work_unit
+                JOIN task task ON task.id = work_unit.task_id AND task.deleted_at IS NULL
+                JOIN task_dispatch dispatch ON dispatch.task_id = work_unit.task_id
+                JOIN task_lifecycle lifecycle ON lifecycle.task_id = work_unit.task_id
+                JOIN task_coordination coordination ON coordination.task_id = work_unit.task_id
+                JOIN project_member member
+                  ON member.project_id = task.project_id
+                 AND member.user_id = ?
+                 AND member.role IN ('owner', 'admin', 'member')
+                JOIN execution execution
+                  ON execution.id = ? AND execution.task_id = work_unit.task_id
+                 AND execution.work_unit_id = work_unit.id
+                 AND execution.work_unit_version = work_unit.version - 1
+                 AND execution.status = 'completed'
+                WHERE work_unit.id = ? AND work_unit.task_id = ?
+                  AND work_unit.status = 'completed' AND work_unit.requires_integration = 1
+                  AND work_unit.version = ?
+                  AND dispatch.state = 'running'
+                  AND dispatch.requested_by_kind = 'human'
+                  AND dispatch.requested_by_id = ?
+                  AND lifecycle.state IN ('backlog', 'ready', 'active')
+                  AND coordination.mode = 'prepare_and_execute'
+                  AND coordination.revoked_at IS NULL AND coordination.team_stale = 0
+                  AND coordination.authorization_version = ?
+                  AND coordination.team_digest = ? AND coordination.envelope_digest = ?
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM execution_repository_result result
+                          WHERE result.execution_id = execution.id
+                            AND result.task_id = execution.task_id
+                            AND result.after_sha IS NOT NULL
+                      )
+                      OR (execution.workspace_id IS NOT NULL AND execution.after_sha IS NOT NULL)
+                  )
+             )",
+        )
+        .bind(&receipt.caller_user_id)
+        .bind(&receipt.execution_id)
+        .bind(&receipt.work_unit_id)
+        .bind(&receipt.task_id)
+        .bind(receipt.work_unit_version)
+        .bind(&receipt.caller_user_id)
+        .bind(receipt.authorization_version)
+        .bind(&receipt.team_digest)
+        .bind(&receipt.envelope_digest)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(authorized)
+    }
+
+    async fn begin_automatic_integration(
+        &self,
+        input: CreateWorkUnitIntegration,
+        admission: AdmitWorkUnitAutoIntegration,
+        event_input: CreateDomainEvent,
+    ) -> Result<AutomaticWorkUnitIntegrationWrite> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        validate_auto_integration_admission(&mut tx, &input, &admission).await?;
+        let existing_success: Option<WorkUnitIntegration> = sqlx::query(
+            "SELECT * FROM work_unit_integration
+             WHERE task_id = ? AND work_unit_id = ? AND execution_id = ?
+               AND source_workspace_id = ? AND source_sha = ?
+               AND outcome = 'success'
+             ORDER BY started_at DESC, id DESC LIMIT 1",
+        )
+        .bind(&input.task_id)
+        .bind(&input.work_unit_id)
+        .bind(&input.execution_id)
+        .bind(&input.source_workspace_id)
+        .bind(&input.source_sha)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(map_integration)
+        .transpose()?;
+        if let Some(existing) = existing_success {
+            // A concurrent manual integration already materialized this exact
+            // result. Reuse it without a second Git effect, parent row, or
+            // success event, and terminalize the auto receipt as succeeded.
+            insert_auto_integration_receipt_row(
+                &mut tx,
+                &admission,
+                Some(&existing.id),
+                WorkUnitAutoIntegrationState::Succeeded,
+                None,
+                None,
+                &admission.created_at,
+            )
+            .await?;
+            tx.commit().await?;
+            return Err(DbError::WorkUnitIntegrationAlreadySucceeded);
+        }
+        let other_running: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM work_unit_integration
+                WHERE task_id = ? AND outcome = 'running'
+            )",
+        )
+        .bind(&input.task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if other_running {
+            // The Task's active-integration slot is busy. Do not write a
+            // receipt: this is retryable and must not become a permanent
+            // automatic failure.
+            return Err(DbError::TaskIntegrationOperationBusy);
+        }
         sqlx::query(
             "INSERT INTO work_unit_integration (
                  id, task_id, work_unit_id, execution_id, source_workspace_id,
@@ -1476,6 +1654,16 @@ impl WorkUnitRepo for SqliteDb {
         .execute(&mut *tx)
         .await
         .map_err(work_unit_write_error)?;
+        insert_auto_integration_receipt_row(
+            &mut tx,
+            &admission,
+            Some(&input.id),
+            WorkUnitAutoIntegrationState::Running,
+            None,
+            None,
+            &input.created_at,
+        )
+        .await?;
         let event = append_event(self, &mut tx, &event_input).await?;
         let record = map_integration(
             sqlx::query("SELECT * FROM work_unit_integration WHERE id = ?")
@@ -1483,8 +1671,107 @@ impl WorkUnitRepo for SqliteDb {
                 .fetch_one(&mut *tx)
                 .await?,
         )?;
+        let receipt = sqlx::query(
+            "SELECT * FROM work_unit_auto_integration_receipt
+             WHERE task_id = ? AND idempotency_key = ?",
+        )
+        .bind(&admission.task_id)
+        .bind(&admission.idempotency_key)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(DbError::from)
+        .and_then(map_auto_integration_receipt)?;
         tx.commit().await?;
-        Ok(CollaborationWrite { record, event })
+        Ok(AutomaticWorkUnitIntegrationWrite {
+            integration: CollaborationWrite { record, event },
+            receipt,
+        })
+    }
+
+    async fn record_auto_integration_failure(
+        &self,
+        admission: AdmitWorkUnitAutoIntegration,
+        failure_code: &str,
+        failure_message: &str,
+        finished_at: &str,
+    ) -> Result<WorkUnitAutoIntegrationReceipt> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(existing) = sqlx::query(
+            "SELECT * FROM work_unit_auto_integration_receipt
+             WHERE task_id = ? AND idempotency_key = ?",
+        )
+        .bind(&admission.task_id)
+        .bind(&admission.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(map_auto_integration_receipt)
+        .transpose()?
+        {
+            tx.commit().await?;
+            return Ok(existing);
+        }
+        if admission.source.kind == WorkUnitAutoIntegrationSourceKind::RangeCorrection
+            && !validate_range_correction_source(&mut tx, &admission).await?
+        {
+            return Err(DbError::VersionConflict);
+        }
+        insert_auto_integration_receipt_row(
+            &mut tx,
+            &admission,
+            None,
+            WorkUnitAutoIntegrationState::Failed,
+            Some(failure_code),
+            Some(failure_message),
+            finished_at,
+        )
+        .await?;
+        let receipt = sqlx::query(
+            "SELECT * FROM work_unit_auto_integration_receipt
+             WHERE task_id = ? AND idempotency_key = ?",
+        )
+        .bind(&admission.task_id)
+        .bind(&admission.idempotency_key)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(DbError::from)
+        .and_then(map_auto_integration_receipt)?;
+        tx.commit().await?;
+        Ok(receipt)
+    }
+
+    async fn finish_auto_integration_receipt(
+        &self,
+        input: FinishWorkUnitAutoIntegration,
+    ) -> Result<WorkUnitAutoIntegrationReceipt> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE work_unit_auto_integration_receipt
+             SET state = ?, failure_code = ?, failure_message = ?,
+                 finished_at = ?, updated_at = ?
+             WHERE task_id = ? AND idempotency_key = ? AND state = 'running'",
+        )
+        .bind(input.state.to_string())
+        .bind(input.failure_code.as_deref())
+        .bind(input.failure_message.as_deref())
+        .bind(&input.finished_at)
+        .bind(&input.finished_at)
+        .bind(&input.task_id)
+        .bind(&input.idempotency_key)
+        .execute(&mut *tx)
+        .await?;
+        let receipt = sqlx::query(
+            "SELECT * FROM work_unit_auto_integration_receipt
+             WHERE task_id = ? AND idempotency_key = ?",
+        )
+        .bind(&input.task_id)
+        .bind(&input.idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .map(map_auto_integration_receipt)
+        .transpose()?
+        .ok_or(DbError::NotFound)?;
+        tx.commit().await?;
+        Ok(receipt)
     }
 
     async fn record_integration(
@@ -1538,6 +1825,781 @@ impl WorkUnitRepo for SqliteDb {
         tx.commit().await?;
         Ok(CollaborationWrite { record, event })
     }
+}
+
+async fn begin_integration_inner(
+    db: &SqliteDb,
+    input: CreateWorkUnitIntegration,
+    admission: Option<AdmitWorkUnitAutoIntegration>,
+    event_input: CreateDomainEvent,
+    immediate: bool,
+) -> Result<(
+    CollaborationWrite<WorkUnitIntegration>,
+    Option<WorkUnitAutoIntegrationReceipt>,
+)> {
+    let mut tx = if immediate {
+        db.pool.begin_with("BEGIN IMMEDIATE").await?
+    } else {
+        db.pool.begin().await?
+    };
+    if let Some(admission) = admission.as_ref() {
+        validate_auto_integration_admission(&mut tx, &input, admission).await?;
+    }
+    sqlx::query(
+        "INSERT INTO work_unit_integration (
+             id, task_id, work_unit_id, execution_id, source_workspace_id,
+             source_branch, source_sha, target_workspace_id, target_branch,
+             target_before_sha, operation_idempotency_key, outcome,
+             conflict_metadata_json, version, started_at, finished_at,
+             created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', NULL, 1, ?, NULL, ?, ?)",
+    )
+    .bind(&input.id)
+    .bind(&input.task_id)
+    .bind(&input.work_unit_id)
+    .bind(&input.execution_id)
+    .bind(&input.source_workspace_id)
+    .bind(&input.source_branch)
+    .bind(&input.source_sha)
+    .bind(&input.target_workspace_id)
+    .bind(&input.target_branch)
+    .bind(&input.target_before_sha)
+    .bind(&input.operation_idempotency_key)
+    .bind(&input.started_at)
+    .bind(&input.created_at)
+    .bind(&input.created_at)
+    .execute(&mut *tx)
+    .await
+    .map_err(work_unit_write_error)?;
+    let receipt = if let Some(admission) = admission.as_ref() {
+        insert_auto_integration_receipt_row(
+            &mut tx,
+            admission,
+            Some(&input.id),
+            WorkUnitAutoIntegrationState::Running,
+            None,
+            None,
+            &input.created_at,
+        )
+        .await?;
+        Some(
+            sqlx::query(
+                "SELECT * FROM work_unit_auto_integration_receipt
+                 WHERE task_id = ? AND idempotency_key = ?",
+            )
+            .bind(&admission.task_id)
+            .bind(&admission.idempotency_key)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(DbError::from)
+            .and_then(map_auto_integration_receipt)?,
+        )
+    } else {
+        None
+    };
+    let event = append_event(db, &mut tx, &event_input).await?;
+    let record = map_integration(
+        sqlx::query("SELECT * FROM work_unit_integration WHERE id = ?")
+            .bind(&input.id)
+            .fetch_one(&mut *tx)
+            .await?,
+    )?;
+    tx.commit().await?;
+    Ok((CollaborationWrite { record, event }, receipt))
+}
+
+async fn insert_auto_integration_receipt_row(
+    tx: &mut Transaction<'_, Sqlite>,
+    admission: &AdmitWorkUnitAutoIntegration,
+    work_unit_integration_id: Option<&str>,
+    state: WorkUnitAutoIntegrationState,
+    failure_code: Option<&str>,
+    failure_message: Option<&str>,
+    updated_at: &str,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO work_unit_auto_integration_receipt (
+             id, task_id, work_unit_id, work_unit_version, execution_id,
+             work_unit_integration_id, idempotency_key, source_kind, source_id,
+             source_version, source_digest, plan_artifact_id, plan_digest,
+             authorization_binding_id, authorization_version, team_digest,
+             envelope_digest, caller_user_id, dispatch_version, lifecycle_version,
+             lifecycle_state, state, failure_code, failure_message, created_at,
+             updated_at, finished_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                   ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&admission.receipt_id)
+    .bind(&admission.task_id)
+    .bind(&admission.work_unit_id)
+    .bind(admission.work_unit_version)
+    .bind(&admission.execution_id)
+    .bind(work_unit_integration_id)
+    .bind(&admission.idempotency_key)
+    .bind(admission.source.kind.to_string())
+    .bind(&admission.source.id)
+    .bind(admission.source.version)
+    .bind(&admission.source.digest)
+    .bind(admission.source.plan_artifact_id.as_deref())
+    .bind(admission.source.plan_digest.as_deref())
+    .bind(admission.source.authorization_binding_id.as_deref())
+    .bind(admission.authorization_version)
+    .bind(&admission.team_digest)
+    .bind(&admission.envelope_digest)
+    .bind(&admission.caller_user_id)
+    .bind(admission.dispatch_version)
+    .bind(admission.lifecycle_version)
+    .bind(&admission.lifecycle_state)
+    .bind(state.to_string())
+    .bind(failure_code)
+    .bind(failure_message)
+    .bind(&admission.created_at)
+    .bind(updated_at)
+    .bind((state != WorkUnitAutoIntegrationState::Running).then_some(updated_at))
+    .execute(&mut **tx)
+    .await
+    .map_err(work_unit_write_error)?;
+    Ok(())
+}
+
+type RangeCorrectionAuthor = (String, Option<String>, Option<String>, Option<String>);
+
+async fn range_correction_primary_author(
+    tx: &mut Transaction<'_, Sqlite>,
+    task_id: &str,
+    finding_id: &str,
+) -> Result<Option<RangeCorrectionAuthor>> {
+    sqlx::query_as(
+        "SELECT location.attributed_work_unit_id,
+                location.attributed_execution_id,
+                location.attributed_actor_kind,
+                location.attributed_actor_id
+         FROM review_finding_location location
+         LEFT JOIN work_unit_repository_integration integration
+           ON integration.id = location.attributed_integration_id
+          AND integration.task_id = location.task_id
+         WHERE location.finding_id = ? AND location.task_id = ?
+           AND location.attribution_kind = 'work_unit'
+           AND location.attributed_work_unit_id IS NOT NULL
+         ORDER BY location.attributed_line_count DESC,
+                  COALESCE(integration.started_at, '') DESC,
+                  COALESCE(location.attributed_integration_id, '') DESC,
+                  location.ordinal
+         LIMIT 1",
+    )
+    .bind(finding_id)
+    .bind(task_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(DbError::from)
+}
+
+/// Persist or revalidate one exact range-correction source inside the same
+/// `BEGIN IMMEDIATE` transaction that admits its automatic integration. The
+/// source is never inferred from the latest Execution: report, triage, rework
+/// round, links, primary attributed author, repository and base are all read
+/// back from their immutable rows.
+async fn validate_range_correction_source(
+    tx: &mut Transaction<'_, Sqlite>,
+    admission: &AdmitWorkUnitAutoIntegration,
+) -> Result<bool> {
+    let Some(source) = admission.source.range_correction.as_ref() else {
+        return Ok(false);
+    };
+    if source.id != admission.source.id
+        || source.task_id != admission.task_id
+        || source.work_unit_id != admission.work_unit_id
+        || source.work_unit_version != admission.work_unit_version
+        || Some(source.rework_round) != admission.source.version
+        || source.source_digest != admission.source.digest
+        || source.canonical_digest().map_err(DbError::Check)? != source.source_digest
+    {
+        return Ok(false);
+    }
+    let report: Option<(String, String, String, String, String)> = sqlx::query_as(
+        "SELECT task_id, repo_id, report_digest, checkpoint_id, range_id
+         FROM review_range_report WHERE report_artifact_id = ?",
+    )
+    .bind(&source.report_artifact_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if report
+        != Some((
+            source.task_id.clone(),
+            source.repo_id.clone(),
+            source.report_digest.clone(),
+            source.checkpoint_id.clone(),
+            source.range_id.clone(),
+        ))
+    {
+        return Ok(false);
+    }
+    let round: Option<(String, String, i64, String)> = sqlx::query_as(
+        "SELECT task_id, report_artifact_id, round, idempotency_key
+         FROM review_rework_round WHERE report_artifact_id = ?",
+    )
+    .bind(&source.report_artifact_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if round
+        != Some((
+            source.task_id.clone(),
+            source.report_artifact_id.clone(),
+            source.rework_round,
+            source.rework_idempotency_key.clone(),
+        ))
+    {
+        return Ok(false);
+    }
+    let mut expected_findings = source.finding_ids.clone();
+    expected_findings.sort();
+    expected_findings.dedup();
+    if expected_findings.is_empty() || expected_findings != source.finding_ids {
+        return Ok(false);
+    }
+    let links: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT finding_id, repo_id, report_artifact_id, base_commit
+         FROM review_correction_link
+         WHERE task_id = ? AND correction_work_unit_id = ?
+         ORDER BY finding_id",
+    )
+    .bind(&source.task_id)
+    .bind(&source.work_unit_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    if links.len() != expected_findings.len()
+        || links.iter().zip(expected_findings.iter()).any(
+            |((finding_id, repo_id, report_id, base_commit), expected)| {
+                finding_id != expected
+                    || repo_id != &source.repo_id
+                    || report_id != &source.report_artifact_id
+                    || base_commit != &source.base_commit
+            },
+        )
+    {
+        return Ok(false);
+    }
+    let triage: Option<(String, String, i64)> = sqlx::query_as(
+        "SELECT decision_digest, execution_id, authorization_version
+         FROM task_review_triage
+         WHERE review_report_artifact_id = ? AND task_id = ?",
+    )
+    .bind(&source.report_artifact_id)
+    .bind(&source.task_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match (triage, source.triage_decision_digest.as_ref()) {
+        (None, None) => {}
+        (Some((decision_digest, execution_id, authorization_version)), Some(expected_digest))
+            if decision_digest == *expected_digest
+                && source.triage_execution_id.as_deref() == Some(execution_id.as_str())
+                && Some(authorization_version) == source.triage_authorization_version =>
+        {
+            let triaged: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT finding_id)
+                 FROM review_finding_triage
+                 WHERE report_artifact_id = ? AND task_id = ?
+                   AND execution_id = ? AND authorization_version = ?
+                   AND finding_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(&source.report_artifact_id)
+            .bind(&source.task_id)
+            .bind(source.triage_execution_id.as_deref())
+            .bind(source.triage_authorization_version)
+            .bind(serde_json::to_string(&expected_findings).map_err(|error| {
+                DbError::Check(format!(
+                    "range correction source findings could not be encoded: {error}"
+                ))
+            })?)
+            .fetch_one(&mut **tx)
+            .await?;
+            if triaged != expected_findings.len() as i64 {
+                return Ok(false);
+            }
+        }
+        _ => return Ok(false),
+    }
+    let mut authors = BTreeSet::new();
+    for finding_id in &expected_findings {
+        if let Some(author) =
+            range_correction_primary_author(tx, &source.task_id, finding_id).await?
+        {
+            authors.insert(author);
+        }
+    }
+    if authors.len() > 1 {
+        return Ok(false);
+    }
+    let expected_author = authors
+        .into_iter()
+        .next()
+        .unwrap_or((String::new(), None, None, None));
+    let actual_author = (
+        source.author_work_unit_id.clone().unwrap_or_default(),
+        source.author_execution_id.clone(),
+        source.author_actor_kind.clone(),
+        source.author_actor_id.clone(),
+    );
+    if expected_author != actual_author {
+        return Ok(false);
+    }
+    let finding_ids_json = serde_json::to_string(&expected_findings).map_err(|error| {
+        DbError::Check(format!(
+            "range correction source findings could not be encoded: {error}"
+        ))
+    })?;
+    let existing = sqlx::query(
+        "SELECT id, task_id, work_unit_version, report_artifact_id, report_digest,
+                checkpoint_id, range_id, triage_decision_digest, triage_execution_id,
+                triage_authorization_version, rework_round, rework_idempotency_key,
+                author_work_unit_id, author_execution_id, author_actor_kind,
+                author_actor_id, repo_id, base_commit, finding_ids_json, source_digest
+         FROM work_unit_range_correction_source
+         WHERE task_id = ? AND work_unit_id = ?",
+    )
+    .bind(&source.task_id)
+    .bind(&source.work_unit_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(row) = existing {
+        return Ok(row.try_get::<String, _>("id")? == source.id
+            && row.try_get::<String, _>("task_id")? == source.task_id
+            && row.try_get::<i64, _>("work_unit_version")? == source.work_unit_version
+            && row.try_get::<String, _>("report_artifact_id")? == source.report_artifact_id
+            && row.try_get::<String, _>("report_digest")? == source.report_digest
+            && row.try_get::<String, _>("checkpoint_id")? == source.checkpoint_id
+            && row.try_get::<String, _>("range_id")? == source.range_id
+            && row.try_get::<Option<String>, _>("triage_decision_digest")?
+                == source.triage_decision_digest
+            && row.try_get::<Option<String>, _>("triage_execution_id")?
+                == source.triage_execution_id
+            && row.try_get::<Option<i64>, _>("triage_authorization_version")?
+                == source.triage_authorization_version
+            && row.try_get::<i64, _>("rework_round")? == source.rework_round
+            && row.try_get::<String, _>("rework_idempotency_key")?
+                == source.rework_idempotency_key
+            && row.try_get::<Option<String>, _>("author_work_unit_id")?
+                == source.author_work_unit_id
+            && row.try_get::<Option<String>, _>("author_execution_id")?
+                == source.author_execution_id
+            && row.try_get::<Option<String>, _>("author_actor_kind")? == source.author_actor_kind
+            && row.try_get::<Option<String>, _>("author_actor_id")? == source.author_actor_id
+            && row.try_get::<String, _>("repo_id")? == source.repo_id
+            && row.try_get::<String, _>("base_commit")? == source.base_commit
+            && row.try_get::<String, _>("finding_ids_json")? == finding_ids_json
+            && row.try_get::<String, _>("source_digest")? == source.source_digest);
+    }
+    sqlx::query(
+        "INSERT INTO work_unit_range_correction_source (
+             id, task_id, work_unit_id, work_unit_version, report_artifact_id,
+             report_digest, checkpoint_id, range_id, triage_decision_digest,
+             triage_execution_id, triage_authorization_version, rework_round,
+             rework_idempotency_key, author_work_unit_id, author_execution_id,
+             author_actor_kind, author_actor_id, repo_id, base_commit,
+             finding_ids_json, source_digest, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&source.id)
+    .bind(&source.task_id)
+    .bind(&source.work_unit_id)
+    .bind(source.work_unit_version)
+    .bind(&source.report_artifact_id)
+    .bind(&source.report_digest)
+    .bind(&source.checkpoint_id)
+    .bind(&source.range_id)
+    .bind(source.triage_decision_digest.as_deref())
+    .bind(source.triage_execution_id.as_deref())
+    .bind(source.triage_authorization_version)
+    .bind(source.rework_round)
+    .bind(&source.rework_idempotency_key)
+    .bind(source.author_work_unit_id.as_deref())
+    .bind(source.author_execution_id.as_deref())
+    .bind(source.author_actor_kind.as_deref())
+    .bind(source.author_actor_id.as_deref())
+    .bind(&source.repo_id)
+    .bind(&source.base_commit)
+    .bind(finding_ids_json)
+    .bind(&source.source_digest)
+    .bind(&source.created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(work_unit_write_error)?;
+    Ok(true)
+}
+
+async fn validate_auto_integration_admission(
+    tx: &mut Transaction<'_, Sqlite>,
+    input: &CreateWorkUnitIntegration,
+    admission: &AdmitWorkUnitAutoIntegration,
+) -> Result<()> {
+    if admission.task_id != input.task_id
+        || admission.work_unit_id != input.work_unit_id
+        || admission.execution_id != input.execution_id
+        || admission.idempotency_key != input.operation_idempotency_key
+    {
+        return Err(DbError::IdempotencyConflict);
+    }
+    let exact: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM work_unit work_unit
+            JOIN task task ON task.id = work_unit.task_id AND task.deleted_at IS NULL
+            JOIN task_dispatch dispatch ON dispatch.task_id = work_unit.task_id
+            JOIN task_lifecycle lifecycle ON lifecycle.task_id = work_unit.task_id
+            JOIN task_coordination coordination ON coordination.task_id = work_unit.task_id
+            JOIN project_member member
+              ON member.project_id = task.project_id AND member.user_id = ?
+             AND member.role IN ('owner', 'admin', 'member')
+            JOIN execution execution
+              ON execution.id = ? AND execution.task_id = work_unit.task_id
+             AND execution.work_unit_id = work_unit.id
+             AND execution.work_unit_version = work_unit.version - 1
+             AND execution.status = 'completed'
+            WHERE work_unit.id = ? AND work_unit.task_id = ?
+              AND work_unit.status = 'completed' AND work_unit.requires_integration = 1
+              AND work_unit.version = ?
+              AND dispatch.state = 'running' AND dispatch.version = ?
+              AND dispatch.requested_by_kind = 'human'
+              AND dispatch.requested_by_id = ?
+              AND lifecycle.state = ?
+              AND lifecycle.state IN ('backlog', 'ready', 'active')
+              AND lifecycle.version = ?
+              AND coordination.mode = 'prepare_and_execute'
+              AND coordination.revoked_at IS NULL AND coordination.team_stale = 0
+              AND coordination.authorization_version = ?
+              AND coordination.team_digest = ? AND coordination.envelope_digest = ?
+              AND ? = 1 AND ? = 1
+              AND (
+                  EXISTS (
+                      SELECT 1 FROM execution_repository_result result
+                      WHERE result.execution_id = execution.id
+                        AND result.task_id = execution.task_id
+                        AND result.after_sha IS NOT NULL
+                  )
+                  OR (execution.workspace_id IS NOT NULL AND execution.after_sha IS NOT NULL)
+              )
+              AND (
+                  SELECT COUNT(*) FROM execution exact_result
+                  WHERE exact_result.task_id = work_unit.task_id
+                    AND exact_result.work_unit_id = work_unit.id
+                    AND exact_result.work_unit_version = work_unit.version - 1
+                    AND exact_result.status = 'completed'
+              ) = 1
+         )",
+    )
+    .bind(&admission.caller_user_id)
+    .bind(&admission.execution_id)
+    .bind(&admission.work_unit_id)
+    .bind(&admission.task_id)
+    .bind(admission.work_unit_version)
+    .bind(admission.dispatch_version)
+    .bind(&admission.caller_user_id)
+    .bind(&admission.lifecycle_state)
+    .bind(admission.lifecycle_version)
+    .bind(admission.authorization_version)
+    .bind(&admission.team_digest)
+    .bind(&admission.envelope_digest)
+    .bind(i64::from(admission.envelope_allows_repository_write))
+    .bind(i64::from(admission.envelope_allows_integration))
+    .fetch_one(&mut **tx)
+    .await?;
+    if !exact {
+        return Err(DbError::VersionConflict);
+    }
+    let source_matches = match admission.source.kind {
+        WorkUnitAutoIntegrationSourceKind::PlanMaterialization => {
+            let plan_artifact_id = admission.source.plan_artifact_id.as_deref();
+            let plan_digest = admission.source.plan_digest.as_deref();
+            let binding_id = admission.source.authorization_binding_id.as_deref();
+            if plan_artifact_id.is_none() || plan_digest.is_none() {
+                return Err(DbError::Check(
+                    "plan auto-integration source requires its exact plan Artifact".to_owned(),
+                ));
+            }
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(
+                    SELECT 1
+                    FROM task_coordination_materialization materialization
+                    JOIN task_coordination_plan plan
+                      ON plan.artifact_id = materialization.plan_artifact_id
+                     AND plan.task_id = materialization.task_id
+                    JOIN artifact artifact
+                      ON artifact.id = plan.artifact_id AND artifact.task_id = plan.task_id
+                    WHERE materialization.id = ? AND materialization.task_id = ?
+                      AND materialization.authorization_version = ?
+                      AND materialization.plan_artifact_id = ?
+                      AND materialization.plan_digest = ?
+                      AND materialization.receipt_digest = ?
+                      AND plan.version = ?
+                      AND plan.plan_digest = materialization.plan_digest
+                      AND plan.state = 'materialized'
+                      AND artifact.kind = 'work_unit_plan'
+                      AND artifact.digest = materialization.plan_digest
+                      AND EXISTS (
+                          SELECT 1 FROM json_each(materialization.work_unit_ids_json) member
+                          WHERE member.value = ?
+                      )
+                      AND (
+                          (? IS NULL AND plan.authorization_version = materialization.authorization_version)
+                          OR (? IS NOT NULL
+                              AND plan.authorization_version != materialization.authorization_version
+                              AND EXISTS (
+                                  SELECT 1 FROM task_coordination_plan_authorization_binding binding
+                                  WHERE binding.id = ? AND binding.task_id = materialization.task_id
+                                    AND binding.plan_artifact_id = materialization.plan_artifact_id
+                                    AND binding.plan_request_id = materialization.request_id
+                                    AND binding.plan_request_id = plan.request_id
+                                    AND binding.plan_digest = materialization.plan_digest
+                                    AND binding.plan_version + 1 = plan.version
+                                    AND binding.plan_authorization_version = plan.authorization_version
+                                    AND binding.authorization_version = materialization.authorization_version
+                                    AND binding.team_digest = ? AND binding.envelope_digest = ?
+                              )
+                          )
+                      )
+                )",
+            )
+            .bind(&admission.source.id)
+            .bind(&admission.task_id)
+            .bind(admission.authorization_version)
+            .bind(plan_artifact_id)
+            .bind(plan_digest)
+            .bind(&admission.source.digest)
+            .bind(admission.source.version)
+            .bind(&admission.work_unit_id)
+            .bind(binding_id)
+            .bind(binding_id)
+            .bind(binding_id)
+            .bind(&admission.team_digest)
+            .bind(&admission.envelope_digest)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+        WorkUnitAutoIntegrationSourceKind::QualityRequest => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(
+                    SELECT 1 FROM task_quality_request quality
+                    WHERE quality.id = ? AND quality.task_id = ?
+                      AND quality.work_unit_id = ?
+                      AND quality.version = ?
+                      AND quality.request_digest = ?
+                      AND quality.state IN ('work_created', 'running', 'resolved')
+                )",
+            )
+            .bind(&admission.source.id)
+            .bind(&admission.task_id)
+            .bind(&admission.work_unit_id)
+            .bind(admission.source.version)
+            .bind(&admission.source.digest)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+        WorkUnitAutoIntegrationSourceKind::ReworkIntent => {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(
+                    SELECT 1 FROM task_rework_automation_intent intent
+                    WHERE intent.id = ? AND intent.task_id = ?
+                      AND intent.state = 'completed'
+                      AND (intent.correction_work_unit_id = ?
+                           OR intent.review_work_unit_id = ?)
+                      AND intent.rework_round = ?
+                )",
+            )
+            .bind(&admission.source.id)
+            .bind(&admission.task_id)
+            .bind(&admission.work_unit_id)
+            .bind(&admission.work_unit_id)
+            .bind(admission.source.version)
+            .fetch_one(&mut **tx)
+            .await?
+        }
+        WorkUnitAutoIntegrationSourceKind::RangeCorrection => {
+            validate_range_correction_source(tx, admission).await?
+        }
+    };
+    if !source_matches {
+        return Err(DbError::VersionConflict);
+    }
+    // Resolve the complete provenance set exactly once, inside this admission
+    // transaction. A delivery correction may legitimately be linked by both a
+    // quality request and the completed automatic-rework intent; in that case
+    // the selected source is the rework intent and every linked quality row
+    // must prove the same ReviewReport and correction WorkUnit. Unrelated
+    // extra origins fail closed.
+    let linked_quality: Vec<(String, i64, String, String, String, String, String)> =
+        sqlx::query_as(
+            "SELECT id, version, request_digest, source_kind, source_id, category,
+                    source_digest
+             FROM task_quality_request
+             WHERE task_id = ? AND work_unit_id = ?
+               AND state IN ('work_created', 'running', 'resolved')
+             ORDER BY created_at, id",
+        )
+        .bind(&admission.task_id)
+        .bind(&admission.work_unit_id)
+        .fetch_all(&mut **tx)
+        .await?;
+    let completed_rework_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_rework_automation_intent
+         WHERE task_id = ? AND state = 'completed'
+           AND (correction_work_unit_id = ? OR review_work_unit_id = ?)",
+    )
+    .bind(&admission.task_id)
+    .bind(&admission.work_unit_id)
+    .bind(&admission.work_unit_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    match admission.source.kind {
+        WorkUnitAutoIntegrationSourceKind::PlanMaterialization => {
+            if !linked_quality.is_empty() || completed_rework_count != 0 {
+                return Err(DbError::VersionConflict);
+            }
+        }
+        WorkUnitAutoIntegrationSourceKind::QualityRequest => {
+            if linked_quality.len() != 1 || completed_rework_count != 0 {
+                return Err(DbError::VersionConflict);
+            }
+            let (id, version, request_digest, _, _, _, _) = &linked_quality[0];
+            if id != &admission.source.id
+                || Some(*version) != admission.source.version
+                || request_digest != &admission.source.digest
+            {
+                return Err(DbError::VersionConflict);
+            }
+        }
+        WorkUnitAutoIntegrationSourceKind::ReworkIntent => {
+            if linked_quality.len() > 1 || completed_rework_count != 1 {
+                return Err(DbError::VersionConflict);
+            }
+            type ReworkIntentRow = (String, String, i64, String, Option<String>, Option<String>);
+            let intent: Option<ReworkIntentRow> = sqlx::query_as(
+                "SELECT review_report_artifact_id, reviewed_work_unit_id,
+                            rework_round, idempotency_key, correction_work_unit_id,
+                            review_work_unit_id
+                     FROM task_rework_automation_intent
+                     WHERE id = ? AND task_id = ? AND state = 'completed'",
+            )
+            .bind(&admission.source.id)
+            .bind(&admission.task_id)
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some((
+                report_id,
+                reviewed_work_unit_id,
+                rework_round,
+                intent_key,
+                correction_work_unit_id,
+                _,
+            )) = intent
+            else {
+                return Err(DbError::VersionConflict);
+            };
+            let coherent_quality = linked_quality.first();
+            if let Some((
+                _id,
+                _version,
+                _request_digest,
+                source_kind,
+                source_id,
+                category,
+                digest,
+            )) = coherent_quality
+            {
+                let report_digest: Option<String> = sqlx::query_scalar(
+                    "SELECT COALESCE(digest, '') FROM artifact
+                     WHERE id = ? AND task_id = ? AND kind = 'review_report'",
+                )
+                .bind(&report_id)
+                .bind(&admission.task_id)
+                .fetch_optional(&mut **tx)
+                .await?;
+                if correction_work_unit_id.as_deref() != Some(admission.work_unit_id.as_str())
+                    || source_kind.as_str() != "review_report"
+                    || source_id != &report_id
+                    || category.as_str() != "delivery_correction"
+                    || report_digest.as_deref() != Some(digest.as_str())
+                {
+                    return Err(DbError::VersionConflict);
+                }
+            }
+            let expected_digest = hex::encode(Sha256::digest(
+                serde_json::to_vec(&serde_json::json!({
+                    "source_kind": "rework_intent",
+                    "intent_id": admission.source.id,
+                    "task_id": admission.task_id,
+                    "review_report_artifact_id": report_id,
+                    "reviewed_work_unit_id": reviewed_work_unit_id,
+                    "work_unit_id": admission.work_unit_id,
+                    "rework_round": rework_round,
+                    "intent_idempotency_key": intent_key,
+                    "coherent_quality_request_id": coherent_quality.map(|origin| origin.0.as_str()),
+                    "coherent_quality_request_version": coherent_quality.map(|origin| origin.1),
+                    "coherent_quality_request_digest": coherent_quality.map(|origin| origin.2.as_str()),
+                }))
+                .map_err(|error| {
+                    DbError::Check(format!(
+                        "automatic rework source digest could not be encoded: {error}"
+                    ))
+                })?,
+            ));
+            if expected_digest != admission.source.digest {
+                return Err(DbError::VersionConflict);
+            }
+        }
+        WorkUnitAutoIntegrationSourceKind::RangeCorrection => {
+            if !linked_quality.is_empty() || completed_rework_count != 0 {
+                return Err(DbError::VersionConflict);
+            }
+            let plan_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM task_coordination_materialization materialization
+                 WHERE materialization.task_id = ?
+                   AND EXISTS (
+                       SELECT 1 FROM json_each(materialization.work_unit_ids_json) member
+                       WHERE member.value = ?
+                   )",
+            )
+            .bind(&admission.task_id)
+            .bind(&admission.work_unit_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            if plan_count != 0 {
+                return Err(DbError::VersionConflict);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn map_auto_integration_receipt(row: SqliteRow) -> Result<WorkUnitAutoIntegrationReceipt> {
+    Ok(WorkUnitAutoIntegrationReceipt {
+        id: row.try_get("id")?,
+        task_id: row.try_get("task_id")?,
+        work_unit_id: row.try_get("work_unit_id")?,
+        work_unit_version: row.try_get("work_unit_version")?,
+        execution_id: row.try_get("execution_id")?,
+        work_unit_integration_id: row.try_get("work_unit_integration_id")?,
+        idempotency_key: row.try_get("idempotency_key")?,
+        source_kind: parse_enum(row.try_get::<String, _>("source_kind")?)?,
+        source_id: row.try_get("source_id")?,
+        source_version: row.try_get("source_version")?,
+        source_digest: row.try_get("source_digest")?,
+        plan_artifact_id: row.try_get("plan_artifact_id")?,
+        plan_digest: row.try_get("plan_digest")?,
+        authorization_binding_id: row.try_get("authorization_binding_id")?,
+        authorization_version: row.try_get("authorization_version")?,
+        team_digest: row.try_get("team_digest")?,
+        envelope_digest: row.try_get("envelope_digest")?,
+        caller_user_id: row.try_get("caller_user_id")?,
+        dispatch_version: row.try_get("dispatch_version")?,
+        lifecycle_version: row.try_get("lifecycle_version")?,
+        lifecycle_state: row.try_get("lifecycle_state")?,
+        state: parse_enum(row.try_get::<String, _>("state")?)?,
+        failure_code: row.try_get("failure_code")?,
+        failure_message: row.try_get("failure_message")?,
+        created_at: row.try_get("created_at")?,
+        updated_at: row.try_get("updated_at")?,
+        finished_at: row.try_get("finished_at")?,
+    })
 }
 
 #[async_trait]

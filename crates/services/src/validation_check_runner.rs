@@ -926,8 +926,7 @@ async fn remove_baseline_worktree(repo_worktree: &str, directory: &std::path::Pa
 mod tests {
     use super::*;
     use crate::validation_catalog::{
-        test_support::{seed_project, seed_task},
-        PublishCheckInput, ValidationCatalogService,
+        test_support::seed_project, PublishCheckInput, ValidationCatalogService,
     };
     use db::{
         CreateTaskRole, CreateWorkspace, TaskRoleRepo, ValidationRunRepo, WorkUnitWorkspaceRepo,
@@ -945,13 +944,52 @@ mod tests {
         definition: ValidationCheckDefinition,
     }
 
+    /// Creates a Task without repository scope, then attaches its repository
+    /// before any repository-set revision. This preserves the isolated legacy
+    /// Gate-check shape instead of deriving today's automatic review policy.
+    async fn seed_policy_less_task(db: &SqliteDb, project_id: &str, repo_id: &str) -> db::Task {
+        let now = now_rfc3339();
+        let task_id = new_uuid_v4();
+        TaskRepo::create(
+            db,
+            db::CreateTask {
+                repositories: Vec::new(),
+                id: task_id.clone(),
+                project_id: project_id.to_owned(),
+                repo_id: None,
+                parent_task_id: None,
+                subtask_order: None,
+                title: "catalog task".to_owned(),
+                description: None,
+                lifecycle_state: db::TaskLifecycleState::Active,
+                is_automation: false,
+                priority: 0,
+                merge_config: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+        )
+        .await
+        .expect("task creates without a review default");
+        sqlx::query("UPDATE task SET repo_id = ? WHERE id = ?")
+            .bind(repo_id)
+            .bind(&task_id)
+            .execute(db.pool())
+            .await
+            .expect("task repository attaches before repository revisions");
+        TaskRepo::get_by_id(db, &task_id, false)
+            .await
+            .expect("task lookup")
+            .expect("task exists")
+    }
+
     /// Task with a real git workspace whose `before_sha` is the first commit and
     /// whose HEAD is a second commit adding `bad.txt`; an authorized coordination
     /// pins `after_integration` for the published check `command`.
     async fn make_fixture(command: &str, trigger: &str) -> Fixture {
         let temp = TempDir::new().expect("temp dir");
         let seed = seed_project(&temp.path().to_string_lossy()).await;
-        let task = seed_task(&seed.db, &seed.project_id, &seed.repo_id).await;
+        let task = seed_policy_less_task(&seed.db, &seed.project_id, &seed.repo_id).await;
         let worktree = temp.path().join("worktree");
         std::fs::create_dir_all(&worktree).expect("worktree dir");
         git::init(&worktree).await.expect("git init");

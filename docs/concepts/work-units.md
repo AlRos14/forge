@@ -65,7 +65,10 @@ repositories), admission binds the parent to the first selected repository's
 exact persisted result instead. A conflict or uncertain result does not undo
 successful repository rows. The WorkUnit response keeps all child results
 visible, and retrying the same Execution resumes only pending repositories with
-the same idempotency key.
+the same idempotency key. A deterministic automatic continuation can start the
+same operation only for the exact current plan/quality/rework/range-correction source; its
+receipt and parent row commit together, and a terminal conflict or failure
+remains under that same key.
 
 ## Allocation
 
@@ -119,6 +122,16 @@ Execution result, and exact WorkUnitIntegration. Completion alone does not
 satisfy an integration requirement. Gate evaluation does not alter WorkUnit
 completion or integration state.
 
+Automatic integration recovery takes the same local and cross-process Task
+locks as integration. It rechecks the immutable receipt and current authority
+under those locks before admitting a resumed Git effect. As with other running
+work, a later pause does not undo an operation already admitted at that point.
+Terminal receipts and parents are replayed as facts, without another merge.
+If interrupted Git state is already materialized or cannot be classified safely
+when authority becomes stale, recovery preserves the target and records an
+explicit conflict requiring reconciliation; it never resets unrelated history
+or claims a successful review.
+
 ## Dependencies
 
 Dependencies form a same-Task directed acyclic graph. Self-edges, duplicate
@@ -146,8 +159,16 @@ Workspace, and session references.
 
 An open WorkUnit with a completed Execution result is `awaiting_acceptance`.
 The dispatcher does not create another automatic attempt while that result is
-pending. Acceptance and repository integration remain explicit facts; a
-completed Execution alone does not complete the WorkUnit.
+pending. A completed Execution alone does not complete the WorkUnit. A running
+Task dispatch may locally integrate one exact completed result when the current
+`prepare_and_execute` authorization proves an exact plan materialization,
+quality-request correction, or automatic-rework correction. This continuation
+is deterministic and receipt-bound, revalidates the current team, envelope,
+caller, pause, normal `backlog`/`ready`/`active` lifecycle state, and one exact
+completed WorkUnit version inside the integration admission transaction, and
+does not approve review, merge a Task, publish, or assign an Actor. Blocked,
+ready-to-merge, merging, done, and cancelled Tasks are not auto-integrated. All
+other repository integration remains an explicit operation.
 
 The Execution admission transaction also records that an Agent provider Start
 is pending. The existing dispatcher may retry only until it atomically records
@@ -257,9 +278,11 @@ read-only worktrees without leases. A group with exactly one repository starts
 the harness in that repository worktree; otherwise the harness starts at the
 group root. A `FORGE_WORKSPACE.md` at the group root describes each repository
 ID and whether it is writable. Scope text helps coordination but is not a filesystem security
-boundary. A Task integration branch is written only by an explicit, serialized
-integration operation. Completing a WorkUnit never integrates its changes
-automatically.
+boundary. A Task integration branch is written only by a serialized integration
+operation. Completing a WorkUnit does not by itself integrate its changes.
+The one automatic case is the exact authorization- and receipt-bound plan,
+quality, or rework continuation described above; it uses the same integration
+admission and does not approve review, merge, or publish.
 
 Execution results and review subjects bind each writable repository to its own
 Workspace, before/after commit, and snapshot digest. The scalar Execution
@@ -309,3 +332,20 @@ Coordination materialization creates WorkUnits only after an exact approved
 `work_unit_plan`; the model never names WorkUnit IDs or grants executable scope.
 A coordination turn itself is not a WorkUnit and has no WorkspaceLease. The
 deterministic materialization receipt makes replay return the same WorkUnits.
+
+### Exact range corrections
+
+Range corrections are allocated WorkUnits linked to persisted review findings
+and their report. Their exact repository scope starts at the current integrated
+head. A running authorized Task prepares their workspaces, records technical
+completion through the normal Execution path, and continues the completed result
+into local integration. V191 records immutable report, triage, rework-round,
+finding, author-attribution, repository, base, and result-version provenance.
+The correction remains runnable while its failed checkpoint holds consumers.
+The independent corrected-range review and explicit finding resolutions determine
+when those consumers can proceed.
+
+When the finding links cannot establish one exact author provenance, automatic
+integration holds for explicit reconciliation. It never guesses an Actor from
+the Task or latest Execution. The explicit local integration operation remains
+available under its current authority and exact-result checks.

@@ -150,6 +150,10 @@ pub enum TaskReviewDisposition {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[ts(export)]
 pub struct TaskReviewTriageResponse {
+    /// Exact repository of a range report; absent for result-based reviews.
+    pub reviewed_repo_id: Option<String>,
+    /// Current server-validated hold uses, never inferred from old Human answers.
+    pub retained_hold_finding_ids: Vec<String>,
     pub review_report_artifact_id: String,
     pub execution_id: String,
     pub disposition: TaskReviewDisposition,

@@ -13,6 +13,8 @@ import {
   useTaskCoordinationQuery,
   useTaskGatesQuery,
   useTaskLifecycleTransitionsQuery,
+  useTaskReviewCheckpointsQuery,
+  useTaskReviewCoverageQuery,
   useTaskReviewLinesQuery,
   useTaskQuery,
   useProjectQuery,
@@ -42,6 +44,7 @@ import { MarkdownEditor, MarkdownView } from '@/components/ui/markdown-editor'
 import { getApiErrorMessage } from '@/lib/api-error'
 import { useAuthStore } from '@/stores/auth'
 import { TaskTerminalPanel } from '@/components/task-detail/task-terminal-panel'
+import { TaskHumanDecisionsPanel } from '@/components/task-detail/task-human-decisions-panel'
 import { TaskWorkManagement } from '@/components/task-detail/task-work-management'
 import { TaskRepositoryPanel } from '@/components/task-detail/task-repository-panel'
 import { TaskReworkPanel } from '@/components/task-detail/task-rework-panel'
@@ -56,6 +59,11 @@ import {
   validationRepositoryLabel,
 } from '@/components/task-detail/task-verification'
 import { TaskJourneyPanel } from '@/components/task-detail/task-journey-panel'
+import {
+  derivePlanExecutionAction,
+  hasOpenAgentWorkUnit,
+  planExecutionGuideLabel,
+} from '@/components/task-detail/task-coordination-status'
 import type {
   GateEvaluationResponse,
   MergeAfterGateResponse,
@@ -130,7 +138,8 @@ const lifecycleLabels: Record<TaskLifecycleState, string> = {
 
 function launchBlockerMessage(code: string, message: string): string {
   const labels: Record<string, string> = {
-    no_work_units: 'No work items have been prepared for this Task yet.',
+    no_work_units:
+      'No current WorkUnit exists. Approve and execute the prepared plan, or prepare new work first.',
     work_unit_unassigned: 'A work item needs an eligible person or Agent assigned.',
     agent_unavailable: 'An assigned Agent or host is unavailable.',
     membership_inactive: 'An assigned Actor is no longer eligible for this role.',
@@ -156,6 +165,8 @@ export function TaskDetailPage({
   const executionsQuery = useExecutionsQuery(taskId)
   const reviewsQuery = useReviewsQuery(taskId)
   const reviewLinesQuery = useTaskReviewLinesQuery(taskId)
+  const reviewCoverageQuery = useTaskReviewCoverageQuery(taskId)
+  const reviewCheckpointsQuery = useTaskReviewCheckpointsQuery(taskId)
   const validationsQuery = useValidationsQuery(taskId)
   const gatesQuery = useTaskGatesQuery(taskId)
   const workUnitsQuery = useTaskWorkUnitsQuery(taskId)
@@ -192,6 +203,24 @@ export function TaskDetailPage({
       ? 'loading'
       : 'loaded'
   const dispatch = dispatchQuery.data
+  const coordination = coordinationQuery.data
+  const planExecutionAction = coordination
+    ? derivePlanExecutionAction(coordination, coordination.latest_plan, workUnits, workUnitsState)
+    : null
+  const onlyCancelledWorkUnitHistory =
+    workUnits.length > 0 && !workUnits.some((unit) => unit.status !== 'cancelled')
+  const batchScopedCoordination = Boolean(coordination?.project_plan_batch_scope)
+  const hasOpenAgentUnit = hasOpenAgentWorkUnit(workUnits, workUnitsState)
+  const dispatchHasReadyUnit = Boolean(dispatch?.work_units.some((unit) => unit.state === 'ready'))
+  const showStartReadyWork = Boolean(
+    dispatch?.can_launch &&
+    dispatch.dispatch.state !== 'running' &&
+    dispatchHasReadyUnit &&
+    !planExecutionAction &&
+    !onlyCancelledWorkUnitHistory &&
+    !batchScopedCoordination &&
+    hasOpenAgentUnit,
+  )
   const hasMergeReadinessGate =
     gatesQuery.data?.some((entry) => entry.gate.gate_kind === 'merge_readiness') ?? false
   const mergeGateReviewLine =
@@ -326,6 +355,16 @@ export function TaskDetailPage({
     }
   }
 
+  function openCoordinationPlan() {
+    setActiveTab('overview')
+    window.setTimeout(() => {
+      const target =
+        document.getElementById('coordination-plan-title') ??
+        document.getElementById('task-coordination-title')
+      target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    }, 0)
+  }
+
   async function dispatchAction(action: 'launch' | 'pause' | 'resume' | 'cancel') {
     if (!task || !dispatch) return false
     const body: TaskDispatchActionRequest = {
@@ -407,7 +446,7 @@ export function TaskDetailPage({
           ← Project board
         </Link>
         <div className="flex flex-wrap items-start gap-3">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
             <h1 className="break-words text-2xl font-semibold">{task.title}</h1>
             {task.description ? (
               <MarkdownView
@@ -431,13 +470,18 @@ export function TaskDetailPage({
           </div>
         </details>
         <div className="flex flex-wrap items-center gap-2">
-          {dispatch?.can_launch ? (
+          {showStartReadyWork ? (
             <Button
               size="sm"
               disabled={launchTask.isPending}
               onClick={() => void dispatchAction('launch')}
             >
               Start ready work
+            </Button>
+          ) : null}
+          {planExecutionAction ? (
+            <Button size="sm" onClick={openCoordinationPlan}>
+              {planExecutionGuideLabel(planExecutionAction)}
             </Button>
           ) : null}
           {dispatch?.can_pause ? (
@@ -475,6 +519,12 @@ export function TaskDetailPage({
           <p className="text-xs text-muted-foreground">
             Dispatch is paused. Work already running may continue; no new work starts until you
             resume.
+          </p>
+        ) : null}
+        {onlyCancelledWorkUnitHistory && !planExecutionAction ? (
+          <p className="text-xs text-muted-foreground">
+            Only cancelled WorkUnits remain in history. Start ready work is unavailable until you
+            prepare and execute a current plan or create new work in Advanced work.
           </p>
         ) : null}
         <CollapsibleSection title="Advanced Task controls" className="border-t pt-3">
@@ -654,7 +704,8 @@ export function TaskDetailPage({
 
       {activeTab === 'overview' ? (
         <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-          <div className="min-w-0 lg:col-span-2">
+          <div className="min-w-0 space-y-4 lg:col-span-2">
+            <TaskHumanDecisionsPanel task={task} members={members} />
             {coordinationQuery.data ? (
               <TaskJourneyPanel
                 task={task}
@@ -664,6 +715,22 @@ export function TaskDetailPage({
                 workUnitsState={workUnitsState}
                 onRetryWorkUnits={() => void workUnitsQuery.refetch()}
                 reviewLines={reviewLinesQuery.data ?? []}
+                reviewCheckpoints={reviewCheckpointsQuery.data?.items ?? []}
+                reviewCheckpointsState={
+                  reviewCheckpointsQuery.isError
+                    ? 'error'
+                    : reviewCheckpointsQuery.data === undefined
+                      ? 'loading'
+                      : 'loaded'
+                }
+                reviewCoverage={reviewCoverageQuery.data?.repositories ?? []}
+                reviewCoverageState={
+                  reviewCoverageQuery.isError
+                    ? 'error'
+                    : reviewCoverageQuery.data === undefined
+                      ? 'loading'
+                      : 'loaded'
+                }
                 gates={gatesQuery.data ?? []}
                 agents={agents}
                 members={members}
@@ -809,12 +876,36 @@ export function TaskDetailPage({
                 Open advanced work setup
               </Button>
             </div>
-            {!workUnits.length ? (
+            {workUnitsState === 'loading' ? (
+              <div role="status" className="rounded-md border border-dashed p-4">
+                <h3 className="text-sm font-medium">Loading work items…</h3>
+                <p className="mt-1 text-sm text-muted-foreground">
+                  Forge will not treat the Task as empty while its WorkUnits are loading.
+                </p>
+              </div>
+            ) : workUnitsState === 'error' ? (
+              <div role="alert" className="rounded-md border border-destructive/40 p-4 text-sm">
+                <h3 className="font-medium">Work items could not be loaded</h3>
+                <p className="mt-1 text-muted-foreground">
+                  The Task may still have recorded work. Retry before assuming that no WorkUnit
+                  exists.
+                </p>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="mt-2"
+                  onClick={() => void workUnitsQuery.refetch()}
+                >
+                  Retry WorkUnits
+                </Button>
+              </div>
+            ) : !workUnits.length ? (
               <div className="rounded-md border border-dashed p-4">
                 <h3 className="text-sm font-medium">No work items prepared</h3>
                 <p className="mt-1 text-sm text-muted-foreground">
                   This is a valid empty Task. Describe the objective in Plan and next step to
-                  prepare a proposal, or use Advanced work for manual roles and WorkUnits.
+                  prepare a plan, then approve and execute it; or use Advanced work for manual roles
+                  and WorkUnits.
                 </p>
               </div>
             ) : (
@@ -828,6 +919,7 @@ export function TaskDetailPage({
                     waiting_dependency: 'Waiting for prerequisite work',
                     awaiting_acceptance: 'Result needs acceptance',
                     awaiting_review_approval: 'Waiting for review approval',
+                    awaiting_review_checkpoint: 'Waiting for prerequisite checkpoint review',
                     awaiting_integration: 'Waiting for integration',
                     awaiting_recovery: 'Needs recovery',
                     unassigned: 'Needs an assignment',
@@ -1102,7 +1194,17 @@ export function TaskDetailPage({
                 View results
               </Button>
             </div>
-            {workUnits.filter((unit) => unit.status === 'completed').length ? (
+            {workUnitsState === 'loading' ? (
+              <p className="text-sm text-muted-foreground">Loading work results…</p>
+            ) : workUnitsState === 'error' ? (
+              <div role="alert" className="rounded-md border border-destructive/40 p-3 text-sm">
+                Work item results could not be loaded, so Forge does not claim that no work is
+                complete.{' '}
+                <Button size="sm" variant="outline" onClick={() => void workUnitsQuery.refetch()}>
+                  Retry WorkUnits
+                </Button>
+              </div>
+            ) : workUnits.filter((unit) => unit.status === 'completed').length ? (
               <p className="text-sm">
                 {workUnits.filter((unit) => unit.status === 'completed').length} of{' '}
                 {workUnits.length} work items are marked complete.

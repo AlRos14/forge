@@ -549,6 +549,46 @@ impl HumanDecisionService {
         Ok(write.decision)
     }
 
+    /// Suppress only a redundant, still-unanswered range question. The DB
+    /// rechecks current holds at the same write that closes the question.
+    pub(crate) async fn supersede_held_range_decision(
+        &self,
+        decision_id: &str,
+        expected_version: i64,
+    ) -> Result<HumanDecisionRequest> {
+        let decision = HumanDecisionRepo::get_human_decision_request(&*self.db, decision_id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("human decision", decision_id))?;
+        let now = now_rfc3339();
+        let event = self.event(
+            EVENT_HUMAN_DECISION_CLOSED,
+            decision_id,
+            "system",
+            None,
+            &decision.task_id,
+            json!({
+                "task_id": decision.task_id,
+                "decision_id": decision_id,
+                "state": "superseded",
+                "reason": "redundant range Human question is covered by prior keep_open holds",
+            }),
+            &now,
+        );
+        let write = HumanDecisionRepo::supersede_held_range_decision(
+            &*self.db,
+            decision_id,
+            expected_version,
+            &now,
+            Some(event),
+        )
+        .await
+        .map_err(map_db)?;
+        if let Some(event) = write.event.as_ref() {
+            self.domain_events.publish_committed(event);
+        }
+        Ok(write.decision)
+    }
+
     /// Exact resume hook (idempotent; safe for the reconcile scanner). Creates
     /// the `human_decision_resume` coordination request bound to the answered
     /// decision under the current authorization and records it with
@@ -680,6 +720,8 @@ impl HumanDecisionService {
             }),
             &now,
         );
+        // This event addresses the new coordination request, not the decision.
+        event.entity_type = "task_coordination_request".to_owned();
         event.dedupe_key = Some(format!(
             "human-decision-resume-request:{}:{}",
             coordination.authorization_version, decision.id
