@@ -79,6 +79,9 @@ vi.mock('@/api/hooks', async () => {
     useAgentsInfiniteQuery: () => ({ data: { pages: [] }, isLoading: false, isError: false }),
     useDaemonsQuery: () => ({ data: { items: [] }, isLoading: false, isError: false }),
     useTaskCoordinationQuery: () => ({ data: pageMocks.coordination, isError: false }),
+    useTaskQualityRequestsQuery: () => ({ data: { items: [] }, isError: false }),
+    useTaskInterventionsQuery: () => ({ data: { items: [] }, isError: false }),
+    useTaskReworkAutomationQuery: () => ({ data: { items: [] }, isError: false }),
     useTaskFallbackReceiptsQuery: emptyInfiniteQuery,
     useTaskMicroFixesQuery: emptyInfiniteQuery,
     useTaskCoordinatorReplansQuery: emptyInfiniteQuery,
@@ -180,8 +183,14 @@ vi.mock('@/api/hooks', async () => {
   }
 })
 
+vi.mock('@/components/task-detail/task-autonomy-limits', () => ({
+  TaskAutonomyLimitsPanel: () => <section>Coordinator budget action</section>,
+}))
+
 vi.mock('@/components/task-detail/task-coordination-panel', () => ({
-  TaskCoordinationPanel: () => <section>Task coordination</section>,
+  TaskCoordinationPanel: ({ showAutonomyLimits = true }: { showAutonomyLimits?: boolean }) => (
+    <section data-autonomy-limits={String(showAutonomyLimits)}>Task coordination</section>
+  ),
 }))
 
 vi.mock('@/components/task-detail/task-human-decisions-panel', () => ({
@@ -455,10 +464,71 @@ describe('Task WorkUnit preparation and launch', () => {
     render(<TaskDetailPage taskId="task-1" />)
 
     expect(screen.getByText('Work items could not be loaded')).toBeTruthy()
+    fireEvent.click(screen.getByText('Task details and history'))
     expect(screen.getAllByRole('button', { name: 'Retry WorkUnits' }).length).toBeGreaterThan(0)
     expect(screen.queryByText('No work items prepared')).toBeNull()
     expect(screen.queryByText('No completed work item is recorded yet.')).toBeNull()
   })
+
+  it('keeps technical status, full work history and team behind a closed disclosure', () => {
+    render(<TaskDetailPage taskId="task-1" />)
+    const disclosure = screen.getByText('Task details and history').closest('details')
+    expect(disclosure?.open).toBe(false)
+    expect(screen.getByText('Work and next step').closest('details')).toBe(disclosure)
+    expect(screen.getByText('Task status').closest('details')).toBe(disclosure)
+    expect(screen.getByText('Team').closest('details')).toBe(disclosure)
+    expect(screen.getByText('Human decisions').closest('details')).toBeNull()
+  })
+
+  it.each([
+    [false, 1],
+    [true, 1],
+    [false, 32],
+    [true, 32],
+  ] as const)(
+    'keeps materialized controls focused with stale authorization=%s and used turns=%s',
+    (stale, usedTurns) => {
+      pageMocks.coordination = {
+        task_id: 'task-1',
+        task_version: 3,
+        lifecycle: { state: 'active' },
+        dispatch: { state: 'running' },
+        mode: 'prepare_and_execute',
+        authorization_version: 2,
+        revoked_at: null,
+        can_request: false,
+        can_authorize: true,
+        coordinator: null,
+        team: [],
+        team_digest: 'team',
+        envelope: {},
+        envelope_digest: 'envelope',
+        turn_count: usedTurns,
+        max_turns: 32,
+        project_plan_batch_scope: null,
+        latest_request: null,
+        blockers: stale
+          ? [{ code: 'coordination.authorization_stale', message: 'Team changed' }]
+          : [],
+        latest_plan: {
+          state: 'materialized',
+          materialization: { work_unit_ids: [] },
+          work_units: [],
+        },
+      }
+      render(<TaskDetailPage taskId="task-1" />)
+      const controls = screen.getByText('Task coordination')
+      expect(controls.getAttribute('data-autonomy-limits')).toBe(String(usedTurns < 32))
+      expect(screen.queryAllByText('Coordinator budget action')).toHaveLength(
+        usedTurns === 32 ? 1 : 0,
+      )
+      if (stale) expect(controls.closest('details')).toBeNull()
+      else
+        expect(controls.closest('details')).toBe(
+          screen.getByText('Task details and history').closest('details'),
+        )
+    },
+  )
 
   it('renders the Human decision panel before the plan and coordination history', () => {
     render(<TaskDetailPage taskId="task-1" />)

@@ -190,7 +190,7 @@ function findingBlockerLabels(context: ReviewFindingContext): string[] {
         state === 'held'
           ? 'held open by a recorded Human decision'
           : state === 'actionable'
-            ? 'no recorded Human decision'
+            ? 'no applicable Human decision'
             : state === 'correction'
               ? 'correction work is recorded'
               : 'remains open'
@@ -275,7 +275,7 @@ function projectReviewFindingContext({
           state: held ? 'held' : 'actionable',
           statusLabel: held
             ? 'Open · held by a recorded Human decision'
-            : 'Open · no Human decision recorded',
+            : 'Open · awaiting a decision for this review',
           blocking,
           correctionWorkUnitIds: [],
         }
@@ -699,13 +699,13 @@ function projectReviewFindingsAction(
           activeCorrection
             ? 'Local correction work is running; Human-routed findings still need a decision.'
             : 'Human-routed review findings need a decision.',
-          `${findingContext.actionableFindings.length} open Human-routed finding${findingContext.actionableFindings.length === 1 ? ' has' : 's have'} no recorded Human decision at the current authority. ${correctionProgress} ${findingContext.heldFindings.length ? `${findingContext.heldFindings.length} other Human-routed finding${findingContext.heldFindings.length === 1 ? ' is' : 's are'} held open.` : ''} A missing decision is not treated as a hold, and no correction or review result is inferred from it.`.trim(),
+          `${findingContext.actionableFindings.length} open Human-routed finding${findingContext.actionableFindings.length === 1 ? ' has' : 's have'} no applicable Human decision at the current authority. ${correctionProgress} ${findingContext.heldFindings.length ? `${findingContext.heldFindings.length} other Human-routed finding${findingContext.heldFindings.length === 1 ? ' is' : 's are'} held open.` : ''} A missing decision is not treated as a hold, and no correction or review result is inferred from it.`.trim(),
         ),
         blockers: [
           ...blockers,
           ...findingContext.actionableFindings.map(
             (finding) =>
-              `${finding.severity} finding ${finding.id} has no recorded Human decision.`,
+              `${finding.severity} finding ${finding.id} has no applicable Human decision.`,
           ),
         ],
         escalatedToHuman: true,

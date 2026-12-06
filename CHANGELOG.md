@@ -65,6 +65,11 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Focus Task Overview on the current situation and explicit Human actions. Keep
+  full plans, closed decisions, cancelled work and diagnostics behind disclosures;
+  show readable review-finding questions and direct, owner-authorized turn-budget
+  extension without changing persisted decisions or execution authority.
+
 - Treat Codex native quota errors as typed executor unavailability, preserving
   partial token usage and bounded retry deadlines without classifying assistant
   prose as a quota signal. Availability waits no longer consume ordinary

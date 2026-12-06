@@ -27,6 +27,26 @@ Esos hechos siguen siendo explícitos y durables dentro de Forge. Su edición
 manual se conserva como modo avanzado, con las mismas reglas de autoridad.
 Automatizar su preparación no equivale a eliminar sus controles.
 
+## Vista principal de una tarea
+
+Overview prioriza la situación y el siguiente paso actuales. Las decisiones
+humanas abiertas conservan sus opciones y consecuencias exactas; las preguntas
+generadas sobre revisión muestran los títulos de hallazgos cuando sus referencias
+se pueden resolver. La pregunta original y sus identificadores quedan en los
+detalles técnicos. Una decisión histórica no se presenta como autorización
+vigente ni un cierre sin respuesta como una opción elegida.
+
+Cuando el presupuesto del coordinador está agotado, su ampliación explícita
+queda accesible junto al trabajo pendiente, con las mismas comprobaciones de
+owner/admin, versión e idempotencia. Ampliar turnos no responde preguntas humanas,
+no cambia las otras cuotas y no autoriza acciones externas.
+
+El plan completo, el historial de decisiones, las unidades canceladas, el equipo,
+los Gates y los diagnósticos se consultan mediante desplegables cerrados. Los
+controles de preparar y aprobar un plan siguen visibles cuando son el paso
+actual. Cargar datos o fallar al consultarlos no equivale a una tarea vacía,
+ausencia de bloqueos o aceptación de la entrega.
+
 ## Responsabilidades
 
 | Participante | Responsabilidad | Límite |

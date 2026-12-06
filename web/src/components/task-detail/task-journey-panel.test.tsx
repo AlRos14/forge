@@ -1,0 +1,352 @@
+import { fireEvent, render, screen, within } from '@testing-library/react'
+import type { ComponentProps, ReactNode } from 'react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+  HumanDecisionResponse,
+  Task,
+  TaskCoordinationOverviewResponse,
+  TaskCoordinationRequestResponse,
+  WorkUnitResponse,
+} from '@/types/generated'
+import { TaskJourneyPanel } from './task-journey-panel'
+
+const data = vi.hoisted(() => ({
+  quality: [] as unknown[],
+  interventions: [] as unknown[],
+  automation: [] as unknown[],
+  findings: [] as unknown[],
+  decisions: [] as unknown[],
+  automationError: false,
+  findingsError: false,
+  decisionsError: false,
+}))
+
+vi.mock('@/api/hooks', () => ({
+  useTaskQualityRequestsQuery: () => ({
+    data: { items: data.quality },
+    isError: false,
+    isFetching: false,
+  }),
+  useTaskInterventionsQuery: () => ({
+    data: { items: data.interventions },
+    isError: false,
+    isFetching: false,
+  }),
+  useTaskReworkAutomationQuery: () => ({
+    data: data.automationError ? undefined : { items: data.automation },
+    isError: data.automationError,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useTaskReviewFindingsQuery: () => ({
+    data: data.findingsError ? undefined : { items: data.findings },
+    isError: data.findingsError,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useTaskHumanDecisionsQuery: () => ({
+    data: data.decisionsError ? undefined : { items: data.decisions },
+    isError: data.decisionsError,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+}))
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children: ReactNode }) => <a href="#project-team">{children}</a>,
+}))
+
+function task(state: Task['lifecycle']['state'] = 'active'): Task {
+  return {
+    id: 'task-1',
+    project_id: 'project-1',
+    lifecycle: {
+      task_id: 'task-1',
+      state,
+      version: 1,
+      reason_kind: null,
+      reason_ref: null,
+      created_at: '',
+      updated_at: '',
+    },
+  } as unknown as Task
+}
+
+function overview(
+  overrides: Partial<TaskCoordinationOverviewResponse> = {},
+): TaskCoordinationOverviewResponse {
+  return {
+    task_id: 'task-1',
+    task_version: 1,
+    lifecycle: {
+      task_id: 'task-1',
+      state: 'active',
+      version: 1,
+      reason_kind: null,
+      reason_ref: null,
+      created_at: '',
+      updated_at: '',
+    },
+    dispatch: {
+      task_id: 'task-1',
+      state: 'idle',
+      version: 1,
+      requested_by: null,
+      reason: null,
+      created_at: '',
+      updated_at: '',
+    },
+    mode: 'proposal',
+    authorization_version: 1,
+    revoked_at: null,
+    revoke_reason: null,
+    requested_by: 'user-1',
+    coordinator: null,
+    team: [],
+    team_digest: 'a'.repeat(64),
+    envelope: {},
+    envelope_digest: 'b'.repeat(64),
+    turn_count: 0,
+    max_turns: 8,
+    quality_request_count: 0,
+    max_quality_requests: 8,
+    can_authorize: true,
+    can_request: false,
+    project_plan_batch_scope: null,
+    blockers: [],
+    latest_request: null,
+    latest_plan: null,
+    ...overrides,
+  } as unknown as TaskCoordinationOverviewResponse
+}
+
+function proposedPlan(): NonNullable<TaskCoordinationOverviewResponse['latest_plan']> {
+  return {
+    artifact_id: 'artifact-1',
+    task_id: 'task-1',
+    request_id: 'request-1',
+    mode: 'proposal',
+    state: 'proposed',
+    authorization_version: 1,
+    task_version: 1,
+    digest: 'e'.repeat(64),
+    team_digest: 'a'.repeat(64),
+    envelope_digest: 'b'.repeat(64),
+    objective_digest: 'c'.repeat(64),
+    work_units: [],
+    proposal_id: 'proposal-1',
+    decision_id: null,
+    materialization: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
+  }
+}
+
+function request(): TaskCoordinationRequestResponse {
+  return {
+    id: 'request-1',
+    task_id: 'task-1',
+    kind: 'work_unit_plan',
+    review_report_artifact_id: null,
+    review_report_digest: null,
+    review_producer_execution_id: null,
+    source_subject_kind: null,
+    source_subject_id: null,
+    source_subject_digest: null,
+    resumes_request_id: null,
+    mode: 'proposal',
+    state: 'plan_ready',
+    authorization_version: 1,
+    objective_digest: 'c'.repeat(64),
+    request_digest: 'd'.repeat(64),
+    brief: { objective: 'Deliver', constraints: null, acceptance_criteria: [], context: null },
+    wake_id: null,
+    execution_id: null,
+    plan_artifact_id: null,
+    failure_code: null,
+    failure_message: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
+    completed_at: null,
+  }
+}
+
+function decision(state: HumanDecisionResponse['state'] = 'open'): HumanDecisionResponse {
+  return {
+    id: 'decision-1',
+    task_id: 'task-1',
+    source_kind: 'coordination_request',
+    source_id: 'request-1',
+    raised_by_execution_id: null,
+    authorization_version: 1,
+    question: 'Should we continue?',
+    options: [],
+    recommended_option_id: null,
+    recommendation_rationale: null,
+    evidence_links: [],
+    max_authority_effect: 'none',
+    state,
+    answered_by_user_id: null,
+    answered_option_id: null,
+    answer_note: null,
+    answered_at: null,
+    resumes_request_id: null,
+    resume_request_id: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
+  }
+}
+
+function renderPanel(overrides: Partial<ComponentProps<typeof TaskJourneyPanel>> = {}) {
+  return render(
+    <TaskJourneyPanel
+      task={task()}
+      coordination={overview()}
+      dispatch={undefined}
+      workUnits={[]}
+      workUnitsState="loaded"
+      onRetryWorkUnits={vi.fn()}
+      reviewLines={[]}
+      reviewCheckpoints={[]}
+      reviewCheckpointsState="loaded"
+      reviewCoverage={[]}
+      reviewCoverageState="loaded"
+      gates={[]}
+      agents={[]}
+      members={[]}
+      daemons={[]}
+      onOpenAdvancedWork={vi.fn()}
+      onOpenReview={vi.fn()}
+      onOpenResults={vi.fn()}
+      {...overrides}
+    />,
+  )
+}
+
+describe('TaskJourneyPanel', () => {
+  beforeEach(() => {
+    data.quality.length = 0
+    data.interventions.length = 0
+    data.automation.length = 0
+    data.findings.length = 0
+    data.decisions.length = 0
+    data.automationError = false
+    data.findingsError = false
+    data.decisionsError = false
+  })
+
+  it('shows one concise next step and keeps detailed sections closed', () => {
+    renderPanel({
+      coordination: overview({ latest_plan: proposedPlan(), latest_request: request() }),
+    })
+
+    const status = screen.getByRole('status')
+    expect(within(status).getByText(/ready for your review/i)).toBeTruthy()
+    expect(screen.queryByText(/Current request/)).toBeNull()
+
+    for (const label of ['Request and evidence', 'Stage details']) {
+      expect(screen.getByText(label).closest('details')?.open).toBe(false)
+    }
+  })
+
+  it('counts repository work from the materialized plan, excluding reviews, corrections and cancelled history', () => {
+    const unit = (
+      id: string,
+      status: 'open' | 'completed' | 'cancelled',
+      requiresIntegration = true,
+    ) =>
+      ({
+        id,
+        status,
+        role: 'implementer',
+        requires_integration: requiresIntegration,
+        assigned_actor: null,
+        readiness: { active_execution_ids: [] },
+      }) as unknown as WorkUnitResponse
+    const plan = {
+      ...proposedPlan(),
+      state: 'materialized' as const,
+      materialization: {
+        id: 'receipt',
+        plan_artifact_id: 'artifact-1',
+        plan_digest: 'digest',
+        work_unit_ids: ['infra', 'backend', 'delivery'],
+        receipt_digest: 'digest',
+        created_by: 'owner',
+        created_at: '',
+      },
+    }
+    renderPanel({
+      coordination: overview({ latest_plan: plan }),
+      workUnits: [
+        unit('infra', 'completed'),
+        unit('backend', 'open'),
+        unit('delivery', 'open', false),
+        unit('correction', 'completed'),
+        unit('review', 'completed', false),
+        unit('old-plan', 'cancelled'),
+      ],
+    })
+    expect(screen.getByText('1 of 2 planned repository items complete')).toBeTruthy()
+    expect(screen.getByText('0 active executions')).toBeTruthy()
+  })
+
+  it('links to the open Human decision without repeating its question', () => {
+    data.decisions.push(decision('open'))
+    renderPanel()
+
+    const link = screen.getByRole('link', { name: 'Review the open Human decision' })
+    expect(link.getAttribute('href')).toBe('#task-human-decisions')
+    expect(screen.queryByText('Should we continue?')).toBeNull()
+  })
+
+  it('does not treat an answered decision as an open Human decision', () => {
+    data.decisions.push(decision('answered'))
+    renderPanel()
+
+    expect(screen.queryByRole('link', { name: /Human decision/ })).toBeNull()
+  })
+
+  it('deduplicates equivalent blocker reasons and retains exact originals', () => {
+    renderPanel({
+      coordination: overview({
+        blockers: [
+          {
+            code: 'quality.blocked',
+            message: 'Same reason. First technical detail.',
+            task_role_id: null,
+            actor_ref: null,
+          },
+          {
+            code: 'quality.blocked',
+            message: 'Same reason. Second technical detail.',
+            task_role_id: null,
+            actor_ref: null,
+          },
+        ],
+      }),
+    })
+
+    expect(screen.getByText('Blockers (1)')).toBeTruthy()
+    expect(screen.getByText('Same reason. First technical detail.')).toBeTruthy()
+    expect(screen.getByText('Same reason. Second technical detail.')).toBeTruthy()
+    expect(screen.getByText('Exact blocker records (2)')).toBeTruthy()
+    expect(screen.getByText('Blockers (1)').closest('details')?.open).toBe(false)
+  })
+
+  it('keeps loading and error states visible with a retry control', () => {
+    const retryWorkUnits = vi.fn()
+    renderPanel({ workUnitsState: 'error', onRetryWorkUnits: retryWorkUnits })
+
+    expect(screen.getByRole('alert').textContent).toMatch(
+      /Some supporting records could not be loaded/,
+    )
+    expect(screen.getAllByText('WorkUnits could not be loaded').length).toBeGreaterThan(0)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Retry continuation evidence' }))
+    expect(retryWorkUnits).toHaveBeenCalledTimes(1)
+  })
+})

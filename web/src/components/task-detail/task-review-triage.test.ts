@@ -491,9 +491,9 @@ describe('review findings continuation projection', () => {
     expect(projection?.escalatedToHuman).toBe(true)
     expect(projection?.action.kind).toBe('blocked')
     expect(projection?.action.summary).toMatch(/Human-routed review findings need a decision/)
-    expect(projection?.action.detail).toMatch(/no recorded Human decision/)
+    expect(projection?.action.detail).toMatch(/no applicable Human decision/)
     expect(projection?.action.detail).not.toMatch(/held by a recorded Human decision/)
-    expect(projection?.blockers.join(' ')).toMatch(/new-p1 has no recorded Human decision/)
+    expect(projection?.blockers.join(' ')).toMatch(/new-p1 has no applicable Human decision/)
   })
 
   it('fails closed while Human decision records are loading', () => {

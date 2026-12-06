@@ -186,12 +186,14 @@ export function TaskCoordinationPanel({
   members,
   daemons,
   onOpenAdvancedWork,
+  showAutonomyLimits = true,
 }: {
   task: Task
   agents: AgentResponse[]
   members: ProjectMemberResponse[]
   daemons: DaemonResponse[]
   onOpenAdvancedWork: () => void
+  showAutonomyLimits?: boolean
 }) {
   const user = useAuthStore((state) => state.user)
   const canManageLimits = members.some(
@@ -2021,7 +2023,9 @@ export function TaskCoordinationPanel({
         />
         <TaskInterventionsPanel task={task} coordination={overview} />
       </AdvancedOrInline>
-      <TaskAutonomyLimitsPanel taskId={task.id} canManage={canManageLimits} />
+      {showAutonomyLimits ? (
+        <TaskAutonomyLimitsPanel taskId={task.id} canManage={canManageLimits} />
+      ) : null}
 
       <Dialog open={revokeOpen} onOpenChange={setRevokeOpen}>
         <DialogContent>

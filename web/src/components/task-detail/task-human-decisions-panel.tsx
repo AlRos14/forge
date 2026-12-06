@@ -4,6 +4,7 @@ import {
   useAnswerHumanDecision,
   useTaskCoordinationRequestQuery,
   useTaskHumanDecisionsQuery,
+  useTaskReviewFindingsQuery,
 } from '@/api/hooks'
 import { useAuthStore } from '@/stores/auth'
 import { Badge } from '@/components/ui/badge'
@@ -148,21 +149,158 @@ export function describeDecisionContinuation(
   }
 }
 
+const reviewFindingQuestionPrefix =
+  /^Choose how to handle the Human-routed findings in ReviewReport ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):/i
+
+export type ReviewFindingQuestion = {
+  reportId: string
+  findingIds: string[]
+}
+
+/**
+ * Recognizes the exact review-finding request shape. Every other question keeps
+ * its original wording.
+ */
+export function parseReviewFindingQuestion(
+  decision: Pick<HumanDecisionResponse, 'question' | 'evidence_links'>,
+): ReviewFindingQuestion | null {
+  const match = decision.question.match(reviewFindingQuestionPrefix)
+  if (!match) return null
+  const reportId = match[1]
+  if (
+    !decision.evidence_links.some((link) => link.kind === 'review_report' && link.id === reportId)
+  ) {
+    return null
+  }
+  const findingIds = Array.from(
+    decision.question
+      .slice(match[0].length)
+      .matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi),
+    (finding) => finding[0],
+  )
+  return findingIds.length ? { reportId, findingIds: [...new Set(findingIds)] } : null
+}
+
+function DecisionEvidenceList({ decision }: { decision: HumanDecisionResponse }) {
+  if (!decision.evidence_links.length) return null
+  return (
+    <ul className="min-w-0 space-y-1" aria-label="Evidence links">
+      {decision.evidence_links.map((link) => (
+        <li key={`${link.kind}:${link.id}`} className="flex min-w-0 flex-wrap items-center gap-1">
+          <Badge variant="outline">{link.kind.replaceAll('_', ' ')}</Badge>
+          <code className="break-all">{link.id}</code>
+          <CopyReferenceButton value={link.id} label={`${link.kind} ID`} />
+          {link.digest ? <span className="break-all">sha256 {link.digest}</span> : null}
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 function DecisionEvidence({ decision }: { decision: HumanDecisionResponse }) {
   if (!decision.evidence_links.length) return null
   return (
-    <details className="text-xs text-muted-foreground">
+    <details className="min-w-0 text-xs text-muted-foreground">
       <summary className="w-fit cursor-pointer">Evidence and technical references</summary>
-      <ul className="mt-2 space-y-1">
-        {decision.evidence_links.map((link) => (
-          <li key={`${link.kind}:${link.id}`} className="flex min-w-0 flex-wrap items-center gap-1">
-            <Badge variant="outline">{link.kind.replaceAll('_', ' ')}</Badge>
-            <code className="break-all">{link.id}</code>
-            <CopyReferenceButton value={link.id} label={`${link.kind} ID`} />
-            {link.digest ? <span className="break-all">sha256 {link.digest}</span> : null}
-          </li>
-        ))}
-      </ul>
+      <div className="mt-2">
+        <DecisionEvidenceList decision={decision} />
+      </div>
+    </details>
+  )
+}
+
+function ReviewFindingSummary({
+  taskId,
+  question,
+}: {
+  taskId: string
+  question: ReviewFindingQuestion
+}) {
+  const findingQuery = useTaskReviewFindingsQuery(taskId)
+  const matched = (findingQuery.data?.items ?? []).filter(
+    (finding) => finding.task_id === taskId && question.findingIds.includes(finding.id),
+  )
+  const missingCount = question.findingIds.length - matched.length
+
+  if (findingQuery.isLoading) {
+    return (
+      <p role="status" className="text-sm text-muted-foreground">
+        Loading finding details…
+      </p>
+    )
+  }
+
+  return (
+    <div className="min-w-0 space-y-1.5">
+      {matched.length ? (
+        <ul className="space-y-1" aria-label="Review findings">
+          {matched.map((finding) => (
+            <li key={finding.id} className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
+              <Badge variant="outline">{finding.severity}</Badge>
+              <span className="min-w-0 break-words">{finding.title}</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {findingQuery.isError ? (
+        <p className="text-sm text-muted-foreground">
+          Finding details could not be loaded. Exact references remain in technical details.
+        </p>
+      ) : null}
+      {!findingQuery.isError && !matched.length ? (
+        <p className="text-sm text-muted-foreground">
+          Finding details are not available. Exact references remain in technical details.
+        </p>
+      ) : null}
+      {!findingQuery.isError && missingCount > 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {missingCount} more finding reference{missingCount === 1 ? '' : 's'} in technical details.
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+function DecisionTechnicalDetails({
+  decision,
+  reviewFindingQuestion,
+}: {
+  decision: HumanDecisionResponse
+  reviewFindingQuestion: ReviewFindingQuestion | null
+}) {
+  const chosenMissingFromHistory =
+    decision.answered_option_id !== null &&
+    !decision.options.some((option) => option.id === decision.answered_option_id)
+
+  return (
+    <details className="min-w-0 text-xs text-muted-foreground">
+      <summary className="w-fit cursor-pointer">Technical details</summary>
+      <div className="mt-2 min-w-0 space-y-2">
+        <div className="min-w-0">
+          <p className="font-medium">Original question</p>
+          <p className="break-words">{decision.question}</p>
+        </div>
+        {reviewFindingQuestion ? (
+          <div className="min-w-0 space-y-1">
+            <p className="flex min-w-0 flex-wrap items-center gap-1">
+              <span className="font-medium">ReviewReport</span>
+              <code className="break-all">{reviewFindingQuestion.reportId}</code>
+              <CopyReferenceButton value={reviewFindingQuestion.reportId} label="ReviewReport ID" />
+            </p>
+            <p className="break-words">
+              <span className="font-medium">Finding references</span>{' '}
+              <code className="break-all">{reviewFindingQuestion.findingIds.join(' ')}</code>
+            </p>
+          </div>
+        ) : null}
+        {chosenMissingFromHistory && decision.answered_option_id ? (
+          <p className="break-all">
+            <span className="font-medium">Recorded answer reference</span>{' '}
+            <code>{decision.answered_option_id}</code>
+          </p>
+        ) : null}
+        <DecisionEvidenceList decision={decision} />
+      </div>
     </details>
   )
 }
@@ -189,6 +327,7 @@ export function TaskHumanDecisionCard({
   const open = isDecisionOpen(decision)
   const selected = decision.options.find((option) => option.id === optionId)
   const chosen = decision.options.find((option) => option.id === decision.answered_option_id)
+  const reviewFindingQuestion = parseReviewFindingQuestion(decision)
   const canSubmit =
     open && Boolean(selected) && canAnswerDecisionOption(selected!.authority_effect, canAuthority)
 
@@ -285,7 +424,25 @@ export function TaskHumanDecisionCard({
       data-testid="human-decision-card"
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <p className="min-w-0 break-words text-sm font-medium">{decision.question}</p>
+        <div className="min-w-0 space-y-1">
+          <p className="break-words text-sm font-medium">
+            {reviewFindingQuestion
+              ? open
+                ? 'Review findings need your decision'
+                : 'Review findings'
+              : decision.question}
+          </p>
+          {reviewFindingQuestion ? (
+            <>
+              <p className="break-words text-sm text-muted-foreground">
+                {open
+                  ? 'The review found issues in this Task. Review the findings, then choose how to handle them.'
+                  : 'The findings referenced by this earlier request.'}
+              </p>
+              <ReviewFindingSummary taskId={task.id} question={reviewFindingQuestion} />
+            </>
+          ) : null}
+        </div>
         <Badge variant={open ? 'secondary' : 'outline'}>
           {decisionStateLabels[decision.state]}
         </Badge>
@@ -302,7 +459,14 @@ export function TaskHumanDecisionCard({
             </p>
           ) : null}
 
-          <DecisionEvidence decision={decision} />
+          {reviewFindingQuestion ? (
+            <DecisionTechnicalDetails
+              decision={decision}
+              reviewFindingQuestion={reviewFindingQuestion}
+            />
+          ) : (
+            <DecisionEvidence decision={decision} />
+          )}
 
           {message ? (
             <div
@@ -332,55 +496,69 @@ export function TaskHumanDecisionCard({
       ) : (
         <div className="space-y-3">
           <div className="rounded-md border bg-muted/20 p-3 text-sm">
-            <p className="flex flex-wrap items-center gap-2">
-              <Badge variant="outline">Chosen</Badge>
-              <span className="font-medium">
-                {chosen?.label ?? decision.answered_option_id ?? 'Chosen option is unavailable'}
-              </span>
-            </p>
             {chosen ? (
-              <p className="mt-1 break-words text-xs text-muted-foreground">{chosen.consequence}</p>
+              <>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline">Chosen</Badge>
+                  <span className="min-w-0 break-words font-medium">{chosen.label}</span>
+                </div>
+                <p className="mt-1 break-words text-xs text-muted-foreground">
+                  {chosen.consequence}
+                </p>
+              </>
+            ) : decision.answered_option_id ? (
+              <p className="font-medium">A recorded answer exists for this decision.</p>
+            ) : (
+              <>
+                <p className="font-medium">No answer was recorded.</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {decision.state === 'superseded'
+                    ? 'A newer request replaced this one.'
+                    : 'This request was cancelled.'}
+                </p>
+              </>
+            )}
+            {decision.answered_option_id ? (
+              <p className="mt-1 break-words text-xs text-muted-foreground">
+                Answered{decision.answered_at ? ` ${decision.answered_at}` : ''}
+                {decision.answer_note ? ` · ${decision.answer_note}` : ''}
+              </p>
             ) : null}
-            <p className="mt-1 text-xs text-muted-foreground">
-              {decision.state === 'answered'
-                ? `Answered${decision.answered_at ? ` at ${decision.answered_at}` : ''}${
-                    decision.answer_note ? `: ${decision.answer_note}` : ''
-                  }`
-                : 'This decision is closed and can no longer be answered.'}
-            </p>
           </div>
 
           {continuation ? (
-            <div
-              role="status"
-              className={`space-y-1 rounded-md border p-3 text-sm ${continuationToneClass[continuation.tone]}`}
-            >
-              <p className="text-xs font-medium uppercase tracking-wide opacity-80">
-                {continuation.stateLabel}
-              </p>
-              <p className="font-medium">{continuation.summary}</p>
-              <p className="text-sm opacity-90">{continuation.detail}</p>
-              {continuation.technicalDetail ? (
-                <details className="text-xs">
-                  <summary className="w-fit cursor-pointer">Technical continuation details</summary>
-                  <p className="mt-1 break-all">{continuation.technicalDetail}</p>
-                </details>
-              ) : null}
-              {onRetryContinuation ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={continuationRefreshing}
-                  onClick={onRetryContinuation}
-                >
-                  {continuationRefreshing ? 'Refreshing…' : 'Refresh continuation state'}
-                </Button>
-              ) : null}
-            </div>
+            <details className="min-w-0 rounded-md border text-sm">
+              <summary className="cursor-pointer break-words p-3 text-xs font-medium uppercase tracking-wide">
+                Continuation after this answer · <span>{continuation.stateLabel}</span>
+              </summary>
+              <div className={`space-y-1 border-t p-3 ${continuationToneClass[continuation.tone]}`}>
+                <p className="text-xs text-muted-foreground">
+                  Continuation recorded for this answer. Consult the current task state for what
+                  happens next.
+                </p>
+                <p className="break-words font-medium">{continuation.summary}</p>
+                <p className="break-words text-sm opacity-90">{continuation.detail}</p>
+                {continuation.technicalDetail ? (
+                  <p className="break-all text-xs">
+                    Technical reference: {continuation.technicalDetail}
+                  </p>
+                ) : null}
+                {onRetryContinuation ? (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={continuationRefreshing}
+                    onClick={onRetryContinuation}
+                  >
+                    {continuationRefreshing ? 'Refreshing…' : 'Refresh continuation state'}
+                  </Button>
+                ) : null}
+              </div>
+            </details>
           ) : null}
 
-          <details className="text-xs text-muted-foreground">
-            <summary className="w-fit cursor-pointer">Recorded options and evidence</summary>
+          <details className="min-w-0 text-xs text-muted-foreground">
+            <summary className="w-fit cursor-pointer">Recorded options</summary>
             <div className="mt-2 space-y-3">
               {optionsList}
               {decision.recommendation_rationale ? (
@@ -389,9 +567,13 @@ export function TaskHumanDecisionCard({
                   {decision.recommendation_rationale}
                 </p>
               ) : null}
-              <DecisionEvidence decision={decision} />
             </div>
           </details>
+
+          <DecisionTechnicalDetails
+            decision={decision}
+            reviewFindingQuestion={reviewFindingQuestion}
+          />
         </div>
       )}
     </article>
@@ -453,23 +635,24 @@ export function TaskHumanDecisionsPanel({
   )
   const openItems = items.filter((decision) => decision.state === 'open')
   const closedItems = items.filter((decision) => decision.state !== 'open')
-  const latestClosed = closedItems[0]
-  const chosenLabel = latestClosed?.options.find(
-    (option) => option.id === latestClosed.answered_option_id,
-  )?.label
   const showHeading = openItems.length > 0 || query.isLoading || query.isError
   if (!query.isLoading && !query.isError && items.length === 0) return null
   return (
     <section
+      id="task-human-decisions"
       className="min-w-0 space-y-3 rounded-lg border p-4"
       aria-labelledby="human-decisions-title"
     >
       {showHeading ? (
         <h3 id="human-decisions-title" className="font-semibold">
-          Decisions for a person
+          Decisions for you
         </h3>
       ) : null}
-      {query.isLoading ? <p className="text-sm text-muted-foreground">Loading decisions…</p> : null}
+      {query.isLoading ? (
+        <p role="status" className="text-sm text-muted-foreground">
+          Loading decisions…
+        </p>
+      ) : null}
       {query.isError ? (
         <div
           role="alert"
@@ -490,14 +673,12 @@ export function TaskHumanDecisionsPanel({
         />
       ))}
       {closedItems.length ? (
-        <details>
+        <details className="min-w-0">
           <summary
             id={showHeading ? undefined : 'human-decisions-title'}
             className="cursor-pointer text-sm font-medium"
           >
-            {closedItems.length === 1
-              ? `Decision recorded${chosenLabel ? ` · ${chosenLabel}` : ''}`
-              : `Recorded decisions (${closedItems.length})`}
+            Decision history ({closedItems.length})
           </summary>
           <div className="mt-3 space-y-3">
             {closedItems.map((decision) => (
