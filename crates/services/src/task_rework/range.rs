@@ -656,23 +656,17 @@ impl TaskReworkService {
             .bind(&task.id)
             .fetch_one(self.db.pool())
             .await?;
-            let finding_ids_json =
-                serde_json::to_string(&finding_ids.iter().cloned().collect::<Vec<_>>())
-                    .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
-            let request_ids: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT request_id FROM review_finding_triage
-                 WHERE report_artifact_id = ? AND task_id = ?
-                   AND finding_id IN (SELECT value FROM json_each(?))
-                 ORDER BY request_id",
+            let request_id = exact_range_correction_batch_request(
+                &self.db,
+                &task.id,
+                &report.report_artifact_id,
+                source_kind,
+                &source_id,
+                &finding_ids,
+                &triage_execution_id,
+                triage_authorization_version,
             )
-            .bind(&report.report_artifact_id)
-            .bind(&task.id)
-            .bind(&finding_ids_json)
-            .fetch_all(self.db.pool())
             .await?;
-            let request_id = request_ids.into_iter().next().ok_or_else(|| {
-                ServiceError::invalid_operation("the correction batch has no exact triage request")
-            })?;
             db::ReviewLedgerRepo::apply_review_correction_batch(
                 &*self.db,
                 ApplyReviewCorrectionBatch {
@@ -792,6 +786,119 @@ impl TaskReworkService {
         }
         Ok(units)
     }
+}
+
+/// Resolve the one exact triage request that may own an appended correction
+/// batch. A Human correct answer names its original `review_findings` request;
+/// recovery names that same request directly. Never fall back to an arbitrary
+/// triage row.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn exact_range_correction_batch_request(
+    db: &SqliteDb,
+    task_id: &str,
+    report_artifact_id: &str,
+    source_kind: ReviewCorrectionBatchSource,
+    source_id: &str,
+    finding_ids: &BTreeSet<String>,
+    triage_execution_id: &str,
+    triage_authorization_version: i64,
+) -> Result<String> {
+    if finding_ids.is_empty() {
+        return Err(ServiceError::invalid_operation(
+            "the correction batch has no exact findings",
+        ));
+    }
+    let request_id = match source_kind {
+        ReviewCorrectionBatchSource::HumanDecisionCorrect => {
+            let decision = db::HumanDecisionRepo::get_human_decision_request(db, source_id)
+                .await?
+                .filter(|decision| {
+                    decision.task_id == task_id
+                        && decision.source_kind
+                            == db::HumanDecisionSourceKind::CoordinationRequest
+                        && decision.state == db::HumanDecisionState::Answered
+                        && decision.answered_option_id.as_deref() == Some("correct")
+                        && decision.authorization_version == Some(triage_authorization_version)
+                        && !decision.source_id.trim().is_empty()
+                })
+                .ok_or_else(|| {
+                    ServiceError::invalid_operation(
+                        "the correction batch Human source is not an exact answered correct decision",
+                    )
+                })?;
+            decision.source_id
+        }
+        ReviewCorrectionBatchSource::RecoveryTriage => {
+            if source_id.trim().is_empty() {
+                return Err(ServiceError::invalid_operation(
+                    "the correction batch recovery source has no exact triage request",
+                ));
+            }
+            source_id.to_owned()
+        }
+    };
+    let request: Option<(String, String, String, String, String, i64)> = sqlx::query_as(
+        "SELECT task_id, kind, state, review_report_artifact_id, execution_id,
+                authorization_version
+         FROM task_coordination_request WHERE id = ?",
+    )
+    .bind(&request_id)
+    .fetch_optional(db.pool())
+    .await?;
+    let Some((
+        request_task_id,
+        request_kind,
+        request_state,
+        request_report_artifact_id,
+        request_execution_id,
+        request_authorization_version,
+    )) = request
+    else {
+        return Err(ServiceError::invalid_operation(
+            "the correction batch has no exact triage request",
+        ));
+    };
+    if request_task_id != task_id
+        || request_kind != "review_findings"
+        || request_report_artifact_id != report_artifact_id
+    {
+        return Err(ServiceError::invalid_operation(
+            "the correction batch triage request does not match its exact report",
+        ));
+    }
+    // Historical HEAD is permitted only with the same exact triage authority.
+    if request_state != "triaged"
+        || request_execution_id != triage_execution_id
+        || request_authorization_version != triage_authorization_version
+    {
+        return Err(ServiceError::invalid_operation(
+            "the correction batch request does not match its exact triage receipt",
+        ));
+    }
+    let requested_json = serde_json::to_string(&finding_ids.iter().cloned().collect::<Vec<_>>())
+        .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
+    let matched_findings: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT finding_id) FROM review_finding_triage
+         WHERE report_artifact_id = ? AND task_id = ? AND request_id = ?
+           AND execution_id = ? AND authorization_version = ?
+           AND (disposition = 'correct' OR (? = 'human_decision_correct' AND disposition = 'human'))
+           AND finding_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(report_artifact_id)
+    .bind(task_id)
+    .bind(&request_id)
+    .bind(triage_execution_id)
+    .bind(triage_authorization_version)
+    .bind(source_kind.to_string())
+    .bind(&requested_json)
+    .fetch_one(db.pool())
+    .await?;
+    if matched_findings != finding_ids.len() as i64 {
+        return Err(ServiceError::invalid_operation(
+            "the correction batch findings do not bind to one exact triage request",
+        ));
+    }
+    Ok(request_id)
 }
 
 fn fallback_implementer(roles: &[db::TaskRole]) -> Result<(String, Option<db::ActorRef>)> {

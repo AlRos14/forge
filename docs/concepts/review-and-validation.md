@@ -125,6 +125,21 @@ transaction. A redundant open question may be explicitly closed with
 retained decision provenance; neither its history nor the original answer is
 deleted or rewritten.
 
+An explicit Human `correct` answer may append corrections for its exact unresolved
+findings after another correction advances the integrated HEAD. The original
+report and decision stay immutable; V195 checks current authority, frozen scope,
+repository-set and policy pins, the answering Human, finding identity, absence of
+a newer answer, and the round budget in the same write transaction. Each new
+correction link must start at the current integrated HEAD. Automatic recovery of
+persisted coordinator triage still requires its original report HEAD to be current;
+it cannot borrow the more permissive Human source check.
+
+A transactional correction-batch guard rejection is recorded as
+`review.correction_batch_rejected`. This terminal failure fails the request and
+wake before acknowledging the completion event, so unrelated completed work can
+continue. Locking, I/O and unknown database errors remain retryable; pause remains
+a deferral. No failure creates correction evidence or refunds a preparation turn.
+
 Overview presents the actual local work and any current Human question as
 separate facts. A historical aggregate `human` disposition alone does not mean
 that a person has another unanswered question, or that no correction exists.

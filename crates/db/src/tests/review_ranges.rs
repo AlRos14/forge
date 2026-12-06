@@ -12,22 +12,25 @@ use super::{
 };
 use crate::{
     create_sqlite_pool, new_uuid_v4, now_rfc3339, run_migrations, run_migrations_from,
-    ActivateReviewCheckpoint, ActorKind, ActorRef, AgentRepo, AgentStatus, ApplyReviewCorrections,
-    ArtifactKind, ArtifactStorageKind, CollaborationRepo, CreateAgent, CreateArtifact,
-    CreateDecision, CreateDomainEvent, CreateExecution, CreateProposal, CreateRoleMembership,
-    CreateTask, CreateWorkUnit, CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome,
+    ActivateReviewCheckpoint, ActorKind, ActorRef, AgentRepo, AgentStatus,
+    ApplyReviewCorrectionBatch, ApplyReviewCorrections, ArtifactKind, ArtifactStorageKind,
+    CollaborationRepo, CreateAgent, CreateArtifact, CreateDecision, CreateDomainEvent,
+    CreateExecution, CreateProposal, CreateReviewCorrectionBatch, CreateRoleMembership, CreateTask,
+    CreateWorkUnit, CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome,
     ExecutionStatus, IngestRangeReport, PageRequest, ProjectRepo, ProposalTarget,
     ProposalTargetKind, ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint,
-    ReviewCheckpointReason, ReviewCheckpointRepo, ReviewCheckpointState, ReviewCorrectionLink,
-    ReviewFinding, ReviewFindingFilter, ReviewFindingLocation, ReviewFindingResolution,
-    ReviewFindingSeverity, ReviewHumanDecision, ReviewLedgerRepo, ReviewLocationAttribution,
-    ReviewPolicyDocument, ReviewPolicyRepo, ReviewPolicySource, ReviewRange,
-    ReviewRangeContributor, ReviewRangeReport, ReviewRangeReportRepo, ReviewResolutionOutcome,
-    ReviewReworkRound, ReviewRiskClass, ReviewSizeThreshold, ReviewTriggerMode, ReviewVerdict,
-    RoleMembershipRepo, RoleMembershipStatus, SortBy, SortOrder, SqliteDb, TaskLifecycleState,
-    TaskRepo, TaskRepositoryRole, TaskRepositorySetRepo, TaskRepositoryWrite, UpdateProject,
-    UpsertQueuedReviewCheckpoint, WorkUnitExecutionRepo, WorkUnitReviewRange, WorkspaceRepo,
-    WorkspaceStatus, WriteProjectReviewPolicy, WriteTaskReviewPolicy,
+    ReviewCheckpointReason, ReviewCheckpointRepo, ReviewCheckpointState,
+    ReviewCorrectionBatchSource, ReviewCorrectionLink, ReviewFinding, ReviewFindingFilter,
+    ReviewFindingLocation, ReviewFindingResolution, ReviewFindingSeverity, ReviewHumanDecision,
+    ReviewLedgerRepo, ReviewLocationAttribution, ReviewPolicyDocument, ReviewPolicyRepo,
+    ReviewPolicySource, ReviewRange, ReviewRangeContributor, ReviewRangeReport,
+    ReviewRangeReportRepo, ReviewResolutionOutcome, ReviewReworkRound, ReviewRiskClass,
+    ReviewSizeThreshold, ReviewTriggerMode, ReviewVerdict, RoleMembershipRepo,
+    RoleMembershipStatus, SortBy, SortOrder, SqliteDb, TaskDispatchOperation, TaskDispatchState,
+    TaskLifecycleRepo, TaskLifecycleState, TaskRepo, TaskRepositoryRole, TaskRepositorySetRepo,
+    TaskRepositoryWrite, TransitionTaskDispatch, UpdateProject, UpsertQueuedReviewCheckpoint,
+    WorkUnitExecutionRepo, WorkUnitReviewRange, WorkspaceRepo, WorkspaceStatus,
+    WriteProjectReviewPolicy, WriteTaskReviewPolicy,
 };
 use sqlx::SqlitePool;
 
@@ -674,6 +677,7 @@ struct Reported {
 }
 
 async fn reported(w: &World, active: &Activated) -> Reported {
+    let artifact_count_before = count(w.db.pool(), "SELECT COUNT(*) FROM artifact").await;
     let execution = new_uuid_v4();
     insert_execution(
         w,
@@ -814,7 +818,7 @@ async fn reported(w: &World, active: &Activated) -> Reported {
     assert!(matches!(stale, DbError::VersionConflict));
     assert_eq!(
         count(w.db.pool(), "SELECT COUNT(*) FROM artifact").await,
-        0,
+        artifact_count_before,
         "a rejected report writes nothing"
     );
     let before = coverage_revision(w).await;
@@ -2351,6 +2355,806 @@ async fn review_range_corrections_are_budgeted_idempotent_and_torn_down_with_pro
             "{table}"
         );
     }
+}
+
+struct CorrectionAuthority {
+    request_id: String,
+    triage_execution: String,
+    triage_digest: String,
+    decision_id: String,
+}
+
+const V195_DECISION_OPTIONS: &str = r#"[
+    {"id":"correct","label":"Correct","description":"Fix the findings.",
+     "consequence":"Open bounded corrections.","authority_effect":"none"},
+    {"id":"keep_open","label":"Keep open","description":"Keep the findings open.",
+     "consequence":"No correction.","authority_effect":"none"}
+]"#;
+
+#[allow(clippy::too_many_arguments)]
+async fn insert_answered_correct_decision(
+    w: &World,
+    request_id: &str,
+    decision_id: &str,
+    source_id: &str,
+    raised_by_execution_id: &str,
+    answered_at: &str,
+    correct_finding_ids: &[&str],
+    human_finding_ids: &[&str],
+) {
+    let now = now_rfc3339();
+    let (report_artifact_id, report_digest): (String, String) = sqlx::query_as(
+        "SELECT review_report_artifact_id, review_report_digest
+         FROM task_coordination_request WHERE id = ? AND task_id = ?",
+    )
+    .bind(request_id)
+    .bind(&w.task)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("source request report");
+    let binding = serde_json::json!({
+        "request_id": request_id,
+        "request_kind": "review_findings",
+        "authorization_version": 1,
+        "source_subject": {
+            "kind": "commit_range",
+            "review_report_artifact_id": report_artifact_id,
+            "report_digest": report_digest,
+            "correct_finding_ids": correct_finding_ids,
+            "human_finding_ids": human_finding_ids,
+        }
+    })
+    .to_string();
+    ok(
+        w.db.pool(),
+        "INSERT INTO human_decision_request (
+            id, task_id, source_kind, source_id, raised_by_execution_id,
+            authorization_version, question, options_json, recommended_option_id,
+            recommendation_rationale, evidence_links_json, max_authority_effect,
+            state, answered_by_user_id, answered_option_id, answer_note, answered_at,
+            resume_request_id, resume_binding_json, version, created_at, updated_at
+         ) VALUES (?, ?, 'coordination_request', ?, ?, 1, 'Correct these range findings?',
+                   ?, NULL, NULL, '[]', 'none', 'answered', ?, 'correct', NULL, ?, NULL,
+                   ?, 2, ?, ?)",
+        &[
+            decision_id,
+            &w.task,
+            source_id,
+            raised_by_execution_id,
+            V195_DECISION_OPTIONS,
+            &w.owner,
+            answered_at,
+            &binding,
+            &now,
+            &now,
+        ],
+    )
+    .await;
+}
+
+async fn source_view_count(w: &World, view: &str, request_id: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {view} WHERE request_id = ?"))
+        .bind(request_id)
+        .fetch_one(w.db.pool())
+        .await
+        .unwrap_or_else(|error| panic!("{view}: {error}"))
+}
+
+async fn consumed_rework(w: &World) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0)",
+    )
+    .bind(&w.task)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("rework consumption")
+}
+
+async fn correction_fixture() -> (World, Activated, Reported, CorrectionAuthority) {
+    let w = world().await;
+    let active = activated(&w).await;
+    let report = reported(&w, &active).await;
+    let now = now_rfc3339();
+    for table in [
+        "task_coordination_request",
+        "task_review_triage",
+        "human_decision_request",
+        "review_finding_resolution",
+        "work_unit_repository",
+        "task_repository_set_revision_repo",
+    ] {
+        drop_triggers(w.db.pool(), table, &[]).await;
+    }
+
+    ensure_task_role(&w.db, &w.task, "coordinator").await;
+    let coordinator_role: String =
+        sqlx::query_scalar("SELECT id FROM task_role WHERE task_id = ? AND role = 'coordinator'")
+            .bind(&w.task)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("coordinator role");
+    ok(
+        w.db.pool(),
+        "UPDATE task_role_capability_configuration SET configuration_json = ?
+         WHERE task_role_id = ?",
+        &[
+            r#"{"schema_version":1,"display_label":null,"capabilities":["orchestration"],"rework":null}"#,
+            &coordinator_role,
+        ],
+    )
+    .await;
+    RoleMembershipRepo::add(
+        &w.db,
+        CreateRoleMembership {
+            id: new_uuid_v4(),
+            task_role_id: coordinator_role.clone(),
+            actor_kind: ActorKind::Agent,
+            actor_id: w.producer.clone(),
+            status: RoleMembershipStatus::Active,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("coordinator membership");
+
+    let envelope = serde_json::json!({
+        "schema_version": 2,
+        "orchestrator_reviews_findings": 1,
+        "allow_repository_write": true,
+    });
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination SET mode = 'prepare_and_execute',
+            coordinator_task_role_id = ?, coordinator_actor_kind = 'agent',
+            coordinator_actor_id = ?, authorization_version = 1, team_digest = ?,
+            envelope_json = ?, envelope_digest = ?, requested_by = ?,
+            revoked_at = NULL, team_stale = 0 WHERE task_id = ?",
+        &[
+            &coordinator_role,
+            &w.producer,
+            &digest('t'),
+            &envelope.to_string(),
+            &digest('e'),
+            &w.owner,
+            &w.task,
+        ],
+    )
+    .await;
+
+    TaskLifecycleRepo::transition_task_dispatch(
+        &w.db,
+        TransitionTaskDispatch {
+            task_id: w.task.clone(),
+            operation: TaskDispatchOperation::Launch,
+            state: TaskDispatchState::Running,
+            expected_intent_version: 1,
+            requested_by_kind: "human".to_owned(),
+            requested_by_id: Some(w.owner.clone()),
+            reason: Some("V195 correction fixture".to_owned()),
+            idempotency_key: format!("v195-launch-{}", w.task),
+            request_digest: digest('l'),
+            receipt_id: new_uuid_v4(),
+            created_at: now.clone(),
+        },
+    )
+    .await
+    .expect("Task dispatch runs");
+
+    // The report reviewed `head-sha`; a later local integration advanced HEAD.
+    let latest_integration = integrate(&w, &active.producer_execution, "head2-sha").await;
+    ok(
+        w.db.pool(),
+        "UPDATE work_unit_repository_integration SET started_at = '9999-12-31T23:59:59.999Z'
+         WHERE id = ?",
+        &[&latest_integration],
+    )
+    .await;
+
+    let report_execution: String = sqlx::query_scalar(
+        "SELECT execution_id FROM review_range_report WHERE report_artifact_id = ?",
+    )
+    .bind(&report.report_artifact)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("report producer execution");
+    let task_version: i64 = sqlx::query_scalar("SELECT version FROM task WHERE id = ?")
+        .bind(&w.task)
+        .fetch_one(w.db.pool())
+        .await
+        .expect("Task version");
+    let request_id = new_uuid_v4();
+    let brief = serde_json::json!({
+        "context": {
+            "authorization_version": 1,
+            "task_version": task_version,
+            "team_digest": digest('t'),
+            "envelope_digest": digest('e'),
+            "review_report_artifact_id": report.report_artifact.clone(),
+            "review_report_digest": digest('3'),
+        }
+    })
+    .to_string();
+    ok(
+        w.db.pool(),
+        "INSERT INTO task_coordination_request (
+            id, task_id, authorization_version, mode, brief_json, objective_digest,
+            request_digest, idempotency_key, state, execution_id, version, created_at,
+            updated_at, completed_at, kind, review_report_artifact_id,
+            review_report_digest, review_producer_execution_id
+         ) VALUES (?, ?, 1, 'prepare_and_execute', ?, ?, ?, ?, 'triaged', ?, 2, ?, ?, ?,
+                   'review_findings', ?, ?, ?)",
+        &[
+            &request_id,
+            &w.task,
+            &brief,
+            &digest('o'),
+            &digest('r'),
+            &format!("v195-request-{request_id}"),
+            &active.producer_execution,
+            &now,
+            &now,
+            &now,
+            &report.report_artifact,
+            &digest('3'),
+            &report_execution,
+        ],
+    )
+    .await;
+    let triage_digest = digest('d');
+    ok(
+        w.db.pool(),
+        "INSERT INTO task_review_triage (
+            review_report_artifact_id, task_id, report_digest, execution_id,
+            authorization_version, disposition, rationale, instructions,
+            decision_digest, review_work_unit_id, created_at
+         ) VALUES (?, ?, ?, ?, 1, 'correct', 'V195 fixture', '', ?, ?, ?)",
+        &[
+            &report.report_artifact,
+            &w.task,
+            &digest('3'),
+            &active.producer_execution,
+            &triage_digest,
+            &active.review_unit,
+            &now,
+        ],
+    )
+    .await;
+    ok(
+        w.db.pool(),
+        "INSERT INTO review_finding_triage (
+            finding_id, request_id, task_id, report_artifact_id, execution_id,
+            authorization_version, disposition, rationale, instructions, created_at
+         ) VALUES (?, ?, ?, ?, ?, 1, 'correct', 'V195 fixture', '', ?)",
+        &[
+            &report.p1.id,
+            &request_id,
+            &w.task,
+            &report.report_artifact,
+            &active.producer_execution,
+            &now,
+        ],
+    )
+    .await;
+
+    ok(
+        w.db.pool(),
+        "INSERT INTO review_rework_round (
+            report_artifact_id, task_id, round, request_id, created_by_kind,
+            created_by_id, idempotency_key, created_at
+         ) VALUES (?, ?, 1, NULL, 'human', ?, ?, ?)",
+        &[
+            &report.report_artifact,
+            &w.task,
+            &w.owner,
+            &format!("v195-round-{}", report.report_artifact),
+            &now,
+        ],
+    )
+    .await;
+
+    let decision_id = new_uuid_v4();
+    let decision_binding = serde_json::json!({
+        "request_id": request_id,
+        "request_kind": "review_findings",
+        "authorization_version": 1,
+        "source_subject": {
+            "kind": "commit_range",
+            "review_report_artifact_id": report.report_artifact.clone(),
+            "report_digest": digest('3'),
+            "correct_finding_ids": [report.p1.id.clone()],
+            "human_finding_ids": [report.p0.id.clone()],
+        }
+    })
+    .to_string();
+    ok(
+        w.db.pool(),
+        "INSERT INTO human_decision_request (
+            id, task_id, source_kind, source_id, raised_by_execution_id,
+            authorization_version, question, options_json, recommended_option_id,
+            recommendation_rationale, evidence_links_json, max_authority_effect,
+            state, answered_by_user_id, answered_option_id, answer_note, answered_at,
+            resume_request_id, resume_binding_json, version, created_at, updated_at
+         ) VALUES (?, ?, 'coordination_request', ?, ?, 1, 'Correct these range findings?',
+                   ?, NULL, NULL, '[]', 'none', 'answered', ?, 'correct', NULL, ?, NULL,
+                   ?, 2, ?, ?)",
+        &[
+            &decision_id,
+            &w.task,
+            &request_id,
+            &active.producer_execution,
+            V195_DECISION_OPTIONS,
+            &w.owner,
+            &now,
+            &decision_binding,
+            &now,
+            &now,
+        ],
+    )
+    .await;
+
+    let triage_execution = active.producer_execution.clone();
+    (
+        w,
+        active,
+        report,
+        CorrectionAuthority {
+            request_id,
+            triage_execution,
+            triage_digest,
+            decision_id,
+        },
+    )
+}
+
+async fn second_reported(w: &World) -> Reported {
+    let latest_integration: String = sqlx::query_scalar(
+        "SELECT id FROM work_unit_repository_integration
+         WHERE task_id = ? AND target_after_sha = 'head2-sha'
+         ORDER BY started_at DESC, id DESC LIMIT 1",
+    )
+    .bind(&w.task)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("second integration");
+    let checkpoint = ReviewCheckpointRepo::upsert_queued_review_checkpoint(
+        &w.db,
+        queued(w, "head2-sha", ReviewCheckpointReason::Baseline),
+    )
+    .await
+    .expect("second queued checkpoint");
+    let input = activation(w, &checkpoint, &latest_integration, &[]).await;
+    let range = input.range.clone();
+    let review_unit = input.work_unit.id.clone();
+    let checkpoint = ReviewCheckpointRepo::activate_review_checkpoint(&w.db, input)
+        .await
+        .expect("second activation");
+    reported(
+        w,
+        &Activated {
+            checkpoint,
+            range,
+            review_unit,
+            producer_execution: latest_integration.clone(),
+            integration: latest_integration,
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn correction_batch(
+    w: &World,
+    active: &Activated,
+    report: &Reported,
+    authority: &CorrectionAuthority,
+    source_kind: ReviewCorrectionBatchSource,
+    source_id: &str,
+    base_commit: &str,
+    finding_id: &str,
+    suffix: &str,
+) -> (ApplyReviewCorrectionBatch, String) {
+    let now = now_rfc3339();
+    let created_by = match source_kind {
+        ReviewCorrectionBatchSource::HumanDecisionCorrect => ActorRef::Human(w.owner.clone()),
+        ReviewCorrectionBatchSource::RecoveryTriage => ActorRef::Agent(w.producer.clone()),
+    };
+    let mut unit = activation(w, &active.checkpoint, &active.integration, &[])
+        .await
+        .work_unit;
+    unit.id = new_uuid_v4();
+    unit.title = format!("V195 correction {suffix}");
+    unit.scope = "V195 exact correction batch".to_owned();
+    unit.role = "implementer".to_owned();
+    unit.requires_integration = true;
+    unit.created_by = created_by.clone();
+    unit.created_at = now.clone();
+    let work_unit_id = unit.id.clone();
+    let round = consumed_rework(w).await + 1;
+    let input = ApplyReviewCorrectionBatch {
+        batch: CreateReviewCorrectionBatch {
+            id: new_uuid_v4(),
+            task_id: w.task.clone(),
+            report_artifact_id: report.report_artifact.clone(),
+            request_id: authority.request_id.clone(),
+            round,
+            triage_execution_id: authority.triage_execution.clone(),
+            triage_authorization_version: 1,
+            triage_decision_digest: authority.triage_digest.clone(),
+            source_kind,
+            source_id: source_id.to_owned(),
+            finding_ids: vec![finding_id.to_owned()],
+            work_unit_ids: vec![work_unit_id.clone()],
+            idempotency_key: format!("v195-batch-{suffix}"),
+            created_by,
+            created_at: now.clone(),
+        },
+        work_units: vec![unit],
+        dependencies: Vec::new(),
+        links: vec![ReviewCorrectionLink {
+            correction_work_unit_id: work_unit_id.clone(),
+            finding_id: finding_id.to_owned(),
+            task_id: w.task.clone(),
+            repo_id: w.repo.clone(),
+            report_artifact_id: report.report_artifact.clone(),
+            base_commit: base_commit.to_owned(),
+            created_at: now,
+        }],
+        max_rework_rounds: 8,
+        events: Vec::new(),
+    };
+    (input, work_unit_id)
+}
+
+fn batch_trigger_rejection(error: DbError, label: &str) {
+    assert!(
+        error
+            .to_string()
+            .contains("Review correction batch must bind its exact source, report, triage, scope, links and budget slot"),
+        "{label}: {error}"
+    );
+}
+
+#[tokio::test]
+async fn v195_historical_head_human_correction_succeeds_once_and_replays_exactly() {
+    let (w, active, report, authority) = correction_fixture().await;
+    assert_eq!(
+        source_view_count(
+            &w,
+            "review_range_correction_request_current",
+            &authority.request_id
+        )
+        .await,
+        0,
+        "automatic recovery still sees the historical report HEAD as stale"
+    );
+    assert_eq!(
+        source_view_count(
+            &w,
+            "review_range_correction_human_source_current",
+            &authority.request_id
+        )
+        .await,
+        1
+    );
+    let (input, work_unit_id) = correction_batch(
+        &w,
+        &active,
+        &report,
+        &authority,
+        ReviewCorrectionBatchSource::HumanDecisionCorrect,
+        &authority.decision_id,
+        "head2-sha",
+        &report.p1.id,
+        "human-once",
+    )
+    .await;
+    let first = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input.clone())
+        .await
+        .expect("exact Human historical-HEAD correction");
+    let replay = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input)
+        .await
+        .expect("same receipt replays");
+    assert_eq!(first, replay);
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_batch").await,
+        1
+    );
+    assert_eq!(
+        count(
+            w.db.pool(),
+            &format!("SELECT COUNT(*) FROM work_unit WHERE id = '{work_unit_id}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await,
+        1
+    );
+    assert_eq!(consumed_rework(&w).await, 2);
+    let base: String = sqlx::query_scalar(
+        "SELECT base_commit FROM review_correction_link WHERE correction_work_unit_id = ?",
+    )
+    .bind(&work_unit_id)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("correction base");
+    assert_eq!(base, "head2-sha");
+}
+
+#[tokio::test]
+async fn v195_recovery_triage_still_rejects_the_same_historical_head_source() {
+    let (w, active, report, authority) = correction_fixture().await;
+    assert_eq!(
+        source_view_count(
+            &w,
+            "review_range_correction_request_current",
+            &authority.request_id
+        )
+        .await,
+        0
+    );
+    let (input, work_unit_id) = correction_batch(
+        &w,
+        &active,
+        &report,
+        &authority,
+        ReviewCorrectionBatchSource::RecoveryTriage,
+        &authority.request_id,
+        "head2-sha",
+        &report.p1.id,
+        "recovery-stale",
+    )
+    .await;
+    let error = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input)
+        .await
+        .expect_err("automatic recovery may not borrow the Human source check");
+    batch_trigger_rejection(error, "recovery triage");
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_batch").await,
+        0
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await,
+        0
+    );
+    assert_eq!(
+        count(
+            w.db.pool(),
+            &format!("SELECT COUNT(*) FROM work_unit WHERE id = '{work_unit_id}'")
+        )
+        .await,
+        0
+    );
+    assert_eq!(consumed_rework(&w).await, 1);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HumanBatchMutation {
+    Authorization,
+    Team,
+    Policy,
+    Repositories,
+    Paused,
+    Revoked,
+    NewerReviewedCheckpoint,
+    NewerHumanAnswer,
+    FindingResolved,
+    WrongBase,
+    UnboundFinding,
+}
+
+async fn assert_human_batch_rejected(mutation: HumanBatchMutation) {
+    let (w, active, report, authority) = correction_fixture().await;
+    let mut base_commit = "head2-sha".to_owned();
+    let mut finding_id = report.p1.id.clone();
+    let mut expected_source_rows = 1;
+    match mutation {
+        HumanBatchMutation::Authorization => {
+            ok(
+                w.db.pool(),
+                "UPDATE task_coordination SET authorization_version = 2 WHERE task_id = ?",
+                &[&w.task],
+            )
+            .await;
+            expected_source_rows = 0;
+        }
+        HumanBatchMutation::Team => {
+            ok(
+                w.db.pool(),
+                "UPDATE task_coordination SET team_digest = ? WHERE task_id = ?",
+                &[&digest('x'), &w.task],
+            )
+            .await;
+            expected_source_rows = 0;
+        }
+        HumanBatchMutation::Policy => {
+            ReviewPolicyRepo::write_task_review_policy(&w.db, policy_write(&w, Some(1), 'f'))
+                .await
+                .expect("changed review policy");
+            expected_source_rows = 0;
+        }
+        HumanBatchMutation::Repositories => {
+            ok(
+                w.db.pool(),
+                "UPDATE task_repository_set_revision_repo SET role = 'context', position = 1
+                 WHERE task_id = ? AND revision = 1 AND repo_id = ?",
+                &[&w.task, &w.repo],
+            )
+            .await;
+            expected_source_rows = 0;
+        }
+        HumanBatchMutation::Paused => {
+            let dispatch = TaskLifecycleRepo::get_task_dispatch(&w.db, &w.task)
+                .await
+                .expect("dispatch reader")
+                .expect("dispatch exists");
+            TaskLifecycleRepo::transition_task_dispatch(
+                &w.db,
+                TransitionTaskDispatch {
+                    task_id: w.task.clone(),
+                    operation: TaskDispatchOperation::Pause,
+                    state: TaskDispatchState::Paused,
+                    expected_intent_version: dispatch.version,
+                    requested_by_kind: "human".to_owned(),
+                    requested_by_id: Some(w.owner.clone()),
+                    reason: Some("V195 pause mutation".to_owned()),
+                    idempotency_key: format!("v195-pause-{}", w.task),
+                    request_digest: digest('p'),
+                    receipt_id: new_uuid_v4(),
+                    created_at: now_rfc3339(),
+                },
+            )
+            .await
+            .expect("Task dispatch pauses");
+            expected_source_rows = 0;
+        }
+        HumanBatchMutation::Revoked => {
+            ok(
+                w.db.pool(),
+                "UPDATE task_coordination SET revoked_at = ? WHERE task_id = ?",
+                &[&now_rfc3339(), &w.task],
+            )
+            .await;
+            expected_source_rows = 0;
+        }
+        HumanBatchMutation::NewerReviewedCheckpoint => {
+            drop_triggers(w.db.pool(), "review_checkpoint", &[]).await;
+            ok(
+                w.db.pool(),
+                "INSERT INTO review_checkpoint (
+                    id, task_id, repo_id, state, reasons_json, attempt, base_commit,
+                    head_commit, range_id, policy_revision, blocked_code,
+                    blocked_detail_json, version, created_at, updated_at
+                 ) VALUES (?, ?, ?, 'reviewed', '[\"baseline\"]', 2, 'base-sha',
+                           'head-sha', ?, 1, NULL, NULL, 1, ?, ?)",
+                &[
+                    &new_uuid_v4(),
+                    &w.task,
+                    &w.repo,
+                    &active.range.id,
+                    &now_rfc3339(),
+                    &now_rfc3339(),
+                ],
+            )
+            .await;
+            expected_source_rows = 0;
+        }
+        HumanBatchMutation::NewerHumanAnswer => {
+            insert_answered_correct_decision(
+                &w,
+                &authority.request_id,
+                &new_uuid_v4(),
+                &format!("newer-answer-{}", new_uuid_v4()),
+                &authority.triage_execution,
+                "2099-01-01T00:00:00.000Z",
+                &[&report.p1.id],
+                &[],
+            )
+            .await;
+        }
+        HumanBatchMutation::FindingResolved => {
+            ok(
+                w.db.pool(),
+                "INSERT INTO review_finding_resolution (
+                    id, finding_id, task_id, repo_id, outcome, anchor_commit,
+                    report_artifact_id, decision_id, waiver_reference, evidence,
+                    actor_kind, actor_id, created_at
+                 ) VALUES (?, ?, ?, ?, 'fixed', 'head2-sha', ?, NULL, NULL, 'resolved',
+                           'agent', ?, ?)",
+                &[
+                    &new_uuid_v4(),
+                    &report.p1.id,
+                    &w.task,
+                    &w.repo,
+                    &report.report_artifact,
+                    &w.reviewer,
+                    &now_rfc3339(),
+                ],
+            )
+            .await;
+        }
+        HumanBatchMutation::WrongBase => {
+            base_commit = "head-sha".to_owned();
+        }
+        HumanBatchMutation::UnboundFinding => {
+            finding_id = second_reported(&w).await.p1.id;
+        }
+    }
+    assert_eq!(
+        source_view_count(
+            &w,
+            "review_range_correction_human_source_current",
+            &authority.request_id
+        )
+        .await,
+        expected_source_rows,
+        "{mutation:?}"
+    );
+    let (input, work_unit_id) = correction_batch(
+        &w,
+        &active,
+        &report,
+        &authority,
+        ReviewCorrectionBatchSource::HumanDecisionCorrect,
+        &authority.decision_id,
+        &base_commit,
+        &finding_id,
+        &format!("{mutation:?}"),
+    )
+    .await;
+    let error = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input)
+        .await
+        .expect_err("mutated Human correction must fail closed");
+    if expected_source_rows == 1 {
+        batch_trigger_rejection(error, &format!("{mutation:?}"));
+    }
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_batch").await,
+        0,
+        "{mutation:?}"
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await,
+        0,
+        "{mutation:?}"
+    );
+    assert_eq!(
+        count(
+            w.db.pool(),
+            &format!("SELECT COUNT(*) FROM work_unit WHERE id = '{work_unit_id}'")
+        )
+        .await,
+        0,
+        "{mutation:?}"
+    );
+    assert_eq!(consumed_rework(&w).await, 1, "{mutation:?}");
+}
+
+macro_rules! human_batch_rejection_tests {
+    ($($name:ident => $mutation:ident),+ $(,)?) => {
+        $(
+            #[tokio::test]
+            async fn $name() {
+                assert_human_batch_rejected(HumanBatchMutation::$mutation).await;
+            }
+        )+
+    };
+}
+
+human_batch_rejection_tests! {
+    v195_rejects_changed_authorization => Authorization,
+    v195_rejects_changed_team => Team,
+    v195_rejects_changed_policy => Policy,
+    v195_rejects_changed_repository_scope => Repositories,
+    v195_rejects_paused_dispatch => Paused,
+    v195_rejects_revoked_coordination => Revoked,
+    v195_rejects_newer_reviewed_checkpoint => NewerReviewedCheckpoint,
+    v195_rejects_newer_human_answer => NewerHumanAnswer,
+    v195_rejects_resolved_finding => FindingResolved,
+    v195_rejects_stale_correction_base => WrongBase,
+    v195_rejects_unbound_finding => UnboundFinding,
 }
 
 #[tokio::test]

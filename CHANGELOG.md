@@ -8,6 +8,16 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+### Fixed
+
+- Allow exact Human-approved corrections after a local integration advances the
+  reviewed HEAD, while retaining current scope, authority, finding identity and
+  budget checks in additive V195. Automatic triage recovery keeps its stricter
+  HEAD check. Bind appended batches to their exact source request. Known batch guard rejections
+  now fail the request and wake durably instead of indefinitely retrying their
+  completion event and blocking later deliveries. Saved decisions, review
+  barriers, budgets and transient database retry behavior are preserved.
+
 ### Added
 
 - Add `POST /api/v1/tasks/{id}/coordination/plans/{artifact_id}/execute` for an

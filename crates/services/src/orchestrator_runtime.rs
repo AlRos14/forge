@@ -59,6 +59,22 @@ const POLICY_TEXT: &str = "v2: exact-task-role; active-members-only; mode-aware 
 const MAX_POLICY_ACTIONS: usize = 16;
 const MAX_POLICY_WORK_UNITS: usize = 4;
 
+// Only this exact transactional guard is a known terminal correction rejection.
+// Other constraint, locking and I/O errors retain their existing retry semantics.
+fn normalize_correction_batch_rejection(error: ServiceError) -> ServiceError {
+    match error {
+        ServiceError::Db(db::DbError::Check(ref message))
+            if message == "Review correction batch must bind its exact source, report, triage, scope, links and budget slot" =>
+        {
+            ServiceError::Coordination {
+                code: "review.correction_batch_rejected",
+                message: message.clone(),
+            }
+        }
+        other => other,
+    }
+}
+
 fn current_policy_digest() -> String {
     hex::encode(sha2::Sha256::digest(POLICY_TEXT.as_bytes()))
 }
@@ -3223,6 +3239,7 @@ impl OrchestratorRuntime {
                 self.apply_completed_actions(&execution, &wake).await
             };
             if let Err(error) = completed {
+                let error = normalize_correction_batch_rejection(error);
                 match error {
                     ServiceError::Coordination {
                         code: "coordination.paused",
@@ -3251,11 +3268,13 @@ impl OrchestratorRuntime {
                             )
                             .mark_request_failed(
                                 request,
-                                "coordination.plan_invalid",
+                                match &error {
+                                    ServiceError::Coordination { code, .. } => code,
+                                    _ => "coordination.plan_invalid",
+                                },
                                 &error.to_string(),
                             )
-                            .await
-                            .ok();
+                            .await?;
                         }
                         OrchestratorWakeRepo::transition_orchestrator_wake_execution(
                             &*self.db,
@@ -4799,6 +4818,42 @@ mod tests {
     use sqlx::Row;
 
     mod project_batch_tests;
+
+    #[test]
+    fn correction_batch_rejection_is_terminal_without_swallowing_other_db_errors() {
+        let error = normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Check(
+            "Review correction batch must bind its exact source, report, triage, scope, links and budget slot".into(),
+        )));
+        assert!(matches!(
+            error,
+            ServiceError::Coordination {
+                code: "review.correction_batch_rejected",
+                ..
+            }
+        ));
+        for message in ["database is locked", "unrelated integrity rejection"] {
+            assert!(matches!(
+                normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Check(message.into()))),
+                ServiceError::Db(db::DbError::Check(retained)) if retained == message
+            ));
+        }
+        let io = sqlx::Error::Io(std::io::Error::other("synthetic I/O failure"));
+        assert!(matches!(
+            normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Sqlx(io))),
+            ServiceError::Db(db::DbError::Sqlx(sqlx::Error::Io(_)))
+        ));
+        let error = normalize_correction_batch_rejection(ServiceError::Coordination {
+            code: "coordination.paused",
+            message: "paused before write".into(),
+        });
+        assert!(matches!(
+            error,
+            ServiceError::Coordination {
+                code: "coordination.paused",
+                ..
+            }
+        ));
+    }
 
     type ProviderOverride = (
         Arc<dyn crate::daemon_transport::ExecutionProvider>,

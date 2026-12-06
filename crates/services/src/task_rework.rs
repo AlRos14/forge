@@ -2610,12 +2610,13 @@ pub fn review_subject_response(
 mod tests {
     use super::{
         classify_automatic_rework_error, frozen_review_subject_repositories,
-        result_requirement_repositories, AutomaticReworkErrorDisposition,
-        FrozenRepositoryResultSet, PENDING_AUTOMATIC_REWORK_SQL,
+        range::exact_range_correction_batch_request, result_requirement_repositories,
+        AutomaticReworkErrorDisposition, FrozenRepositoryResultSet, PENDING_AUTOMATIC_REWORK_SQL,
     };
     use crate::ServiceError;
-    use db::DbError;
+    use db::{DbError, ReviewCorrectionBatchSource};
     use sqlx::Row;
+    use std::collections::BTreeSet;
 
     fn result(
         repo_id: &str,
@@ -2818,5 +2819,185 @@ mod tests {
             "cancelled".to_owned(),
             "cancelled".to_owned()
         )));
+    }
+
+    async fn correction_binding_db() -> db::SqliteDb {
+        let pool = db::create_sqlite_pool("sqlite::memory:")
+            .await
+            .expect("in-memory SQLite pool creates");
+        sqlx::raw_sql(
+            "CREATE TABLE human_decision_request (
+                 id TEXT PRIMARY KEY, task_id TEXT NOT NULL, source_kind TEXT NOT NULL,
+                 source_id TEXT NOT NULL, authorization_version INTEGER,
+                 state TEXT NOT NULL, answered_option_id TEXT,
+                 raised_by_execution_id TEXT, question TEXT NOT NULL DEFAULT 'Synthetic?',
+                 options_json TEXT NOT NULL DEFAULT '[]', recommended_option_id TEXT,
+                 recommendation_rationale TEXT, evidence_links_json TEXT NOT NULL DEFAULT '[]',
+                 max_authority_effect TEXT NOT NULL DEFAULT 'scope',
+                 answered_by_user_id TEXT, answer_note TEXT, answered_at TEXT,
+                 resume_request_id TEXT, resume_binding_json TEXT NOT NULL DEFAULT '{}',
+                 version INTEGER NOT NULL DEFAULT 1,
+                 created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z',
+                 updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z'
+             );
+             CREATE TABLE task_coordination_request (
+                 id TEXT PRIMARY KEY, task_id TEXT NOT NULL, kind TEXT NOT NULL,
+                 state TEXT NOT NULL, review_report_artifact_id TEXT NOT NULL,
+                 execution_id TEXT NOT NULL, authorization_version INTEGER NOT NULL
+             );
+             CREATE TABLE review_finding_triage (
+                 finding_id TEXT NOT NULL, request_id TEXT NOT NULL, task_id TEXT NOT NULL,
+                 report_artifact_id TEXT NOT NULL, execution_id TEXT NOT NULL,
+                 authorization_version INTEGER NOT NULL, disposition TEXT NOT NULL,
+                 PRIMARY KEY (finding_id, request_id)
+             );",
+        )
+        .execute(&pool)
+        .await
+        .expect("minimal correction binding schema creates");
+        db::SqliteDb::new(pool)
+    }
+
+    #[tokio::test]
+    async fn human_correct_batch_binds_the_decision_source_request() {
+        let db = correction_binding_db().await;
+        sqlx::raw_sql(
+            "INSERT INTO human_decision_request
+                 (id, task_id, source_kind, source_id, authorization_version, state,
+                  answered_option_id)
+             VALUES ('decision-1', 'task-1', 'coordination_request', 'request-z', 3,
+                     'answered', 'correct');
+             INSERT INTO task_coordination_request
+                 (id, task_id, kind, state, review_report_artifact_id, execution_id,
+                  authorization_version)
+             VALUES
+                 ('request-a', 'task-1', 'review_findings', 'triaged', 'report-1',
+                  'exec-a', 4),
+                 ('request-z', 'task-1', 'review_findings', 'triaged', 'report-1',
+                  'exec-1', 3);
+             INSERT INTO review_finding_triage
+                 (finding_id, request_id, task_id, report_artifact_id, execution_id,
+                  authorization_version, disposition)
+             VALUES
+                 ('finding-1', 'request-a', 'task-1', 'report-1', 'exec-a', 4, 'human'),
+                 ('finding-1', 'request-z', 'task-1', 'report-1', 'exec-1', 3, 'human'),
+                 ('finding-2', 'request-z', 'task-1', 'report-1', 'exec-1', 3,
+                  'correct');",
+        )
+        .execute(db.pool())
+        .await
+        .expect("Human correction fixture inserts");
+        let findings = ["finding-1", "finding-2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let request = exact_range_correction_batch_request(
+            &db,
+            "task-1",
+            "report-1",
+            ReviewCorrectionBatchSource::HumanDecisionCorrect,
+            "decision-1",
+            &findings,
+            "exec-1",
+            3,
+        )
+        .await
+        .expect("the exact Human source request resolves");
+        assert_eq!(
+            request, "request-z",
+            "the lexicographically first request-a must never win"
+        );
+    }
+
+    #[tokio::test]
+    async fn correction_batch_fails_closed_when_findings_span_requests() {
+        let db = correction_binding_db().await;
+        sqlx::raw_sql(
+            "INSERT INTO human_decision_request
+                 (id, task_id, source_kind, source_id, authorization_version, state,
+                  answered_option_id)
+             VALUES ('decision-1', 'task-1', 'coordination_request', 'request-z', 3,
+                     'answered', 'correct');
+             INSERT INTO task_coordination_request
+                 (id, task_id, kind, state, review_report_artifact_id, execution_id,
+                  authorization_version)
+             VALUES
+                 ('request-a', 'task-1', 'review_findings', 'triaged', 'report-1',
+                  'exec-a', 3),
+                 ('request-z', 'task-1', 'review_findings', 'triaged', 'report-1',
+                  'exec-1', 3);
+             INSERT INTO review_finding_triage
+                 (finding_id, request_id, task_id, report_artifact_id, execution_id,
+                  authorization_version, disposition)
+             VALUES
+                 ('finding-1', 'request-z', 'task-1', 'report-1', 'exec-1', 3, 'human'),
+                 ('finding-2', 'request-a', 'task-1', 'report-1', 'exec-a', 3,
+                  'correct');",
+        )
+        .execute(db.pool())
+        .await
+        .expect("spanning correction fixture inserts");
+        let findings = ["finding-1", "finding-2"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let error = exact_range_correction_batch_request(
+            &db,
+            "task-1",
+            "report-1",
+            ReviewCorrectionBatchSource::HumanDecisionCorrect,
+            "decision-1",
+            &findings,
+            "exec-1",
+            3,
+        )
+        .await
+        .expect_err("findings from different requests must fail closed");
+        assert!(
+            error.to_string().contains("do not bind"),
+            "unexpected refusal: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_batch_binds_its_exact_source_request() {
+        let db = correction_binding_db().await;
+        sqlx::raw_sql(
+            "INSERT INTO task_coordination_request
+                 (id, task_id, kind, state, review_report_artifact_id, execution_id,
+                  authorization_version)
+             VALUES
+                 ('request-a', 'task-1', 'review_findings', 'triaged', 'report-1',
+                  'exec-a', 4),
+                 ('request-z', 'task-1', 'review_findings', 'triaged', 'report-1',
+                  'exec-1', 3);
+             INSERT INTO review_finding_triage
+                 (finding_id, request_id, task_id, report_artifact_id, execution_id,
+                  authorization_version, disposition)
+             VALUES
+                 ('finding-1', 'request-a', 'task-1', 'report-1', 'exec-a', 4, 'correct'),
+                 ('finding-1', 'request-z', 'task-1', 'report-1', 'exec-1', 3,
+                  'correct');",
+        )
+        .execute(db.pool())
+        .await
+        .expect("recovery correction fixture inserts");
+        let findings = ["finding-1"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let request = exact_range_correction_batch_request(
+            &db,
+            "task-1",
+            "report-1",
+            ReviewCorrectionBatchSource::RecoveryTriage,
+            "request-z",
+            &findings,
+            "exec-1",
+            3,
+        )
+        .await
+        .expect("the exact recovery source request resolves");
+        assert_eq!(request, "request-z");
     }
 }
