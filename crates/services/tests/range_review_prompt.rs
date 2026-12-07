@@ -2452,6 +2452,19 @@ async fn mixed_range_triage_creates_p2_correction_while_p1_stays_human() {
         .expect("Human IDs bind");
     assert_eq!(human_ids.len(), 1);
     assert_eq!(human_ids[0].as_str(), Some(fixture.finding_id.as_str()));
+    let finding = ReviewLedgerRepo::get_review_finding(&*fixture.db, &fixture.finding_id)
+        .await
+        .expect("bound finding reads")
+        .expect("bound finding exists");
+    let digest_pins = binding["source_subject"]["human_finding_digests"]
+        .as_object()
+        .expect("production question pins Human finding digests");
+    assert_eq!(digest_pins.len(), human_ids.len());
+    assert_eq!(
+        digest_pins[&fixture.finding_id].as_str(),
+        Some(finding.digest.as_str()),
+        "the emitted binding pins the exact immutable finding digest"
+    );
     let resolutions: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM review_finding_resolution WHERE finding_id=?")
             .bind(&fixture.finding_id)

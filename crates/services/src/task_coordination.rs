@@ -39,6 +39,7 @@ use crate::{
         CreateMessageInput, CreateProposalInput,
     },
     domain_event_service::DomainEventService,
+    human_decision_service::HumanDecisionService,
     replan_classifier::ReplanClassification,
     task_lifecycle::TaskLifecycleService,
     Result, ServiceError,
@@ -2167,11 +2168,53 @@ impl TaskCoordinationService {
         Ok(())
     }
 
+    /// Deterministic duplicate-question reconciliation. It reads only durable
+    /// open decisions and revalidates every replacement in the DB writer, so it
+    /// runs even when the preparation-turn budget is exhausted and never starts
+    /// a harness or consumes a coordination turn.
+    async fn reconcile_open_range_human_decisions(&self, limit: i64) -> Result<usize> {
+        let task_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT decision.task_id
+             FROM human_decision_request decision
+             JOIN task_coordination_request request
+               ON request.id = decision.source_id
+              AND request.task_id = decision.task_id
+             WHERE decision.state = 'open'
+               AND decision.source_kind = 'coordination_request'
+               AND request.kind = 'review_findings'
+             ORDER BY decision.task_id
+             LIMIT ?",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.db.pool())
+        .await?;
+        let human_decisions =
+            HumanDecisionService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
+        let mut superseded = 0;
+        for task_id in task_ids {
+            match human_decisions
+                .reconcile_redundant_range_human_decisions(&task_id, limit)
+                .await
+            {
+                Ok(count) => superseded += count,
+                Err(error) => {
+                    tracing::warn!(
+                        task_id,
+                        %error,
+                        "redundant range Human question reconciliation remains pending"
+                    );
+                }
+            }
+        }
+        Ok(superseded)
+    }
+
     /// Reconcile current pending sources after startup/resume. Requests use
     /// the exact report and authorization version as their idempotency key, so
     /// retries do not charge another coordination turn and reauthorization can
     /// admit a new request only while the report remains the current source.
     pub async fn process_pending_review_findings_requests(&self, limit: i64) -> Result<usize> {
+        self.reconcile_open_range_human_decisions(limit).await?;
         let retried = self
             .process_failed_range_review_findings_retries(limit)
             .await?;

@@ -4876,6 +4876,60 @@ pub struct HumanDecisionWrite {
     pub event: Option<DomainEvent>,
 }
 
+/// Replace one still-open range question with the exact current applicable
+/// question. The DB writer revalidates the immutable evidence and current
+/// authority inside one `BEGIN IMMEDIATE` transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersedeRangeHumanDecision {
+    pub superseded_decision_id: String,
+    pub expected_version: i64,
+    pub replacement_decision_id: String,
+    pub receipt_id: String,
+    pub superseded_at: String,
+}
+
+/// Immutable provenance of one live range question replaced by another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeHumanDecisionSupersession {
+    pub id: String,
+    pub task_id: String,
+    pub superseded_decision_id: String,
+    pub superseded_decision_version: i64,
+    pub superseded_request_id: String,
+    pub superseded_report_artifact_id: String,
+    pub superseded_report_digest: String,
+    pub replacement_decision_id: String,
+    pub replacement_request_id: String,
+    pub replacement_report_artifact_id: String,
+    pub replacement_report_digest: String,
+    pub authorization_version: i64,
+    pub task_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub review_policy_revision: Option<i64>,
+    pub review_policy_digest: Option<String>,
+    pub repository_set_revision: i64,
+    pub repo_id: String,
+    pub superseded_human_finding_ids_json: String,
+    pub superseded_human_finding_digests_json: String,
+    pub superseded_correct_finding_ids_json: String,
+    pub superseded_correct_finding_digests_json: String,
+    pub replacement_human_finding_ids_json: String,
+    pub replacement_human_finding_digests_json: String,
+    pub replacement_correct_finding_ids_json: String,
+    pub replacement_correct_finding_digests_json: String,
+    pub superseded_options_json: String,
+    pub replacement_options_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeHumanDecisionSupersessionWrite {
+    pub decision: HumanDecisionRequest,
+    pub receipt: RangeHumanDecisionSupersession,
+    pub event: Option<DomainEvent>,
+}
+
 // ---------------------------------------------------------------------------
 // V173 (coordinator-verification-and-pr-loop, Phase 2): PR feedback policy,
 // external feedback ledger and triage, PR external actions.

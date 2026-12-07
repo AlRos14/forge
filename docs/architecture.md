@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190), and exact range-correction continuation and recovery (V191–V193). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
+This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190), exact range-correction continuation and recovery (V191–V195), and explicit unanswered review-question supersession (V196). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
 
 > The Orchestrator owns work boundaries. The harness owns cognition.
 

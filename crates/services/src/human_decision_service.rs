@@ -270,6 +270,24 @@ fn resume_idempotency_key(decision_id: &str, authorization_version: i64) -> Stri
     format!("human-decision-resume:{decision_id}:{authorization_version}")
 }
 
+fn binding_human_finding_ids(
+    decision: &HumanDecisionRequest,
+) -> Option<std::collections::BTreeSet<String>> {
+    let binding: serde_json::Value = serde_json::from_str(&decision.resume_binding_json).ok()?;
+    let values = binding
+        .get("source_subject")?
+        .get("human_finding_ids")?
+        .as_array()?;
+    let mut ids = std::collections::BTreeSet::new();
+    for value in values {
+        let id = value.as_str()?.to_owned();
+        if !ids.insert(id) {
+            return None;
+        }
+    }
+    Some(ids)
+}
+
 #[derive(Clone)]
 pub struct HumanDecisionService {
     db: Arc<SqliteDb>,
@@ -587,6 +605,153 @@ impl HumanDecisionService {
             self.domain_events.publish_committed(event);
         }
         Ok(write.decision)
+    }
+
+    async fn range_human_finding_digests(
+        &self,
+        decision: &HumanDecisionRequest,
+        finding_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>> {
+        let mut digests = std::collections::BTreeMap::new();
+        for finding_id in finding_ids {
+            let digest: Option<String> = sqlx::query_scalar(
+                "SELECT digest FROM review_finding WHERE id = ? AND task_id = ?",
+            )
+            .bind(finding_id)
+            .bind(&decision.task_id)
+            .fetch_optional(self.db.pool())
+            .await?;
+            let Some(digest) = digest else {
+                return Ok(None);
+            };
+            digests.insert(finding_id.clone(), digest);
+        }
+        Ok(Some(digests))
+    }
+
+    /// Deterministically replace redundant open range questions with the exact
+    /// current applicable open question. This is a system reconciliation: it
+    /// never answers, resumes, corrects, or consumes a turn. The DB writer
+    /// revalidates every immutable finding ID/digest and current authority fact
+    /// inside `BEGIN IMMEDIATE`; a changed or ambiguous candidate stays distinct.
+    pub async fn reconcile_redundant_range_human_decisions(
+        &self,
+        task_id: &str,
+        limit: i64,
+    ) -> Result<usize> {
+        let decision_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT decision.id
+             FROM human_decision_request decision
+             JOIN task_coordination_request request
+               ON request.id = decision.source_id
+              AND request.task_id = decision.task_id
+             WHERE decision.task_id = ? AND decision.state = 'open'
+               AND decision.source_kind = 'coordination_request'
+               AND request.kind = 'review_findings' AND request.state = 'triaged'
+             ORDER BY decision.created_at DESC, decision.id DESC
+             LIMIT ?",
+        )
+        .bind(task_id)
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut decisions = Vec::with_capacity(decision_ids.len());
+        for decision_id in decision_ids {
+            if let Some(decision) =
+                HumanDecisionRepo::get_human_decision_request(&*self.db, &decision_id).await?
+            {
+                if decision.state == HumanDecisionState::Open {
+                    decisions.push(decision);
+                }
+            }
+        }
+
+        let mut superseded = 0;
+        for index in 0..decisions.len() {
+            let old = &decisions[index];
+            let Some(old_human_ids) = binding_human_finding_ids(old) else {
+                continue;
+            };
+            if old_human_ids.is_empty() {
+                continue;
+            }
+            let Some(old_digests) = self
+                .range_human_finding_digests(old, &old_human_ids)
+                .await?
+            else {
+                continue;
+            };
+            for replacement in &decisions[..index] {
+                if replacement.authorization_version != old.authorization_version {
+                    continue;
+                }
+                let Some(replacement_human_ids) = binding_human_finding_ids(replacement) else {
+                    continue;
+                };
+                if old_human_ids != replacement_human_ids {
+                    continue;
+                }
+                let Some(replacement_digests) = self
+                    .range_human_finding_digests(replacement, &replacement_human_ids)
+                    .await?
+                else {
+                    continue;
+                };
+                if old_digests != replacement_digests {
+                    continue;
+                }
+                let receipt_id = new_uuid_v4();
+                let now = now_rfc3339();
+                let event = self.event(
+                    EVENT_HUMAN_DECISION_CLOSED,
+                    &old.id,
+                    "system",
+                    None,
+                    &old.task_id,
+                    json!({
+                        "task_id": old.task_id,
+                        "decision_id": old.id,
+                        "state": HumanDecisionState::Superseded.to_string(),
+                        "reason": "redundant range Human question is replaced by the exact current applicable question",
+                        "supersession_id": receipt_id,
+                        "replacement_decision_id": replacement.id,
+                        "replacement_request_id": replacement.source_id,
+                        "authorization_version": old.authorization_version,
+                    }),
+                    &now,
+                );
+                let write = HumanDecisionRepo::supersede_redundant_range_human_decision(
+                    &*self.db,
+                    db::SupersedeRangeHumanDecision {
+                        superseded_decision_id: old.id.clone(),
+                        expected_version: old.version,
+                        replacement_decision_id: replacement.id.clone(),
+                        receipt_id,
+                        superseded_at: now,
+                    },
+                    Some(event),
+                )
+                .await;
+                match write {
+                    Ok(write) => {
+                        if let Some(event) = write.event.as_ref() {
+                            self.domain_events.publish_committed(event);
+                        }
+                        superseded += 1;
+                        break;
+                    }
+                    Err(
+                        db::DbError::VersionConflict
+                        | db::DbError::NotFound
+                        | db::DbError::InvalidTransition
+                        | db::DbError::IdempotencyConflict
+                        | db::DbError::Check(_),
+                    ) => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        Ok(superseded)
     }
 
     /// Exact resume hook (idempotent; safe for the reconcile scanner). Creates

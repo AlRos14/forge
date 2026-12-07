@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { toast } from 'sonner'
 import {
   useAnswerHumanDecision,
+  useTaskCoordinationQuery,
   useTaskCoordinationRequestQuery,
   useTaskHumanDecisionsQuery,
   useTaskReviewFindingsQuery,
@@ -17,6 +18,7 @@ import type {
   ProjectMemberResponse,
   Task,
   TaskCoordinationRequestResponse,
+  TaskReviewTriageResponse,
 } from '@/types/generated'
 import {
   authorityEffectLabels,
@@ -26,6 +28,11 @@ import {
   isDecisionOpen,
 } from './task-verification'
 import { conciseBlockerText } from './task-coordination-status'
+import {
+  exactReviewTriage,
+  ReviewFindingDetails,
+  ReviewTriageDetails,
+} from './review-finding-details'
 
 export type DecisionContinuation = {
   stateLabel: string
@@ -212,9 +219,11 @@ function DecisionEvidence({ decision }: { decision: HumanDecisionResponse }) {
 function ReviewFindingSummary({
   taskId,
   question,
+  triage,
 }: {
   taskId: string
   question: ReviewFindingQuestion
+  triage: TaskReviewTriageResponse | null
 }) {
   const findingQuery = useTaskReviewFindingsQuery(taskId)
   const matched = (findingQuery.data?.items ?? []).filter(
@@ -224,20 +233,25 @@ function ReviewFindingSummary({
 
   if (findingQuery.isLoading) {
     return (
-      <p role="status" className="text-sm text-muted-foreground">
-        Loading finding details…
-      </p>
+      <div className="min-w-0 space-y-2">
+        {triage ? (
+          <ReviewTriageDetails triage={triage} decisionReportId={question.reportId} />
+        ) : null}
+        <p role="status" className="text-sm text-muted-foreground">
+          Loading finding details…
+        </p>
+      </div>
     )
   }
 
   return (
-    <div className="min-w-0 space-y-1.5">
+    <div className="min-w-0 space-y-2">
+      {triage ? <ReviewTriageDetails triage={triage} decisionReportId={question.reportId} /> : null}
       {matched.length ? (
-        <ul className="space-y-1" aria-label="Review findings">
+        <ul className="space-y-2" aria-label="Review findings">
           {matched.map((finding) => (
-            <li key={finding.id} className="flex min-w-0 flex-wrap items-center gap-1.5 text-sm">
-              <Badge variant="outline">{finding.severity}</Badge>
-              <span className="min-w-0 break-words">{finding.title}</span>
+            <li key={finding.id} className="min-w-0">
+              <ReviewFindingDetails finding={finding} decisionReportId={question.reportId} />
             </li>
           ))}
         </ul>
@@ -328,6 +342,19 @@ export function TaskHumanDecisionCard({
   const selected = decision.options.find((option) => option.id === optionId)
   const chosen = decision.options.find((option) => option.id === decision.answered_option_id)
   const reviewFindingQuestion = parseReviewFindingQuestion(decision)
+  const coordinationQuery = useTaskCoordinationQuery(task.id)
+  const reviewSourceRequest = useTaskCoordinationRequestQuery(
+    task.id,
+    decision.source_kind === 'coordination_request' ? decision.source_id : null,
+  )
+  const reviewFindingTriage =
+    reviewFindingQuestion && reviewSourceRequest.data?.kind === 'review_findings'
+      ? exactReviewTriage(
+          coordinationQuery.data?.review_triage,
+          reviewSourceRequest.data.review_report_artifact_id,
+          reviewSourceRequest.data.execution_id,
+        )
+      : null
   const canSubmit =
     open && Boolean(selected) && canAnswerDecisionOption(selected!.authority_effect, canAuthority)
 
@@ -439,7 +466,11 @@ export function TaskHumanDecisionCard({
                   ? 'The review found issues in this Task. Review the findings, then choose how to handle them.'
                   : 'The findings referenced by this earlier request.'}
               </p>
-              <ReviewFindingSummary taskId={task.id} question={reviewFindingQuestion} />
+              <ReviewFindingSummary
+                taskId={task.id}
+                question={reviewFindingQuestion}
+                triage={reviewFindingTriage}
+              />
             </>
           ) : null}
         </div>

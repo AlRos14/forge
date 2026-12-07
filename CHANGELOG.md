@@ -8,16 +8,6 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
-### Fixed
-
-- Allow exact Human-approved corrections after a local integration advances the
-  reviewed HEAD, while retaining current scope, authority, finding identity and
-  budget checks in additive V195. Automatic triage recovery keeps its stricter
-  HEAD check. Bind appended batches to their exact source request. Known batch guard rejections
-  now fail the request and wake durably instead of indefinitely retrying their
-  completion event and blocking later deliveries. Saved decisions, review
-  barriers, budgets and transient database retry behavior are preserved.
-
 ### Added
 
 - Add `POST /api/v1/tasks/{id}/coordination/plans/{artifact_id}/execute` for an
@@ -74,6 +64,20 @@ source version is 0.9.3.
   missing reviewer configuration before starting a planning turn.
 
 ### Fixed
+
+- Show review-finding evidence, requirements and file locations beside Human
+  choices and in the Task Review section. Preserve exact report provenance for
+  carried-forward findings. Reconcile equivalent unanswered questions from
+  successive reports with durable supersession history and current-authority
+  checks, without fabricating answers or duplicating corrections.
+
+- Allow exact Human-approved corrections after a local integration advances the
+  reviewed HEAD, while retaining current scope, authority, finding identity and
+  budget checks in additive V195. Automatic triage recovery keeps its stricter
+  HEAD check. Bind appended batches to their exact source request. Known batch
+  guard rejections now fail the request and wake durably instead of indefinitely
+  retrying their completion event and blocking later deliveries. Saved decisions, review
+  barriers, budgets and transient database retry behavior are preserved.
 
 - Focus Task Overview on the current situation and explicit Human actions. Keep
   full plans, closed decisions, cancelled work and diagnostics behind disclosures;

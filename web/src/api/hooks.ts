@@ -706,11 +706,36 @@ export function useTaskReviewCheckpointsQuery(taskId: string) {
   })
 }
 
+async function fetchAllTaskReviewFindings(taskId: string): Promise<ListReviewFindingsResponse> {
+  const items: ListReviewFindingsResponse['items'] = []
+  const seenCursors = new Set<string>()
+  let cursor: string | null = null
+
+  do {
+    const params = new URLSearchParams({ limit: '100' })
+    if (cursor) params.set('cursor', cursor)
+    const page = await apiFetch<ListReviewFindingsResponse>(
+      `/tasks/${taskId}/review-findings?${params.toString()}`,
+    )
+    items.push(...page.items)
+    cursor = page.next_cursor
+    if (cursor) {
+      if (seenCursors.has(cursor)) {
+        throw new Error('Review finding pagination cursor repeated before the last page')
+      }
+      seenCursors.add(cursor)
+    }
+  } while (cursor)
+
+  return { items, next_cursor: null }
+}
+
 export function useTaskReviewFindingsQuery(taskId: string) {
   return useQuery({
     queryKey: qk.reviewFindings(taskId),
-    queryFn: () =>
-      apiFetch<ListReviewFindingsResponse>(`/tasks/${taskId}/review-findings?limit=100`),
+    // Follow the server's keyset cursor so an older or carried-forward finding
+    // beyond the first page is never silently omitted from decision details.
+    queryFn: () => fetchAllTaskReviewFindings(taskId),
     enabled: Boolean(taskId),
     refetchInterval: 5_000,
   })

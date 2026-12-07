@@ -50,6 +50,7 @@ import { TaskRepositoryPanel } from '@/components/task-detail/task-repository-pa
 import { TaskReworkPanel } from '@/components/task-detail/task-rework-panel'
 import { WorkUnitHumanReviewPanel } from '@/components/task-detail/work-unit-review-panel'
 import { TaskReviewCoveragePanel } from '@/components/task-detail/task-review-coverage-panel'
+import { TaskReviewFindingsPanel } from '@/components/task-detail/task-review-findings-panel'
 import { ActorIdentity } from '@/features/task-roles/ActorIdentity'
 import { CopyReferenceButton } from '@/components/ui/copy-reference-button'
 import { TaskCoordinationPanel } from '@/components/task-detail/task-coordination-panel'
@@ -1368,6 +1369,7 @@ export function TaskDetailPage({
             taskId={task.id}
             projectPolicy={projectQuery.data?.default_review_policy ?? null}
           />
+          <TaskReviewFindingsPanel taskId={task.id} />
           <div className="rounded-lg border p-4">
             <h2 className="font-semibold">Review Executions</h2>
             <p className="text-xs text-muted-foreground">

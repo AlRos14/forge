@@ -742,6 +742,18 @@ impl TaskCoordinationService {
                     human_finding_ids.len() - listed
                 ));
             }
+            let mut human_finding_digests = serde_json::Map::new();
+            for finding_id in &human_finding_ids {
+                let finding = ReviewLedgerRepo::get_review_finding(&*self.db, finding_id)
+                    .await?
+                    .filter(|finding| {
+                        finding.task_id == request.task_id && finding.repo_id == report.repo_id
+                    })
+                    .ok_or_else(|| {
+                        invalid_plan("Human-routed range finding is missing from the exact report")
+                    })?;
+                human_finding_digests.insert(finding_id.clone(), serde_json::json!(finding.digest));
+            }
             let ask = crate::coordinator_outputs::AskHumanOutput {
                 question,
                 options: vec![
@@ -786,6 +798,7 @@ impl TaskCoordinationService {
                                 "review_report_artifact_id": report_id,
                                 "report_digest": report_digest,
                                 "human_finding_ids": human_finding_ids,
+                                "human_finding_digests": human_finding_digests,
                                 "held_human_finding_ids": held_human_ids.iter().cloned().collect::<Vec<_>>(),
                                 "correct_finding_ids": correct_finding_ids,
                             }),
@@ -831,6 +844,16 @@ impl TaskCoordinationService {
         }) {
             self.apply_propose_replan(request, execution, output)
                 .await?;
+        }
+        if let Err(error) = human_decisions
+            .reconcile_redundant_range_human_decisions(&request.task_id, 100)
+            .await
+        {
+            tracing::warn!(
+                task_id = request.task_id,
+                %error,
+                "redundant range Human question reconciliation remains pending"
+            );
         }
         Ok(())
     }

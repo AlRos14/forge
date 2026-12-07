@@ -626,6 +626,14 @@ Validation definitions are immutable Project catalog versions. A check request m
 | `GET /tasks/{id}/human-decisions/{decision_id}` | Read one exact Task decision. |
 | `POST /tasks/{id}/human-decisions/{decision_id}/answer` | Answer one stored option with expected_version, option_id, optional note, and idempotency_key. The authenticated Human is the answerer. Options with authority_effect=scope or authority require Project owner/admin authority. |
 
+Equivalent unanswered commit-range review questions can be closed as `superseded`
+by deterministic reconciliation. The original question, report binding, options
+and any existing correction work are preserved. An immutable V196 receipt and
+`task.human_decision_closed` event name the exact replacement decision/request;
+the event includes `supersession_id`, `replacement_decision_id`,
+`replacement_request_id` and `authorization_version`. This is not a Human answer,
+a waiver or a preparation turn. Changed scope/options/findings remain distinct.
+
 ValidationRunResponse includes `repo_id` resolved from the exact Workspace, `run_origin` (legacy_command|coordinator_request|after_integration|baseline), `definition_digest`, `catalog_check_id`, and `check_request_id`. A requested catalog check binds `(repo_id, check_key)` to that repository's exact Workspace, commit, and snapshot. Coordination request responses include exact nullable source_subject_kind/id/digest and resumes_request_id fields.
 
 A terminal run in failed, error, or stale state, or a baseline comparison in regression or inconclusive state, can create an exact validation_findings coordinator request. The coordinator may choose correct, recheck, or human. A recheck stays on the pinned check and subject. Passing checks and non-regression comparisons do not wake the coordinator. Answering a resumable decision creates at most one resume request for its original authorization; Project Copilot never answers Human decisions. Its `task.coordination_requested` event addresses the `task_coordination_request` entity, so normal coordinator admission can dispatch it. Recovery appends one canonical event for an exact pending resume whose historical event incorrectly addressed `human_decision_request`; the original event, saved answer, request, authorization and turn count are preserved. Paused, cancelled, revoked and stale coordination is not resumed by this repair, and normal admission checks remain authoritative.

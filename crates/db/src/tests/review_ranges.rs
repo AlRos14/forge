@@ -17,8 +17,8 @@ use crate::{
     CollaborationRepo, CreateAgent, CreateArtifact, CreateDecision, CreateDomainEvent,
     CreateExecution, CreateProposal, CreateReviewCorrectionBatch, CreateRoleMembership, CreateTask,
     CreateWorkUnit, CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome,
-    ExecutionStatus, IngestRangeReport, PageRequest, ProjectRepo, ProposalTarget,
-    ProposalTargetKind, ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint,
+    ExecutionStatus, HumanDecisionRepo, IngestRangeReport, PageRequest, ProjectRepo,
+    ProposalTarget, ProposalTargetKind, ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint,
     ReviewCheckpointReason, ReviewCheckpointRepo, ReviewCheckpointState,
     ReviewCorrectionBatchSource, ReviewCorrectionLink, ReviewFinding, ReviewFindingFilter,
     ReviewFindingLocation, ReviewFindingResolution, ReviewFindingSeverity, ReviewHumanDecision,
@@ -2346,6 +2346,7 @@ async fn review_range_corrections_are_budgeted_idempotent_and_torn_down_with_pro
         "review_finding_location",
         "review_correction_link",
         "review_rework_round",
+        "range_human_decision_supersession",
         "work_unit_review_range",
         "review_range_contributor",
     ] {
@@ -3257,4 +3258,1138 @@ async fn coverage_missing(w: &World, evaluation_id: &str) -> bool {
     .await
     .expect("coverage view");
     rows > 0
+}
+
+async fn supersession_authority(w: &World) {
+    let now = now_rfc3339();
+    ensure_task_role(&w.db, &w.task, "coordinator").await;
+    let coordinator_role: String =
+        sqlx::query_scalar("SELECT id FROM task_role WHERE task_id = ? AND role = 'coordinator'")
+            .bind(&w.task)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("coordinator role");
+    ok(
+        w.db.pool(),
+        "UPDATE task_role_capability_configuration SET configuration_json = ?
+         WHERE task_role_id = ?",
+        &[
+            r#"{"schema_version":1,"display_label":null,"capabilities":["orchestration"],"rework":null}"#,
+            &coordinator_role,
+        ],
+    )
+    .await;
+    RoleMembershipRepo::add(
+        &w.db,
+        CreateRoleMembership {
+            id: new_uuid_v4(),
+            task_role_id: coordinator_role.clone(),
+            actor_kind: ActorKind::Agent,
+            actor_id: w.producer.clone(),
+            status: RoleMembershipStatus::Active,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("coordinator membership");
+    let envelope = serde_json::json!({
+        "schema_version": 2,
+        "orchestrator_reviews_findings": 1,
+        "allow_repository_write": true,
+    });
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination SET mode = 'prepare_and_execute',
+            coordinator_task_role_id = ?, coordinator_actor_kind = 'agent',
+            coordinator_actor_id = ?, authorization_version = 1, team_digest = ?,
+            envelope_json = ?, envelope_digest = ?, requested_by = ?,
+            revoked_at = NULL, team_stale = 0 WHERE task_id = ?",
+        &[
+            &coordinator_role,
+            &w.producer,
+            &digest('t'),
+            &envelope.to_string(),
+            &digest('e'),
+            &w.owner,
+            &w.task,
+        ],
+    )
+    .await;
+    TaskLifecycleRepo::transition_task_dispatch(
+        &w.db,
+        TransitionTaskDispatch {
+            task_id: w.task.clone(),
+            operation: TaskDispatchOperation::Launch,
+            state: TaskDispatchState::Running,
+            expected_intent_version: 1,
+            requested_by_kind: "human".to_owned(),
+            requested_by_id: Some(w.owner.clone()),
+            reason: Some("V196 supersession fixture".to_owned()),
+            idempotency_key: format!("v196-launch-{}", w.task),
+            request_digest: digest('l'),
+            receipt_id: new_uuid_v4(),
+            created_at: now,
+        },
+    )
+    .await
+    .expect("Task dispatch runs");
+}
+
+async fn insert_open_range_question(
+    w: &World,
+    report: &Reported,
+    request_id: &str,
+    decision_id: &str,
+    human_finding_ids: &[&str],
+    correct_finding_ids: &[&str],
+    created_at: &str,
+) {
+    let now = now_rfc3339();
+    let (report_digest, report_execution_id): (String, String) = sqlx::query_as(
+        "SELECT report_digest, execution_id FROM review_range_report
+         WHERE report_artifact_id = ? AND task_id = ?",
+    )
+    .bind(&report.report_artifact)
+    .bind(&w.task)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("report source reads");
+    let raised_by_execution_id: String = sqlx::query_scalar(
+        "SELECT id FROM execution
+         WHERE task_id = ? AND actor_kind = 'agent' AND actor_id = ?
+         ORDER BY created_at, id LIMIT 1",
+    )
+    .bind(&w.task)
+    .bind(&w.producer)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("coordinator execution reads");
+    let task_version: i64 = sqlx::query_scalar("SELECT version FROM task WHERE id = ?")
+        .bind(&w.task)
+        .fetch_one(w.db.pool())
+        .await
+        .expect("Task version");
+    let brief = serde_json::json!({
+        "context": {
+            "authorization_version": 1,
+            "task_version": task_version,
+            "team_digest": digest('t'),
+            "envelope_digest": digest('e'),
+            "review_report_artifact_id": report.report_artifact,
+            "review_report_digest": report_digest,
+        }
+    })
+    .to_string();
+    ok(
+        w.db.pool(),
+        "INSERT INTO task_coordination_request (
+            id, task_id, authorization_version, mode, brief_json, objective_digest,
+            request_digest, idempotency_key, state, execution_id, version, created_at,
+            updated_at, completed_at, kind, review_report_artifact_id,
+            review_report_digest, review_producer_execution_id
+         ) VALUES (?, ?, 1, 'prepare_and_execute', ?, ?, ?, ?, 'triaged', ?, 2, ?, ?, ?,
+                   'review_findings', ?, ?, ?)",
+        &[
+            request_id,
+            &w.task,
+            &brief,
+            &digest('o'),
+            &digest('r'),
+            &format!("v196-request-{request_id}"),
+            &raised_by_execution_id,
+            &now,
+            &now,
+            &now,
+            &report.report_artifact,
+            &report_digest,
+            &report_execution_id,
+        ],
+    )
+    .await;
+    let mut human_finding_digests = serde_json::Map::new();
+    for finding_id in human_finding_ids {
+        let digest: String = sqlx::query_scalar(
+            "SELECT digest FROM review_finding
+             WHERE id = ? AND task_id = ? AND repo_id = ?",
+        )
+        .bind(finding_id)
+        .bind(&w.task)
+        .bind(&w.repo)
+        .fetch_one(w.db.pool())
+        .await
+        .expect("Human finding digest reads");
+        human_finding_digests.insert((*finding_id).to_owned(), serde_json::json!(digest));
+    }
+    let mut correct_finding_digests = serde_json::Map::new();
+    for finding_id in correct_finding_ids {
+        let digest: String = sqlx::query_scalar(
+            "SELECT digest FROM review_finding
+             WHERE id = ? AND task_id = ? AND repo_id = ?",
+        )
+        .bind(finding_id)
+        .bind(&w.task)
+        .bind(&w.repo)
+        .fetch_one(w.db.pool())
+        .await
+        .expect("correct finding digest reads");
+        correct_finding_digests.insert((*finding_id).to_owned(), serde_json::json!(digest));
+    }
+    let binding = serde_json::json!({
+        "request_id": request_id,
+        "request_kind": "review_findings",
+        "authorization_version": 1,
+        "source_subject": {
+            "kind": "commit_range",
+            "review_report_artifact_id": report.report_artifact,
+            "report_digest": report_digest,
+            "human_finding_ids": human_finding_ids,
+            "human_finding_digests": human_finding_digests,
+            "correct_finding_ids": correct_finding_ids,
+            "correct_finding_digests": correct_finding_digests,
+        }
+    })
+    .to_string();
+    ok(
+        w.db.pool(),
+        "INSERT INTO human_decision_request (
+            id, task_id, source_kind, source_id, raised_by_execution_id,
+            authorization_version, question, options_json, recommended_option_id,
+            recommendation_rationale, evidence_links_json, max_authority_effect,
+            state, resume_binding_json, version, created_at, updated_at
+         ) VALUES (?, ?, 'coordination_request', ?, ?, 1, 'Choose how to handle the range findings',
+                   ?, NULL, NULL, '[]', 'none', 'open', ?, 1, ?, ?)",
+        &[
+            decision_id,
+            &w.task,
+            request_id,
+            &raised_by_execution_id,
+            V195_DECISION_OPTIONS,
+            &binding,
+            created_at,
+            created_at,
+        ],
+    )
+    .await;
+}
+
+async fn supersession_reports(w: &World) -> (Activated, Reported, Reported, Reported) {
+    supersession_authority(w).await;
+    let active = activated(w).await;
+    let first = reported(w, &active).await;
+    let second_integration = integrate(w, &active.producer_execution, "head2-sha").await;
+    ok(
+        w.db.pool(),
+        "UPDATE work_unit_repository_integration
+         SET started_at = '9998-01-01T00:00:00.000Z' WHERE id = ?",
+        &[&second_integration],
+    )
+    .await;
+    let second_checkpoint = ReviewCheckpointRepo::upsert_queued_review_checkpoint(
+        &w.db,
+        queued(w, "head2-sha", ReviewCheckpointReason::Baseline),
+    )
+    .await
+    .expect("second queued checkpoint");
+    let second_input = activation(w, &second_checkpoint, &second_integration, &[]).await;
+    let second_range = second_input.range.clone();
+    let second_review_unit = second_input.work_unit.id.clone();
+    let second_checkpoint = ReviewCheckpointRepo::activate_review_checkpoint(&w.db, second_input)
+        .await
+        .expect("second activation");
+    let second = reported(
+        w,
+        &Activated {
+            checkpoint: second_checkpoint,
+            range: second_range,
+            review_unit: second_review_unit,
+            producer_execution: active.producer_execution.clone(),
+            integration: second_integration,
+        },
+    )
+    .await;
+
+    let third_integration = integrate(w, &active.producer_execution, "head3-sha").await;
+    ok(
+        w.db.pool(),
+        "UPDATE work_unit_repository_integration
+         SET started_at = '9999-01-01T00:00:00.000Z' WHERE id = ?",
+        &[&third_integration],
+    )
+    .await;
+    let third_checkpoint = ReviewCheckpointRepo::upsert_queued_review_checkpoint(
+        &w.db,
+        queued(w, "head3-sha", ReviewCheckpointReason::Baseline),
+    )
+    .await
+    .expect("third queued checkpoint");
+    let third_input = activation(w, &third_checkpoint, &third_integration, &[]).await;
+    let third_range = third_input.range.clone();
+    let third_review_unit = third_input.work_unit.id.clone();
+    let third_checkpoint = ReviewCheckpointRepo::activate_review_checkpoint(&w.db, third_input)
+        .await
+        .expect("third activation");
+    let third = reported(
+        w,
+        &Activated {
+            checkpoint: third_checkpoint,
+            range: third_range,
+            review_unit: third_review_unit,
+            producer_execution: active.producer_execution.clone(),
+            integration: third_integration,
+        },
+    )
+    .await;
+    (active, first, second, third)
+}
+
+#[tokio::test]
+async fn successive_equivalent_range_questions_keep_one_current_and_record_history() {
+    let w = world().await;
+    let (active, first, second, third) = supersession_reports(&w).await;
+    for table in ["task_coordination_request", "human_decision_request"] {
+        drop_triggers(w.db.pool(), table, &[]).await;
+    }
+    let old_request = new_uuid_v4();
+    let middle_request = new_uuid_v4();
+    let current_request = new_uuid_v4();
+    let old_decision = new_uuid_v4();
+    let middle_decision = new_uuid_v4();
+    let current_decision = new_uuid_v4();
+
+    let mut correction_unit = activation(&w, &active.checkpoint, &active.integration, &[])
+        .await
+        .work_unit;
+    correction_unit.id = new_uuid_v4();
+    correction_unit.role = "implementer".to_owned();
+    correction_unit.requires_integration = true;
+    let correction_id = correction_unit.id.clone();
+    ReviewLedgerRepo::apply_review_corrections(
+        &w.db,
+        ApplyReviewCorrections {
+            round: ReviewReworkRound {
+                report_artifact_id: first.report_artifact.clone(),
+                task_id: w.task.clone(),
+                round: 1,
+                request_id: None,
+                created_by: ActorRef::Human(w.owner.clone()),
+                idempotency_key: "v196-old-correct".to_owned(),
+                created_at: now_rfc3339(),
+            },
+            work_units: vec![correction_unit],
+            dependencies: Vec::new(),
+            links: vec![ReviewCorrectionLink {
+                correction_work_unit_id: correction_id.clone(),
+                finding_id: first.p1.id.clone(),
+                task_id: w.task.clone(),
+                repo_id: w.repo.clone(),
+                report_artifact_id: first.report_artifact.clone(),
+                base_commit: "head-sha".to_owned(),
+                created_at: now_rfc3339(),
+            }],
+            max_rework_rounds: 1,
+            events: Vec::new(),
+        },
+    )
+    .await
+    .expect("older correct work persists");
+
+    insert_open_range_question(
+        &w,
+        &first,
+        &old_request,
+        &old_decision,
+        &[&first.p0.id],
+        &[&first.p1.id],
+        "2026-01-01T00:00:00.000Z",
+    )
+    .await;
+    insert_open_range_question(
+        &w,
+        &second,
+        &middle_request,
+        &middle_decision,
+        &[&first.p0.id],
+        &[],
+        "2026-01-02T00:00:00.000Z",
+    )
+    .await;
+    insert_open_range_question(
+        &w,
+        &third,
+        &current_request,
+        &current_decision,
+        &[&first.p0.id],
+        &[],
+        "2026-01-03T00:00:00.000Z",
+    )
+    .await;
+
+    let direct_receipt_id = new_uuid_v4();
+    let direct = sqlx::query(
+        "INSERT INTO range_human_decision_supersession (
+            id, task_id, superseded_decision_id, superseded_decision_version,
+            superseded_request_id, superseded_report_artifact_id, superseded_report_digest,
+            replacement_decision_id, replacement_request_id, replacement_report_artifact_id,
+            replacement_report_digest, authorization_version, task_version, team_digest,
+            envelope_digest, review_policy_revision, review_policy_digest,
+            repository_set_revision, repo_id,
+            superseded_human_finding_ids_json, superseded_human_finding_digests_json,
+            superseded_correct_finding_ids_json, superseded_correct_finding_digests_json,
+            replacement_human_finding_ids_json, replacement_human_finding_digests_json,
+            replacement_correct_finding_ids_json, replacement_correct_finding_digests_json,
+            superseded_options_json, replacement_options_json, created_at)
+         SELECT ?, old.task_id, old.id, old.version,
+                old.source_id, oldreq.review_report_artifact_id, oldreq.review_report_digest,
+                replacement.id, replacement.source_id, newreq.review_report_artifact_id,
+                newreq.review_report_digest, old.authorization_version, task.version,
+                scope.team_digest, scope.envelope_digest, scope.review_policy_revision,
+                scope.review_policy_digest, oldrange.repository_set_revision, oldreport.repo_id,
+                ?, ?, ?, ?, ?, ?, ?, ?, old.options_json, replacement.options_json, ?
+         FROM human_decision_request old
+         JOIN human_decision_request replacement
+           ON replacement.id = ? AND replacement.task_id = old.task_id
+         JOIN task_coordination_request oldreq
+           ON oldreq.id = old.source_id AND oldreq.task_id = old.task_id
+         JOIN task_coordination_request newreq
+           ON newreq.id = replacement.source_id AND newreq.task_id = old.task_id
+         JOIN review_range_report oldreport
+           ON oldreport.report_artifact_id = oldreq.review_report_artifact_id
+          AND oldreport.task_id = old.task_id
+         JOIN review_range oldrange
+           ON oldrange.id = oldreport.range_id AND oldrange.task_id = old.task_id
+         JOIN task task ON task.id = old.task_id
+         JOIN review_finding_hold_current_scope scope ON scope.task_id = old.task_id
+         WHERE old.id = ?",
+    )
+    .bind(&direct_receipt_id)
+    .bind(serde_json::to_string(&vec![first.p0.id.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![digest('z')]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p1.id.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p1.digest.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p0.id.clone(), first.p1.id.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p0.digest.clone(), first.p1.digest.clone()]).unwrap())
+    .bind("[]")
+    .bind("[]")
+    .bind(now_rfc3339())
+    .bind(&current_decision)
+    .bind(&old_decision)
+    .execute(w.db.pool())
+    .await;
+    assert!(
+        direct.is_err(),
+        "the V196 guard rejects an alternate writer's malformed receipt"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM range_human_decision_supersession WHERE id = ?"
+        )
+        .bind(&direct_receipt_id)
+        .fetch_one(w.db.pool())
+        .await
+        .expect("direct receipt count reads"),
+        0
+    );
+
+    let reject = |superseded: &str, replacement: &str| crate::SupersedeRangeHumanDecision {
+        superseded_decision_id: superseded.to_owned(),
+        expected_version: 1,
+        replacement_decision_id: replacement.to_owned(),
+        receipt_id: new_uuid_v4(),
+        superseded_at: now_rfc3339(),
+    };
+    let current_options: String =
+        sqlx::query_scalar("SELECT options_json FROM human_decision_request WHERE id = ?")
+            .bind(&current_decision)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("current options read");
+    let mut changed_options: serde_json::Value =
+        serde_json::from_str(&current_options).expect("options JSON");
+    changed_options[0]["authority_effect"] = serde_json::json!("scope");
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET options_json = ? WHERE id = ?",
+        &[&changed_options.to_string(), &current_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "changed option authority stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET options_json = ? WHERE id = ?",
+        &[&current_options, &current_decision],
+    )
+    .await;
+
+    let mut changed_consequence: serde_json::Value =
+        serde_json::from_str(&current_options).expect("options JSON");
+    changed_consequence[0]["consequence"] = serde_json::json!("changed consequence text");
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET options_json = ? WHERE id = ?",
+        &[&changed_consequence.to_string(), &current_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "changed option consequence stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET options_json = ? WHERE id = ?",
+        &[&current_options, &current_decision],
+    )
+    .await;
+
+    let current_binding: String =
+        sqlx::query_scalar("SELECT resume_binding_json FROM human_decision_request WHERE id = ?")
+            .bind(&current_decision)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("current binding reads");
+    let mut subset_binding: serde_json::Value =
+        serde_json::from_str(&current_binding).expect("binding JSON");
+    subset_binding["source_subject"]["human_finding_ids"] = serde_json::json!([]);
+    subset_binding["source_subject"]["human_finding_digests"] = serde_json::json!({});
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET resume_binding_json = ? WHERE id = ?",
+        &[&subset_binding.to_string(), &current_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a replacement that does not cover the old Human set stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET resume_binding_json = ? WHERE id = ?",
+        &[&current_binding, &current_decision],
+    )
+    .await;
+
+    let mut expanded_binding: serde_json::Value =
+        serde_json::from_str(&current_binding).expect("binding JSON");
+    expanded_binding["source_subject"]["human_finding_ids"] =
+        serde_json::json!([first.p0.id.clone(), first.p1.id.clone()]);
+    let mut expanded_digests = serde_json::Map::new();
+    expanded_digests.insert(
+        first.p0.id.clone(),
+        serde_json::json!(first.p0.digest.clone()),
+    );
+    expanded_digests.insert(
+        first.p1.id.clone(),
+        serde_json::json!(first.p1.digest.clone()),
+    );
+    expanded_binding["source_subject"]["human_finding_digests"] =
+        serde_json::Value::Object(expanded_digests);
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET resume_binding_json = ? WHERE id = ?",
+        &[&expanded_binding.to_string(), &current_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "an expanded Human finding set stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET resume_binding_json = ? WHERE id = ?",
+        &[&current_binding, &current_decision],
+    )
+    .await;
+
+    let old_binding: String =
+        sqlx::query_scalar("SELECT resume_binding_json FROM human_decision_request WHERE id = ?")
+            .bind(&old_decision)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("old binding reads");
+    let mut partial_binding: serde_json::Value =
+        serde_json::from_str(&old_binding).expect("binding JSON");
+    partial_binding["source_subject"]["human_finding_ids"] =
+        serde_json::json!([first.p0.id.clone(), first.p1.id.clone()]);
+    let mut partial_digests = serde_json::Map::new();
+    partial_digests.insert(
+        first.p0.id.clone(),
+        serde_json::json!(first.p0.digest.clone()),
+    );
+    partial_digests.insert(
+        first.p1.id.clone(),
+        serde_json::json!(first.p1.digest.clone()),
+    );
+    partial_binding["source_subject"]["human_finding_digests"] =
+        serde_json::Value::Object(partial_digests);
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET resume_binding_json = ? WHERE id = ?",
+        &[&partial_binding.to_string(), &old_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a partially overlapping Human finding set stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET resume_binding_json = ? WHERE id = ?",
+        &[&old_binding, &old_decision],
+    )
+    .await;
+
+    let mut changed_digest_binding: serde_json::Value =
+        serde_json::from_str(&current_binding).expect("binding JSON");
+    changed_digest_binding["source_subject"]["human_finding_digests"][first.p0.id.as_str()] =
+        serde_json::json!(digest('z'));
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET resume_binding_json = ? WHERE id = ?",
+        &[&changed_digest_binding.to_string(), &current_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a changed Human finding digest stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET resume_binding_json = ? WHERE id = ?",
+        &[&current_binding, &current_decision],
+    )
+    .await;
+
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination SET team_digest = ? WHERE task_id = ?",
+        &[&digest('z'), &w.task],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "changed team authority stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination SET team_digest = ? WHERE task_id = ?",
+        &[&digest('t'), &w.task],
+    )
+    .await;
+
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination SET authorization_version = 2 WHERE task_id = ?",
+        &[&w.task],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "changed authorization stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination SET authorization_version = 1 WHERE task_id = ?",
+        &[&w.task],
+    )
+    .await;
+
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination SET envelope_digest = ? WHERE task_id = ?",
+        &[&digest('z'), &w.task],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "changed envelope authority stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination SET envelope_digest = ? WHERE task_id = ?",
+        &[&digest('e'), &w.task],
+    )
+    .await;
+
+    ok(
+        w.db.pool(),
+        "UPDATE work_unit SET status = 'cancelled', version = version + 1 WHERE id = ?",
+        &[&correction_id],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a canceled correction WorkUnit is not proof that older correct work is handled"
+    );
+    // Restore only the isolated fixture for the remaining rejection cases.
+    // Production terminal WorkUnits remain immutable.
+    let terminal_guard: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='work_unit_terminal_guard_update'",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("terminal guard exists");
+    ok(
+        w.db.pool(),
+        "DROP TRIGGER work_unit_terminal_guard_update",
+        &[],
+    )
+    .await;
+    ok(
+        w.db.pool(),
+        "UPDATE work_unit SET status = 'open', version = version + 1 WHERE id = ?",
+        &[&correction_id],
+    )
+    .await;
+    sqlx::raw_sql(&terminal_guard)
+        .execute(w.db.pool())
+        .await
+        .expect("terminal guard is restored");
+
+    drop_triggers(w.db.pool(), "task_repository_set_revision_repo", &[]).await;
+    ok(
+        w.db.pool(),
+        "UPDATE task_repository_set_revision_repo SET role = 'context', position = 1
+         WHERE task_id = ? AND revision = 1 AND repo_id = ?",
+        &[&w.task, &w.repo],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a changed repository role stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE task_repository_set_revision_repo SET role = 'primary', position = 0
+         WHERE task_id = ? AND revision = 1 AND repo_id = ?",
+        &[&w.task, &w.repo],
+    )
+    .await;
+
+    ReviewPolicyRepo::write_task_review_policy(&w.db, policy_write(&w, Some(1), 'b'))
+        .await
+        .expect("changed policy writes");
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a changed review policy stays distinct"
+    );
+    drop_triggers(w.db.pool(), "task_review_policy_revision", &[]).await;
+    ok(
+        w.db.pool(),
+        "DELETE FROM task_review_policy_revision WHERE task_id = ? AND revision = 2",
+        &[&w.task],
+    )
+    .await;
+    ok(
+        w.db.pool(),
+        "UPDATE task_review_policy_revision
+         SET state = 'current', superseded_at = NULL
+         WHERE task_id = ? AND revision = 1",
+        &[&w.task],
+    )
+    .await;
+
+    let current_brief: String =
+        sqlx::query_scalar("SELECT brief_json FROM task_coordination_request WHERE id = ?")
+            .bind(&current_request)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("current brief reads");
+    let mut changed_scope: serde_json::Value =
+        serde_json::from_str(&current_brief).expect("brief JSON");
+    changed_scope["context"]["task_version"] = serde_json::json!(999);
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination_request SET brief_json = ? WHERE id = ?",
+        &[&changed_scope.to_string(), &current_request],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a changed frozen scope stays distinct"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE task_coordination_request SET brief_json = ? WHERE id = ?",
+        &[&current_brief, &current_request],
+    )
+    .await;
+
+    let now = now_rfc3339();
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request
+         SET state = 'answered', answered_by_user_id = ?, answered_option_id = 'keep_open',
+             answered_at = ? WHERE id = ?",
+        &[&w.owner, &now, &old_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "an answered decision is never superseded"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request
+         SET state = 'open', answered_by_user_id = NULL, answered_option_id = NULL,
+             answered_at = NULL WHERE id = ?",
+        &[&old_decision],
+    )
+    .await;
+
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request
+         SET state = 'answered', answered_by_user_id = ?, answered_option_id = 'keep_open',
+             answered_at = ? WHERE id = ?",
+        &[&w.owner, &now, &current_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a concurrently answered replacement is not supersession proof"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request
+         SET state = 'open', answered_by_user_id = NULL, answered_option_id = NULL,
+             answered_at = NULL WHERE id = ?",
+        &[&current_decision],
+    )
+    .await;
+
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET version = 2 WHERE id = ?",
+        &[&old_decision],
+    )
+    .await;
+    assert!(
+        HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            reject(&old_decision, &current_decision),
+            None,
+        )
+        .await
+        .is_err(),
+        "a stale expected decision version is rejected"
+    );
+    ok(
+        w.db.pool(),
+        "UPDATE human_decision_request SET version = 1 WHERE id = ?",
+        &[&old_decision],
+    )
+    .await;
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM range_human_decision_supersession"
+        )
+        .await,
+        0,
+        "every rejected candidate writes no receipt"
+    );
+
+    let malformed_receipt_id = new_uuid_v4();
+    let malformed = sqlx::query(
+        "INSERT INTO range_human_decision_supersession (
+            id, task_id, superseded_decision_id, superseded_decision_version,
+            superseded_request_id, superseded_report_artifact_id,
+            superseded_report_digest, replacement_decision_id,
+            replacement_request_id, replacement_report_artifact_id,
+            replacement_report_digest, authorization_version, task_version,
+            team_digest, envelope_digest, review_policy_revision,
+            review_policy_digest, repository_set_revision, repo_id,
+            superseded_human_finding_ids_json,
+            superseded_human_finding_digests_json,
+            superseded_correct_finding_ids_json,
+            superseded_correct_finding_digests_json,
+            replacement_human_finding_ids_json,
+            replacement_human_finding_digests_json,
+            replacement_correct_finding_ids_json,
+            replacement_correct_finding_digests_json,
+            superseded_options_json, replacement_options_json, created_at
+         )
+         SELECT ?, old.task_id, old.id, old.version, old.source_id,
+                oldreq.review_report_artifact_id, oldreq.review_report_digest,
+                replacement.id, replacement.source_id,
+                newreq.review_report_artifact_id, newreq.review_report_digest,
+                old.authorization_version, task.version, scope.team_digest,
+                scope.envelope_digest, scope.review_policy_revision,
+                scope.review_policy_digest, oldrange.repository_set_revision,
+                oldreport.repo_id, ?, ?, ?, ?, ?, ?, ?, ?, old.options_json,
+                replacement.options_json, ?
+         FROM human_decision_request old
+         JOIN human_decision_request replacement
+           ON replacement.id = ? AND replacement.task_id = old.task_id
+         JOIN task_coordination_request oldreq
+           ON oldreq.id = old.source_id AND oldreq.task_id = old.task_id
+         JOIN task_coordination_request newreq
+           ON newreq.id = replacement.source_id AND newreq.task_id = old.task_id
+         JOIN review_range_report oldreport
+           ON oldreport.report_artifact_id = oldreq.review_report_artifact_id
+          AND oldreport.task_id = old.task_id
+         JOIN review_range oldrange
+           ON oldrange.id = oldreport.range_id AND oldrange.task_id = old.task_id
+         JOIN review_finding_hold_current_scope scope ON scope.task_id = old.task_id
+         JOIN task task ON task.id = old.task_id
+         WHERE old.id = ?",
+    )
+    .bind(&malformed_receipt_id)
+    .bind(serde_json::to_string(&vec![first.p0.id.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p0.digest.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p1.id.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p1.digest.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p0.id.clone(), first.p1.id.clone()]).unwrap())
+    .bind(serde_json::to_string(&vec![first.p0.digest.clone(), first.p1.digest.clone()]).unwrap())
+    .bind("[]")
+    .bind("[]")
+    .bind(now_rfc3339())
+    .bind(&current_decision)
+    .bind(&old_decision)
+    .execute(w.db.pool())
+    .await;
+    assert!(
+        malformed.is_err(),
+        "an alternate writer cannot persist a receipt whose replacement set is not exact"
+    );
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM range_human_decision_supersession"
+        )
+        .await,
+        0,
+        "the V196 guard rejects the malformed alternate receipt atomically"
+    );
+
+    let turns_before: i64 =
+        sqlx::query_scalar("SELECT turn_count FROM task_coordination WHERE task_id = ?")
+            .bind(&w.task)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("turn count");
+    let work_units_before = count(w.db.pool(), "SELECT COUNT(*) FROM work_unit").await;
+    let rounds_before = count(w.db.pool(), "SELECT COUNT(*) FROM review_rework_round").await;
+
+    for (superseded, replacement) in [
+        (&old_decision, &current_decision),
+        (&middle_decision, &current_decision),
+    ] {
+        let write = HumanDecisionRepo::supersede_redundant_range_human_decision(
+            &w.db,
+            crate::SupersedeRangeHumanDecision {
+                superseded_decision_id: superseded.clone(),
+                expected_version: 1,
+                replacement_decision_id: replacement.clone(),
+                receipt_id: new_uuid_v4(),
+                superseded_at: now_rfc3339(),
+            },
+            None,
+        )
+        .await
+        .expect("redundant range question supersedes");
+        assert_eq!(write.decision.state, crate::HumanDecisionState::Superseded);
+        assert!(write.decision.answered_option_id.is_none());
+        assert_eq!(
+            write.receipt.replacement_decision_id.as_str(),
+            replacement.as_str(),
+            "receipt names the exact replacement"
+        );
+        assert_eq!(
+            write.receipt.superseded_human_finding_ids_json,
+            serde_json::to_string(&vec![first.p0.id.clone()]).unwrap()
+        );
+        assert_eq!(
+            write.receipt.superseded_human_finding_digests_json,
+            serde_json::to_string(&vec![first.p0.digest.clone()]).unwrap()
+        );
+    }
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM human_decision_request WHERE state = 'open'"
+        )
+        .await,
+        1
+    );
+    let open_id: String =
+        sqlx::query_scalar("SELECT id FROM human_decision_request WHERE state = 'open'")
+            .fetch_one(w.db.pool())
+            .await
+            .expect("one current question");
+    assert_eq!(open_id, current_decision);
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM range_human_decision_supersession"
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM work_unit").await,
+        work_units_before,
+        "supersession creates no work"
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_rework_round").await,
+        rounds_before,
+        "supersession consumes no rework round"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT turn_count FROM task_coordination WHERE task_id = ?")
+            .bind(&w.task)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("turn count rereads"),
+        turns_before,
+        "supersession is not a coordination turn"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM review_correction_link
+             WHERE finding_id = ? AND correction_work_unit_id = ?"
+        )
+        .bind(&first.p1.id)
+        .bind(&correction_id)
+        .fetch_one(w.db.pool())
+        .await
+        .expect("older correct link reads"),
+        1,
+        "older correct work stays exactly linked"
+    );
+    let replayed = HumanDecisionRepo::supersede_redundant_range_human_decision(
+        &w.db,
+        crate::SupersedeRangeHumanDecision {
+            superseded_decision_id: old_decision,
+            expected_version: 2,
+            replacement_decision_id: current_decision,
+            receipt_id: new_uuid_v4(),
+            superseded_at: now_rfc3339(),
+        },
+        None,
+    )
+    .await;
+    assert!(
+        replayed.is_err(),
+        "answered/superseded history is immutable"
+    );
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM range_human_decision_supersession"
+        )
+        .await,
+        2,
+        "a replay writes no second receipt"
+    );
+    ProjectRepo::delete(&w.db, &w.project, Some(&w.owner))
+        .await
+        .expect("authorized Project teardown removes supersession history");
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM range_human_decision_supersession"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM pragma_foreign_key_check").await,
+        0,
+        "supersession history leaves no dangling foreign keys"
+    );
 }

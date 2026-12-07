@@ -3417,6 +3417,20 @@ pub trait HumanDecisionRepo: Send + Sync {
         updated_at: &str,
         event: Option<CreateDomainEvent>,
     ) -> Result<HumanDecisionWrite>;
+    /// Replace one open range question with the exact current applicable open
+    /// question. All finding IDs/digests, frozen scope, policy/repository pins,
+    /// option authority, and handled older correction work are revalidated in
+    /// one `BEGIN IMMEDIATE` transaction; the immutable receipt and state
+    /// transition commit together.
+    async fn supersede_redundant_range_human_decision(
+        &self,
+        input: SupersedeRangeHumanDecision,
+        event: Option<CreateDomainEvent>,
+    ) -> Result<RangeHumanDecisionSupersessionWrite>;
+    async fn get_range_human_decision_supersession(
+        &self,
+        id: &str,
+    ) -> Result<Option<RangeHumanDecisionSupersession>>;
     /// Record the exact `human_decision_resume` request once, on an answered row.
     async fn bind_human_decision_resume_request(
         &self,

@@ -149,6 +149,29 @@ Review), INV-029 (durable review feedback), INV-030 (core-enforced authority)
 and INV-038 (visibility grants no mutation authority). It does not advance
 TaskLifecycle or release a review barrier through a retained Human answer.
 
+## Reading findings and answering a Human question
+
+ReviewReport Artifacts and the immutable finding ledger are the source of truth.
+The Task's Review section presents finding severity, evidence, requirement and
+file/line locations; a review-finding Human question presents the same detail
+beside its choices. Carried-forward findings keep their original report and
+finding identities even when a later report asks for a decision. A PR comment
+or Task conversation can summarize and link to that evidence, but is not a
+replacement for the exact report or a recorded Human answer.
+
+Successive reports may retain the same unresolved Human findings. When a newer
+applicable question replaces an equivalent unanswered question, Forge records
+explicit supersession provenance and moves the earlier question to history.
+Equivalence requires matching finding identities/digests, options and current
+frozen authority/scope; titles or creation times alone are not proof. Existing
+corrections for technical findings remain linked and intact. Different or only
+partially overlapping questions remain distinct. New range questions pin the
+Human finding digests in their internal resume binding; historical questions
+without those optional pins still use their immutable finding ledger evidence.
+Supersession never fabricates
+an answer, resolves a finding, waives review, changes a budget or starts a model
+turn; final checks and the state change happen atomically.
+
 ## Review
 
 Review is an Execution admitted under a TaskRole with `formal_review`. Human and Agent reviewers use
