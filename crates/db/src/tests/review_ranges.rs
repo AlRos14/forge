@@ -261,7 +261,22 @@ async fn world() -> World {
 }
 
 async fn world_keeping(execution_guards: &[&str]) -> World {
-    let db = sqlite_db().await;
+    world_on(sqlite_db().await, execution_guards).await
+}
+
+async fn world_from_migrations(limit: i64) -> World {
+    let migrations = tempfile::tempdir().expect("migration directory");
+    copy_migrations_through(limit, migrations.path());
+    let pool = create_sqlite_pool("sqlite::memory:")
+        .await
+        .expect("pool creates");
+    run_migrations_from(&pool, migrations.path())
+        .await
+        .expect("baseline migrations run");
+    world_on(SqliteDb::new(pool), &EXECUTION_GUARDS).await
+}
+
+async fn world_on(db: SqliteDb, execution_guards: &[&str]) -> World {
     let owner = seed_user(&db).await;
     let project = seed_project(&db, "Review ranges", Some(owner.clone())).await;
     let now = now_rfc3339();
@@ -2452,7 +2467,13 @@ async fn consumed_rework(w: &World) -> i64 {
 }
 
 async fn correction_fixture() -> (World, Activated, Reported, CorrectionAuthority) {
-    let w = world().await;
+    correction_fixture_on(world().await, true).await
+}
+
+async fn correction_fixture_on(
+    w: World,
+    advance_head: bool,
+) -> (World, Activated, Reported, CorrectionAuthority) {
     let active = activated(&w).await;
     let report = reported(&w, &active).await;
     let now = now_rfc3339();
@@ -2542,15 +2563,18 @@ async fn correction_fixture() -> (World, Activated, Reported, CorrectionAuthorit
     .await
     .expect("Task dispatch runs");
 
-    // The report reviewed `head-sha`; a later local integration advanced HEAD.
-    let latest_integration = integrate(&w, &active.producer_execution, "head2-sha").await;
-    ok(
-        w.db.pool(),
-        "UPDATE work_unit_repository_integration SET started_at = '9999-12-31T23:59:59.999Z'
-         WHERE id = ?",
-        &[&latest_integration],
-    )
-    .await;
+    // The report reviewed `head-sha`; an optional later local integration
+    // advances HEAD so the exact Human historical-HEAD source can be exercised.
+    if advance_head {
+        let latest_integration = integrate(&w, &active.producer_execution, "head2-sha").await;
+        ok(
+            w.db.pool(),
+            "UPDATE work_unit_repository_integration SET started_at = '9999-12-31T23:59:59.999Z'
+             WHERE id = ?",
+            &[&latest_integration],
+        )
+        .await;
+    }
 
     let report_execution: String = sqlx::query_scalar(
         "SELECT execution_id FROM review_range_report WHERE report_artifact_id = ?",
@@ -2814,6 +2838,70 @@ fn batch_trigger_rejection(error: DbError, label: &str) {
             .contains("Review correction batch must bind its exact source, report, triage, scope, links and budget slot"),
         "{label}: {error}"
     );
+}
+
+async fn set_rework_budget(w: &World, max_rework_rounds: i64) {
+    let now = now_rfc3339();
+    sqlx::query(
+        "UPDATE task_autonomy_limits
+         SET max_rework_rounds = ?, version = version + 1, updated_at = ?
+         WHERE task_id = ?",
+    )
+    .bind(max_rework_rounds)
+    .bind(&now)
+    .bind(&w.task)
+    .execute(w.db.pool())
+    .await
+    .expect("rework budget updates");
+}
+
+/// Seeds exact durable receipts for earlier rounds. The shared consumption view
+/// deliberately counts rework receipts, review rounds and correction batches, so
+/// this reaches an authorized later range round without inventing review reports.
+async fn seed_consumed_rework_through(w: &World, target: i64) {
+    let consumed = consumed_rework(w).await;
+    assert!(consumed <= target, "consumption already exceeds target");
+    if consumed == target {
+        return;
+    }
+    drop_triggers(w.db.pool(), "artifact", &[]).await;
+    let now = now_rfc3339();
+    for round in (consumed + 1)..=target {
+        let artifact_id = new_uuid_v4();
+        let receipt_id = new_uuid_v4();
+        let round = round.to_string();
+        ok(
+            w.db.pool(),
+            "INSERT INTO artifact (
+                id, task_id, kind, storage_kind, content, metadata_json, created_at
+             ) VALUES (?, ?, 'review_report', 'inline', '{}', '{}', ?)",
+            &[&artifact_id, &w.task, &now],
+        )
+        .await;
+        ok(
+            w.db.pool(),
+            "INSERT INTO task_rework_receipt (
+                id, task_id, idempotency_key, request_digest,
+                review_report_artifact_id, reviewed_work_unit_id,
+                reviewed_work_unit_version, correction_work_unit_id,
+                review_work_unit_id, round, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+            &[
+                &receipt_id,
+                &w.task,
+                &format!("v197-consumed-{round}"),
+                &digest('7'),
+                &artifact_id,
+                &w.producer_unit,
+                &w.producer_unit,
+                &w.producer_unit,
+                &round,
+                &now,
+            ],
+        )
+        .await;
+    }
+    assert_eq!(consumed_rework(w).await, target);
 }
 
 #[tokio::test]
@@ -3156,6 +3244,386 @@ human_batch_rejection_tests! {
     v195_rejects_resolved_finding => FindingResolved,
     v195_rejects_stale_correction_base => WrongBase,
     v195_rejects_unbound_finding => UnboundFinding,
+}
+
+#[tokio::test]
+async fn v197_automatic_range_correction_round_nine_replays_without_extra_consumption() {
+    let (w, active, report, authority) = correction_fixture_on(world().await, false).await;
+    assert_eq!(
+        source_view_count(
+            &w,
+            "review_range_correction_request_current",
+            &authority.request_id
+        )
+        .await,
+        1,
+        "automatic recovery sees its original report HEAD as current"
+    );
+    seed_consumed_rework_through(&w, 8).await;
+    set_rework_budget(&w, 16).await;
+    let (mut input, work_unit_id) = correction_batch(
+        &w,
+        &active,
+        &report,
+        &authority,
+        ReviewCorrectionBatchSource::RecoveryTriage,
+        &authority.request_id,
+        "head-sha",
+        &report.p1.id,
+        "v197-auto-nine",
+    )
+    .await;
+    assert_eq!(input.batch.round, 9);
+    input.max_rework_rounds = 16;
+    let first = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input.clone())
+        .await
+        .expect("authorized automatic round nine");
+    assert_eq!(first.round, 9);
+    let replay = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input)
+        .await
+        .expect("automatic round nine replays");
+    assert_eq!(first, replay);
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_batch").await,
+        1
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await,
+        1
+    );
+    assert_eq!(
+        count(
+            w.db.pool(),
+            &format!("SELECT COUNT(*) FROM work_unit WHERE id = '{work_unit_id}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(consumed_rework(&w).await, 9);
+}
+
+#[tokio::test]
+async fn v197_human_correction_batch_round_nine_respects_budget_and_replays() {
+    let (w, active, report, authority) = correction_fixture().await;
+    seed_consumed_rework_through(&w, 8).await;
+    set_rework_budget(&w, 8).await;
+    let (input, work_unit_id) = correction_batch(
+        &w,
+        &active,
+        &report,
+        &authority,
+        ReviewCorrectionBatchSource::HumanDecisionCorrect,
+        &authority.decision_id,
+        "head2-sha",
+        &report.p1.id,
+        "v197-human-nine",
+    )
+    .await;
+    assert_eq!(input.batch.round, 9);
+    let error = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input)
+        .await
+        .expect_err("the configured per-Task budget still rejects round nine");
+    assert!(
+        error
+            .to_string()
+            .contains("review.rework.round_budget_exhausted"),
+        "{error}"
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_batch").await,
+        0
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await,
+        0
+    );
+    assert_eq!(
+        count(
+            w.db.pool(),
+            &format!("SELECT COUNT(*) FROM work_unit WHERE id = '{work_unit_id}'")
+        )
+        .await,
+        0
+    );
+    assert_eq!(consumed_rework(&w).await, 8);
+
+    set_rework_budget(&w, 9).await;
+    let (mut input, work_unit_id) = correction_batch(
+        &w,
+        &active,
+        &report,
+        &authority,
+        ReviewCorrectionBatchSource::HumanDecisionCorrect,
+        &authority.decision_id,
+        "head2-sha",
+        &report.p1.id,
+        "v197-human-nine",
+    )
+    .await;
+    input.max_rework_rounds = 9;
+    let first = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input.clone())
+        .await
+        .expect("exact Human round nine");
+    assert_eq!(first.round, 9);
+    let replay = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input)
+        .await
+        .expect("Human round nine replays");
+    assert_eq!(first, replay);
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_batch").await,
+        1
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await,
+        1
+    );
+    assert_eq!(
+        count(
+            w.db.pool(),
+            &format!("SELECT COUNT(*) FROM work_unit WHERE id = '{work_unit_id}'")
+        )
+        .await,
+        1
+    );
+    assert_eq!(consumed_rework(&w).await, 9);
+}
+
+#[tokio::test]
+async fn v197_review_rework_round_storage_accepts_authorized_round_nine() {
+    let (w, active, _report, _authority) = correction_fixture().await;
+    let second = second_reported(&w).await;
+    seed_consumed_rework_through(&w, 8).await;
+    set_rework_budget(&w, 9).await;
+    let now = now_rfc3339();
+    let mut unit = activation(&w, &active.checkpoint, &active.integration, &[])
+        .await
+        .work_unit;
+    unit.id = new_uuid_v4();
+    unit.role = "implementer".to_owned();
+    unit.requires_integration = true;
+    unit.created_at = now.clone();
+    let correction_id = unit.id.clone();
+    let input = ApplyReviewCorrections {
+        round: ReviewReworkRound {
+            report_artifact_id: second.report_artifact.clone(),
+            task_id: w.task.clone(),
+            round: 9,
+            request_id: None,
+            created_by: ActorRef::Human(w.owner.clone()),
+            idempotency_key: "v197-round-nine".to_owned(),
+            created_at: now.clone(),
+        },
+        work_units: vec![unit],
+        dependencies: Vec::new(),
+        links: vec![ReviewCorrectionLink {
+            correction_work_unit_id: correction_id,
+            finding_id: second.p1.id.clone(),
+            task_id: w.task.clone(),
+            repo_id: w.repo.clone(),
+            report_artifact_id: second.report_artifact.clone(),
+            base_commit: "head2-sha".to_owned(),
+            created_at: now,
+        }],
+        max_rework_rounds: 9,
+        events: Vec::new(),
+    };
+    let first = ReviewLedgerRepo::apply_review_corrections(&w.db, input.clone())
+        .await
+        .expect("authorized review rework round nine");
+    assert_eq!(first.round, 9);
+    let replay = ReviewLedgerRepo::apply_review_corrections(&w.db, input)
+        .await
+        .expect("review rework round nine replays");
+    assert_eq!(first, replay);
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM review_rework_round WHERE round = 9"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await,
+        1
+    );
+    assert_eq!(consumed_rework(&w).await, 9);
+}
+
+#[tokio::test]
+async fn v197_migration_preserves_range_rounds_batches_links_and_guards() {
+    let (w, active, report, authority) =
+        correction_fixture_on(world_from_migrations(196).await, true).await;
+    let (input, _work_unit_id) = correction_batch(
+        &w,
+        &active,
+        &report,
+        &authority,
+        ReviewCorrectionBatchSource::HumanDecisionCorrect,
+        &authority.decision_id,
+        "head2-sha",
+        &report.p1.id,
+        "v197-preserved",
+    )
+    .await;
+    let batch = ReviewLedgerRepo::apply_review_correction_batch(&w.db, input)
+        .await
+        .expect("batch exists before V197");
+    let round_before: (String, i64, String) = sqlx::query_as(
+        "SELECT report_artifact_id, round, idempotency_key FROM review_rework_round",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("round before V197");
+    let batch_before: (String, i64, String, String) = sqlx::query_as(
+        "SELECT id, round, source_kind, source_id FROM review_correction_batch WHERE id = ?",
+    )
+    .bind(&batch.id)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("batch before V197");
+    let links_before = count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await;
+    let work_units_before = count(w.db.pool(), "SELECT COUNT(*) FROM work_unit").await;
+
+    run_migrations(w.db.pool()).await.expect("V197 applies");
+
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM _migration WHERE version = 197"
+        )
+        .await,
+        1
+    );
+    let round_after: (String, i64, String) = sqlx::query_as(
+        "SELECT report_artifact_id, round, idempotency_key FROM review_rework_round",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("round after V197");
+    assert_eq!(round_after, round_before);
+    let batch_after: (String, i64, String, String) = sqlx::query_as(
+        "SELECT id, round, source_kind, source_id FROM review_correction_batch WHERE id = ?",
+    )
+    .bind(&batch.id)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("batch after V197");
+    assert_eq!(batch_after, batch_before);
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM review_correction_link").await,
+        links_before
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM work_unit").await,
+        work_units_before
+    );
+    assert_eq!(
+        count(w.db.pool(), "SELECT COUNT(*) FROM pragma_foreign_key_check").await,
+        0
+    );
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(w.db.pool())
+        .await
+        .expect("integrity check");
+    assert_eq!(integrity, "ok");
+
+    let batch_guard: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'trigger' AND name = 'review_correction_batch_insert_guard'",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("batch guard survives");
+    assert!(batch_guard.contains("review_range_correction_human_source_current"));
+    assert!(batch_guard.contains("NEW.round >"));
+    let round_guard: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'trigger' AND name = 'review_coordinated_rework_round_current_guard'",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("round guard survives");
+    assert!(round_guard.contains("Coordinated range recovery"));
+    let consumption_view: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'view' AND name = 'task_rework_consumption'",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("consumption view survives");
+    assert!(consumption_view.contains("review_rework_round"));
+    assert!(consumption_view.contains("review_correction_batch"));
+    let coordination_view: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'view' AND name = 'task_review_coordination_source_current'",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("coordination source view survives");
+    assert!(coordination_view.contains("review_rework_round"));
+    let correction_source_guard: String = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'trigger' AND name = 'work_unit_range_correction_source_insert_guard'",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("correction source guard survives");
+    assert!(correction_source_guard.contains("review_rework_round"));
+    assert_eq!(
+        count(
+            w.db.pool(),
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name = 'idx_review_correction_batch_report'"
+        )
+        .await,
+        1
+    );
+    let table_sqls: Vec<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master
+         WHERE type = 'table'
+           AND name IN ('review_rework_round', 'review_correction_batch')",
+    )
+    .fetch_all(w.db.pool())
+    .await
+    .expect("widened tables");
+    assert_eq!(table_sqls.len(), 2);
+    for sql in table_sqls {
+        assert!(
+            sql.contains("round BETWEEN 1 AND 1000"),
+            "unexpected table definition: {sql}"
+        );
+    }
+    let parent: String = sqlx::query_scalar(
+        "SELECT \"table\" FROM pragma_foreign_key_list('review_correction_link')
+         WHERE \"from\" = 'report_artifact_id'",
+    )
+    .fetch_one(w.db.pool())
+    .await
+    .expect("correction link foreign key");
+    assert_eq!(parent, "review_rework_round");
+
+    let round_update = sqlx::query("UPDATE review_rework_round SET round = 3")
+        .execute(w.db.pool())
+        .await;
+    assert!(
+        round_update.is_err(),
+        "rework rounds remain immutable after V197"
+    );
+    let batch_update = sqlx::query("UPDATE review_correction_batch SET round = 3")
+        .execute(w.db.pool())
+        .await;
+    assert!(
+        batch_update.is_err(),
+        "correction batches remain immutable after V197"
+    );
+    let batch_delete = sqlx::query("DELETE FROM review_correction_batch")
+        .execute(w.db.pool())
+        .await;
+    assert!(
+        batch_delete.is_err(),
+        "correction batches remain preserved outside Project teardown"
+    );
 }
 
 #[tokio::test]

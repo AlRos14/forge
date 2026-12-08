@@ -65,6 +65,13 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Admit authorized review rework and correction-batch rounds above eight. V197
+  rebuilds only the two current range ledgers with the same 1..1000 storage
+  bound as `task_autonomy_limits`, preserving every row, dependent foreign key,
+  trigger, view, index, immutability guard and teardown guard. The current
+  per-Task `max_rework_rounds` still authorizes each write; budgets are not
+  raised, reset or refunded, and replay does not consume another round.
+
 - Show review-finding evidence, requirements and file locations beside Human
   choices and in the Task Review section. Preserve exact report provenance for
   carried-forward findings. Reconcile equivalent unanswered questions from

@@ -474,8 +474,10 @@ bounded counters; they contain no plan or findings bodies, declared paths,
 prompts, or credentials.
 
 Quality requests are limited to four admissions per durable source chain,
-in addition to the existing Task-global budget. The eight-round exact rework
-receipt limit remains independent. If unresolved route requests target roles
+in addition to the existing Task-global budget. The exact rework round budget
+remains independent and is governed by the Task's current
+`max_rework_rounds` (1–1000); stored range rework and correction-batch rounds
+use the same bound. If unresolved route requests target roles
 A, B, then A, the third request is persisted as `requires_human` with
 `quality_route.escalation.reason_code = "coordination.quality_route_ping_pong"`.
 The escalation includes the exact cycle request IDs and TaskRole IDs. Route or

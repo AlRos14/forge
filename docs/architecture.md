@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190), exact range-correction continuation and recovery (V191–V195), and explicit unanswered review-question supersession (V196). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
+This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190), exact range-correction continuation and recovery (V191–V195), explicit unanswered review-question supersession (V196), and widened range rework-round storage (V197). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
 
 > The Orchestrator owns work boundaries. The harness owns cognition.
 
@@ -143,7 +143,9 @@ by the durable quality consumer also persist a concrete reason on the request.
 Replays do not consume another
 global or route round; `BEGIN IMMEDIATE` serializes concurrent admissions.
 The rework/reassessment round limit remains separate (eight for historical
-Tasks, sixteen by default for new Tasks). Migration V161
+Tasks, sixteen by default for new Tasks, configurable to 1000). Persisted range
+rework and correction-batch rounds use that same 1..1000 storage bound; the
+current per-Task maximum still authorizes each write. Migration V161
 backfills route accounting for existing quality requests without changing their
 states or replaying them.
 

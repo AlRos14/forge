@@ -134,6 +134,12 @@ correction link must start at the current integrated HEAD. Automatic recovery of
 persisted coordinator triage still requires its original report HEAD to be current;
 it cannot borrow the more permissive Human source check.
 
+V197 preserves every existing range rework round, correction batch, dependent
+foreign key, trigger, view and index while widening only their persisted round
+storage to the same 1..1000 range as `task_autonomy_limits`. It does not raise,
+reset or refund a budget; the current per-Task `max_rework_rounds` still
+authorizes each correction, and replay never consumes another round.
+
 A transactional correction-batch guard rejection is recorded as
 `review.correction_batch_rejected`. This terminal failure fails the request and
 wake before acknowledging the completion event, so unrelated completed work can

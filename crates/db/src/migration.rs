@@ -107,6 +107,14 @@ use std::{
 // including successful unchanged results and current reviewed coverage.
 // V191 adds immutable provenance for range-review corrections and admits their
 // exact results through the existing automatic local-integration receipt.
+// V192 records the one bounded repair for the historical range ReviewFindings
+// prompt/schema mismatch. V193 closes the generic WorkUnit race with pending
+// coordinator review triage. V194 adds mixed range triage holds, correction
+// batches and their transactional authority/budget guards. V195 preserves the
+// historical reviewed HEAD for exact Human correction batches. V196 records
+// redundant range Human decision supersession. V197 widens only the range
+// rework-round and correction-batch storage bound to the existing 1..1000
+// per-Task budget range while preserving every row and current guard.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]
