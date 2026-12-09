@@ -74,6 +74,20 @@ fn normalize_correction_batch_rejection(error: ServiceError) -> ServiceError {
                 message: message.clone(),
             }
         }
+        // These are deterministic authority fences, not transient SQLite
+        // failures. Replaying a completed response cannot make an obsolete
+        // range current. Close its request/wake without applying corrections
+        // so the durable scanner can continue with the latest report.
+        ServiceError::Db(db::DbError::Check(ref message))
+            if matches!(message.as_str(),
+                "coordinated recovery may correct only exact current correct findings"
+                | "Coordinated range recovery requires the exact current authorized source and budget") =>
+        {
+            ServiceError::Coordination {
+                code: "review.correction_source_rejected",
+                message: message.clone(),
+            }
+        }
         other => other,
     }
 }
@@ -4799,6 +4813,18 @@ mod tests {
                 ..
             }
         ));
+        for message in [
+            "coordinated recovery may correct only exact current correct findings",
+            "Coordinated range recovery requires the exact current authorized source and budget",
+        ] {
+            assert!(matches!(
+                normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Check(message.into()))),
+                ServiceError::Coordination {
+                    code: "review.correction_source_rejected",
+                    message: retained,
+                } if retained == message
+            ));
+        }
         for message in ["database is locked", "unrelated integrity rejection"] {
             assert!(matches!(
                 normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Check(message.into()))),

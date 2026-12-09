@@ -65,6 +65,13 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Close a completed range-triage request with
+  `review.correction_source_rejected` when exact correction-source guards reject
+  its obsolete range or dispositions. The rejection no longer loops as a
+  transient database failure and prevents the latest report from being triaged.
+  The original response and authority fences remain intact; no extra provider
+  attempt is started to replay the rejected output.
+
 - Preserve the exact rendered WorkUnit prompt during quota recovery, including
   formal-review ranges, read-only boundaries and the required result schema.
   A fresh native session no longer receives only a generic retry instruction.
