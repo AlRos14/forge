@@ -267,7 +267,7 @@ impl TaskService {
         execution_id: &str,
         user_id: &str,
         input: RetryExecutionAvailabilityRequest,
-    ) -> Result<execution::LaunchExecutionResult> {
+    ) -> Result<LaunchExecutionResult> {
         if input.idempotency_key.trim().is_empty() || input.idempotency_key.len() > 256 {
             return Err(ServiceError::invalid_operation(
                 "A bounded idempotency key is required",
@@ -331,7 +331,7 @@ impl TaskService {
                     Some(id) => WorkspaceRepo::get_by_id(&*self.db, id).await?,
                     None => None,
                 };
-                return Ok(execution::LaunchExecutionResult {
+                return Ok(LaunchExecutionResult {
                     task,
                     execution,
                     workspace,
