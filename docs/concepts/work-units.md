@@ -349,3 +349,14 @@ When the finding links cannot establish one exact author provenance, automatic
 integration holds for explicit reconciliation. It never guesses an Actor from
 the Task or latest Execution. The explicit local integration operation remains
 available under its current authority and exact-result checks.
+
+V198 adds a durable same-repository ownership fence. An earlier correction that
+is open, or completed without a terminal integration receipt, defers a later
+correction's workspace preparation, Execution admission, and provider Start for
+that repository only. A Workspace prepared before a later integration advanced
+HEAD is stale and is fenced rather than rebased. Successful/unchanged integration
+releases the fence; conflict/failed/rejected stays explicit on its own record so
+the authorized integration/recovery path can establish the next action without a
+repository-wide permanent blockade. Across reports, a correct finding already
+owned by a pending correction is deferred through its exact triage row, preserving
+instructions and report provenance without a duplicate WorkUnit or rework round.

@@ -189,6 +189,9 @@ impl TaskLifecycleService {
         for unit in work_units {
             let active_execution_ids =
                 WorkUnitRepo::list_active_execution_ids(&*self.db, &unit.id).await?;
+            let correction_barrier =
+                crate::review_range::correction_barrier::pending(&self.db, &unit.task_id, &unit.id)
+                    .await?;
             let dependencies = WorkUnitRepo::list_dependencies(&*self.db, &unit.id).await?;
             let unsatisfied_dependency_ids = dependencies
                 .iter()
@@ -493,6 +496,18 @@ impl TaskLifecycleService {
                     review_barrier_message.as_deref(),
                     None,
                 ),
+                WorkUnitStatus::Open if correction_barrier.is_some() => {
+                    let reason = correction_barrier
+                        .as_ref()
+                        .is_some_and(|barrier| barrier.reason == "stale_integrated_base")
+                        .then_some(
+                            "the correction Workspace base is behind the exact current integrated head",
+                        )
+                        .unwrap_or(
+                            "an earlier same-repository correction is still pending integration",
+                        );
+                    ("waiting_dependency", Some(reason), None)
+                }
                 WorkUnitStatus::Open if executor_wait.is_some() => (
                     "waiting_dependency",
                     executor_wait.as_deref(),

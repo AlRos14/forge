@@ -581,6 +581,12 @@ impl TaskService {
             }
             None
         };
+        if let Some(barrier) =
+            crate::review_range::correction_barrier::pending(&self.db, &task.id, &work_unit.id)
+                .await?
+        {
+            return Err(crate::review_range::correction_barrier::error(&barrier));
+        }
         if let Some(workspace) = workspace.as_ref() {
             crate::project_plan::ProjectPlanService::new(
                 Arc::clone(&self.db),

@@ -2284,6 +2284,236 @@ async fn review_range_waiver_accepts_active_task_member_and_rejects_nonmember() 
 }
 
 #[tokio::test]
+async fn pending_correction_blocks_same_repository_admission_until_integration() {
+    let w = world_keeping(&["review_correction_execution_barrier_guard"]).await;
+    let active = activated(&w).await;
+    let report = reported(&w, &active).await;
+    let now = now_rfc3339();
+    let first_correction = new_uuid_v4();
+    let second_correction = new_uuid_v4();
+    let mut first_unit = activation(&w, &active.checkpoint, &active.integration, &[])
+        .await
+        .work_unit;
+    first_unit.id = first_correction.clone();
+    first_unit.role = "implementer".to_owned();
+    first_unit.requires_integration = true;
+    let mut second_unit = first_unit.clone();
+    second_unit.id = second_correction.clone();
+    let write = ApplyReviewCorrections {
+        round: ReviewReworkRound {
+            report_artifact_id: report.report_artifact.clone(),
+            task_id: w.task.clone(),
+            round: 1,
+            request_id: None,
+            created_by: ActorRef::Human(w.owner.clone()),
+            idempotency_key: "correction-barrier-round".to_owned(),
+            created_at: now.clone(),
+        },
+        work_units: vec![first_unit, second_unit],
+        dependencies: Vec::new(),
+        links: vec![
+            ReviewCorrectionLink {
+                correction_work_unit_id: first_correction.clone(),
+                finding_id: report.p1.id.clone(),
+                task_id: w.task.clone(),
+                repo_id: w.repo.clone(),
+                report_artifact_id: report.report_artifact.clone(),
+                base_commit: active.range.head_commit.clone(),
+                created_at: now.clone(),
+            },
+            ReviewCorrectionLink {
+                correction_work_unit_id: second_correction.clone(),
+                finding_id: report.p0.id.clone(),
+                task_id: w.task.clone(),
+                repo_id: w.repo.clone(),
+                report_artifact_id: report.report_artifact.clone(),
+                base_commit: active.range.head_commit.clone(),
+                created_at: now.clone(),
+            },
+        ],
+        max_rework_rounds: 1,
+        events: Vec::new(),
+    };
+    ReviewLedgerRepo::apply_review_corrections(&w.db, write)
+        .await
+        .expect("two canonical corrections write");
+
+    let barrier: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM review_correction_pending_repo_barrier
+         WHERE task_id = ? AND work_unit_id = ?",
+    )
+    .bind(&w.task)
+    .bind(&second_correction)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("pending same-repository barrier");
+    assert_eq!(barrier, 1);
+    let rejected = insert_execution(
+        &w,
+        &new_uuid_v4(),
+        "implementer",
+        "agent",
+        &w.producer,
+        &second_correction,
+        "running",
+        None,
+    )
+    .await
+    .expect_err("pending same-repository correction blocks admission");
+    assert!(rejected
+        .to_string()
+        .contains("FORGE_REVIEW_CORRECTION_PREREQUISITE_PENDING"));
+
+    let duplicate_unit = insert_test_work_unit(
+        &w.db,
+        &w.task,
+        &w.producer,
+        "implementer",
+        true,
+        Some(&w.producer),
+    )
+    .await;
+    let duplicate = sqlx::query(
+        "INSERT INTO review_correction_link (
+            correction_work_unit_id, finding_id, task_id, repo_id,
+            report_artifact_id, base_commit, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&duplicate_unit)
+    .bind(&report.p1.id)
+    .bind(&w.task)
+    .bind(&w.repo)
+    .bind(&report.report_artifact)
+    .bind(&active.range.head_commit)
+    .bind(&now)
+    .execute(w.db.pool())
+    .await
+    .expect_err("a pending owner rejects a concurrent duplicate link");
+    assert!(duplicate
+        .to_string()
+        .contains("FORGE_REVIEW_CORRECTION_OWNER_ACTIVE"));
+
+    // Completed but not integrated still owns the repository fence.
+    drop_triggers(w.db.pool(), "work_unit", &[]).await;
+    sqlx::query("UPDATE work_unit SET status = 'completed' WHERE id = ?")
+        .bind(&first_correction)
+        .execute(w.db.pool())
+        .await
+        .expect("first correction completes technically");
+    let still_pending: i64 = sqlx::query_scalar(
+        "SELECT pending_owner FROM review_correction_ownership
+         WHERE correction_work_unit_id = ?",
+    )
+    .bind(&first_correction)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("completed-unintegrated ownership");
+    assert_eq!(still_pending, 1);
+    let still_blocked = insert_execution(
+        &w,
+        &new_uuid_v4(),
+        "implementer",
+        "agent",
+        &w.producer,
+        &second_correction,
+        "running",
+        None,
+    )
+    .await
+    .expect_err("completed-unintegrated correction still blocks admission");
+    assert!(still_blocked
+        .to_string()
+        .contains("FORGE_REVIEW_CORRECTION_PREREQUISITE_PENDING"));
+
+    // A successful integration releases the earlier owner. The other correction
+    // is then admissible without waiting for an unrelated review or Agent slot.
+    let execution_id: String =
+        sqlx::query_scalar("SELECT id FROM execution WHERE work_unit_id = ? LIMIT 1")
+            .bind(&w.producer_unit)
+            .fetch_one(w.db.pool())
+            .await
+            .expect("fixture execution");
+    let parent = new_uuid_v4();
+    let child = new_uuid_v4();
+    let integrated_head = "correction-integrated-sha";
+    let integration_key = format!("correction-barrier:{first_correction}");
+    ok(
+        w.db.pool(),
+        "INSERT INTO work_unit_integration (
+            id, task_id, work_unit_id, execution_id, source_workspace_id, source_branch,
+            source_sha, target_workspace_id, target_branch, target_before_sha,
+            target_after_sha, operation_idempotency_key, outcome, started_at, finished_at,
+            created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 'work', ?, ?, 'integration/main', 'head-sha', ?, ?,
+                   'success', ?, ?, ?, ?)",
+        &[
+            &parent,
+            &w.task,
+            &first_correction,
+            &execution_id,
+            &w.workspace,
+            integrated_head,
+            &w.workspace,
+            integrated_head,
+            &integration_key,
+            &now,
+            &now,
+            &now,
+            &now,
+        ],
+    )
+    .await;
+    ok(
+        w.db.pool(),
+        "INSERT INTO work_unit_repository_integration (
+            id, work_unit_integration_id, task_id, work_unit_id, execution_id,
+            repository_set_revision, repo_id, source_workspace_id, source_branch, source_sha,
+            target_workspace_id, target_branch, target_before_sha, target_after_sha, outcome,
+            started_at, finished_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, 'work', ?, ?, 'integration/main', 'head-sha', ?,
+                   'success', ?, ?, ?, ?)",
+        &[
+            &child,
+            &parent,
+            &w.task,
+            &first_correction,
+            &execution_id,
+            &w.repo,
+            &w.workspace,
+            integrated_head,
+            &w.workspace,
+            integrated_head,
+            &now,
+            &now,
+            &now,
+            &now,
+        ],
+    )
+    .await;
+    let released: i64 = sqlx::query_scalar(
+        "SELECT pending_owner FROM review_correction_ownership
+         WHERE correction_work_unit_id = ?",
+    )
+    .bind(&first_correction)
+    .fetch_one(w.db.pool())
+    .await
+    .expect("integrated ownership");
+    assert_eq!(released, 0);
+    insert_execution(
+        &w,
+        &new_uuid_v4(),
+        "implementer",
+        "agent",
+        &w.producer,
+        &second_correction,
+        "running",
+        None,
+    )
+    .await
+    .expect("successful integration releases the same-repository admission fence");
+}
+
+#[tokio::test]
 async fn review_range_corrections_are_budgeted_idempotent_and_torn_down_with_project() {
     let w = world().await;
     let active = activated(&w).await;

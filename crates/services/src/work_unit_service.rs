@@ -2239,6 +2239,15 @@ impl WorkUnitService {
             .integration_locks
             .acquire(&format!("task-integration:{}", task.id))
             .await;
+        // A normal prerequisite wait must not create a failed durable
+        // preparation operation on every dispatcher tick. The Task integration
+        // mutex is already held, and admission/Start repeat the SQL fence.
+        if let Some(barrier) =
+            crate::review_range::correction_barrier::pending(&self.db, &task.id, work_unit_id)
+                .await?
+        {
+            return Err(crate::review_range::correction_barrier::error(&barrier));
+        }
         let operation = self
             .integration_operations
             .acquire(

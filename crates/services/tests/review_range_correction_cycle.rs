@@ -2547,6 +2547,102 @@ async fn range_correction_cycle_integrates_and_releases_the_dependent() {
 }
 
 #[tokio::test]
+async fn newer_failing_review_after_integration_requests_the_next_correction() {
+    let fixture = fixture().await;
+    let (first_report_id, first_report_digest, _) = publish_range_review(
+        &fixture,
+        &fixture.base_commit,
+        &fixture.boundary_head,
+        &fixture.boundary_integration_id,
+        ReviewVerdict::RequestChanges,
+        Some(("R1", ReviewFindingSeverity::P1)),
+        &[],
+    )
+    .await;
+    let first_finding_id: String = sqlx::query_scalar(
+        "SELECT id FROM review_finding WHERE report_artifact_id = ? ORDER BY ordinal LIMIT 1",
+    )
+    .bind(&first_report_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("first finding id");
+    let first_correction_id = complete_range_triage(
+        &fixture,
+        &first_report_id,
+        &first_report_digest,
+        &first_finding_id,
+    )
+    .await;
+    let task_service = Arc::new(task_service(&fixture));
+    let (first_workspace_id, _, first_base, first_execution_id) =
+        prepare_correction_execution(&fixture, Arc::clone(&task_service), &first_correction_id)
+            .await;
+    let (integrated_head, first_integration_id) = execute_correction(
+        &fixture,
+        Arc::clone(&task_service),
+        &first_correction_id,
+        &first_execution_id,
+        &first_workspace_id,
+        first_base,
+        "boundary.txt",
+        "first correction integrated\n",
+        "integrate the first correction before the newer review",
+    )
+    .await;
+
+    // The prior correction is integrated, so ownership is released. A genuinely
+    // newer failing review at that integrated head may create the next correction.
+    let (second_report_id, second_report_digest, _) = publish_range_review(
+        &fixture,
+        &fixture.base_commit,
+        &integrated_head,
+        &first_integration_id,
+        ReviewVerdict::RequestChanges,
+        Some(("R2", ReviewFindingSeverity::P1)),
+        &[(first_finding_id.clone(), ReviewResolutionOutcome::Fixed)],
+    )
+    .await;
+    let second_finding_id: String = sqlx::query_scalar(
+        "SELECT id FROM review_finding WHERE report_artifact_id = ? ORDER BY ordinal LIMIT 1",
+    )
+    .bind(&second_report_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("newer finding id");
+    let second_correction_id = complete_range_triage(
+        &fixture,
+        &second_report_id,
+        &second_report_digest,
+        &second_finding_id,
+    )
+    .await;
+    let link: (String, String) = sqlx::query_as(
+        "SELECT report_artifact_id, base_commit FROM review_correction_link
+         WHERE correction_work_unit_id = ? AND finding_id = ?",
+    )
+    .bind(&second_correction_id)
+    .bind(&second_finding_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("newer correction link");
+    assert_eq!(link.0, second_report_id);
+    assert_eq!(
+        link.1, integrated_head,
+        "the newer correction starts at the exact current integrated head"
+    );
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT pending_owner FROM review_correction_ownership
+         WHERE correction_work_unit_id = ? AND finding_id = ?",
+    )
+    .bind(&second_correction_id)
+    .bind(&second_finding_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("newer correction ownership");
+    assert_eq!(pending, 1);
+}
+
+#[tokio::test]
 async fn later_normal_integration_keeps_the_full_correction_base() {
     let fixture = fixture().await;
     let (report_id, report_digest, _) = publish_range_review(

@@ -629,10 +629,8 @@ impl TaskCoordinationService {
             .iter()
             .any(|(_, decision)| decision.disposition == api_types::TaskReviewDisposition::Correct);
         let corrections = if has_correct {
-            Some(
-                self.build_range_corrections(request, execution, &report, &context, &ordered, &now)
-                    .await?,
-            )
+            self.build_range_corrections(request, execution, &report, &context, &ordered, &now)
+                .await?
         } else {
             None
         };
@@ -676,17 +674,6 @@ impl TaskCoordinationService {
             &now,
         );
         let events = vec![event.clone()];
-        let mut published_events = events.clone();
-        if let Some(recheck) = recheck.as_ref() {
-            published_events.extend(recheck.events.iter().cloned());
-        }
-        if let Some(corrections) = corrections.as_ref() {
-            published_events.extend(corrections.events.iter().cloned());
-        }
-        let event_dedupe_keys = published_events
-            .iter()
-            .map(|event| event.dedupe_key.clone().unwrap_or_else(|| event.id.clone()))
-            .collect::<Vec<_>>();
         let fresh_request =
             TaskCoordinationRepo::get_task_coordination_request(&*self.db, &request.id)
                 .await?
@@ -698,7 +685,7 @@ impl TaskCoordinationService {
                 .ok_or_else(|| {
                     invalid_plan("range triage request is no longer running on this Execution")
                 })?;
-        let write = ApplyReviewTriage {
+        let mut write = ApplyReviewTriage {
             aggregate: CreateTaskReviewTriage {
                 review_report_artifact_id: report_id.to_owned(),
                 task_id: request.task_id.clone(),
@@ -710,7 +697,7 @@ impl TaskCoordinationService {
                 instructions: String::new(),
                 decision_digest,
                 review_work_unit_id: Some(report.review_work_unit_id.clone()),
-                created_at: now,
+                created_at: now.clone(),
             },
             findings: finding_rows,
             hold_uses,
@@ -810,10 +797,50 @@ impl TaskCoordinationService {
         let write_result = async {
             self.apply_request_range_review_outputs(request, execution, &outputs)
                 .await?;
-            ReviewLedgerRepo::apply_review_triage(&*self.db, write).await?;
-            Ok::<(), ServiceError>(())
+            // A concurrent triage may win the pending-owner fence after our
+            // preflight. Rebuild the correction set from durable ownership and
+            // retry the same triage receipt. The frozen response is never lost,
+            // no rework round is consumed, and the deferred finding remains in
+            // its exact triage row for later current-report recovery.
+            for attempt in 0..4 {
+                match ReviewLedgerRepo::apply_review_triage(&*self.db, write.clone()).await {
+                    Ok(()) => return Ok::<(), ServiceError>(()),
+                    Err(db::DbError::ReviewCorrectionOwnerActive) if attempt < 3 => {
+                        write.corrections = Box::pin(self.build_range_corrections(
+                            request, execution, &report, &context, &ordered, &now,
+                        ))
+                        .await?;
+                    }
+                    Err(db::DbError::ReviewCorrectionOwnerActive) => {
+                        // Preserve the completed triage as the durable deferral
+                        // even if another owner keeps winning the fence. Recovery
+                        // materializes from these exact rows when the owner clears.
+                        tracing::warn!(
+                            task_id = %request.task_id,
+                            review_report_artifact_id = %report_id,
+                            "range triage deferred its correction set after repeated concurrent owner fences"
+                        );
+                        write.corrections = None;
+                        ReviewLedgerRepo::apply_review_triage(&*self.db, write.clone()).await?;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(())
         }
         .await;
+        let mut published_events = write.events.clone();
+        if let Some(recheck) = write.recheck.as_ref() {
+            published_events.extend(recheck.events.iter().cloned());
+        }
+        if let Some(corrections) = write.corrections.as_ref() {
+            published_events.extend(corrections.events.iter().cloned());
+        }
+        let event_dedupe_keys = published_events
+            .iter()
+            .map(|event| event.dedupe_key.clone().unwrap_or_else(|| event.id.clone()))
+            .collect::<Vec<_>>();
         if let (Err(error), Some(raised)) = (&write_result, raised.as_ref()) {
             let paused = matches!(
                 error,
@@ -1135,72 +1162,81 @@ impl TaskCoordinationService {
                     &now,
                 )
                 .await?;
-            let round_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM review_rework_round
+            if let Some(mut built) = built {
+                let round_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM review_rework_round
                  WHERE report_artifact_id = ? AND task_id = ?)",
-            )
-            .bind(report_id)
-            .bind(task_id)
-            .fetch_one(self.db.pool())
-            .await?;
-            if round_exists {
-                let batch_id = db::new_uuid_v4();
-                let finding_digest = sha256_hex(
-                    serde_json::to_string(&missing_correct.iter().cloned().collect::<Vec<_>>())
-                        .map_err(|error| ServiceError::invalid_operation(error.to_string()))?
-                        .as_bytes(),
-                );
-                let mut built = built;
-                for event in &mut built.events {
-                    if event.event_type == "task.rework_requested" {
-                        event.dedupe_key = Some(format!(
-                            "task.rework_requested:range-review:{}:{}",
-                            report_id, batch_id
-                        ));
+                )
+                .bind(report_id)
+                .bind(task_id)
+                .fetch_one(self.db.pool())
+                .await?;
+                if round_exists {
+                    let batch_id = db::new_uuid_v4();
+                    let finding_digest = sha256_hex(
+                        serde_json::to_string(&missing_correct.iter().cloned().collect::<Vec<_>>())
+                            .map_err(|error| ServiceError::invalid_operation(error.to_string()))?
+                            .as_bytes(),
+                    );
+                    for event in &mut built.events {
+                        if event.event_type == "task.rework_requested" {
+                            event.dedupe_key = Some(format!(
+                                "task.rework_requested:range-review:{}:{}",
+                                report_id, batch_id
+                            ));
+                        }
+                    }
+                    let work_unit_ids = built
+                        .work_units
+                        .iter()
+                        .map(|unit| unit.id.clone())
+                        .collect::<Vec<_>>();
+                    let actor = execution
+                        .actor_ref()
+                        .ok_or_else(|| invalid_plan("recovery Execution has no Actor"))?;
+                    match ReviewLedgerRepo::apply_review_correction_batch(
+                        &*self.db,
+                        db::ApplyReviewCorrectionBatch {
+                            batch: db::CreateReviewCorrectionBatch {
+                                id: batch_id,
+                                task_id: task_id.to_owned(),
+                                report_artifact_id: report_id.to_owned(),
+                                request_id: request.id.clone(),
+                                round: built.round.round,
+                                triage_execution_id: triage.0.clone(),
+                                triage_authorization_version: triage.1,
+                                triage_decision_digest: triage.2.clone(),
+                                source_kind: db::ReviewCorrectionBatchSource::RecoveryTriage,
+                                source_id: request.id.clone(),
+                                finding_ids: missing_correct.iter().cloned().collect(),
+                                work_unit_ids,
+                                idempotency_key: format!(
+                                    "recovery-range-correction:{report_id}:{finding_digest}"
+                                ),
+                                created_by: actor,
+                                created_at: now.clone(),
+                            },
+                            work_units: built.work_units,
+                            dependencies: built.dependencies,
+                            links: built.links,
+                            max_rework_rounds: built.max_rework_rounds,
+                            events: built.events,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(_) => changed = true,
+                        Err(db::DbError::ReviewCorrectionOwnerActive) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    match ReviewLedgerRepo::apply_review_corrections(&*self.db, built).await {
+                        Ok(_) => changed = true,
+                        Err(db::DbError::ReviewCorrectionOwnerActive) => {}
+                        Err(error) => return Err(error.into()),
                     }
                 }
-                let work_unit_ids = built
-                    .work_units
-                    .iter()
-                    .map(|unit| unit.id.clone())
-                    .collect::<Vec<_>>();
-                let actor = execution
-                    .actor_ref()
-                    .ok_or_else(|| invalid_plan("recovery Execution has no Actor"))?;
-                ReviewLedgerRepo::apply_review_correction_batch(
-                    &*self.db,
-                    db::ApplyReviewCorrectionBatch {
-                        batch: db::CreateReviewCorrectionBatch {
-                            id: batch_id,
-                            task_id: task_id.to_owned(),
-                            report_artifact_id: report_id.to_owned(),
-                            request_id: request.id.clone(),
-                            round: built.round.round,
-                            triage_execution_id: triage.0.clone(),
-                            triage_authorization_version: triage.1,
-                            triage_decision_digest: triage.2.clone(),
-                            source_kind: db::ReviewCorrectionBatchSource::RecoveryTriage,
-                            source_id: request.id.clone(),
-                            finding_ids: missing_correct.iter().cloned().collect(),
-                            work_unit_ids,
-                            idempotency_key: format!(
-                                "recovery-range-correction:{report_id}:{finding_digest}"
-                            ),
-                            created_by: actor,
-                            created_at: now.clone(),
-                        },
-                        work_units: built.work_units,
-                        dependencies: built.dependencies,
-                        links: built.links,
-                        max_rework_rounds: built.max_rework_rounds,
-                        events: built.events,
-                    },
-                )
-                .await?;
-            } else {
-                ReviewLedgerRepo::apply_review_corrections(&*self.db, built).await?;
             }
-            changed = true;
         }
         let open_decisions = sqlx::query(
             "SELECT id, version FROM human_decision_request
@@ -1253,7 +1289,7 @@ impl TaskCoordinationService {
         context: &Value,
         ordered: &[(i64, RangeFindingDecisionV3)],
         now: &str,
-    ) -> Result<ApplyReviewCorrections> {
+    ) -> Result<Option<ApplyReviewCorrections>> {
         #[derive(Clone)]
         struct Group {
             repo_id: String,
@@ -1277,10 +1313,42 @@ impl TaskCoordinationService {
             .iter()
             .map(|integration| (integration.id.as_str(), integration.started_at.as_str()))
             .collect::<BTreeMap<_, _>>();
+        let latest_integrated_head = rows
+            .integrations
+            .iter()
+            .filter(|integration| {
+                matches!(
+                    integration.outcome,
+                    WorkUnitRepositoryIntegrationOutcome::Success
+                        | WorkUnitRepositoryIntegrationOutcome::Unchanged
+                )
+            })
+            .max_by(|left, right| (&left.started_at, &left.id).cmp(&(&right.started_at, &right.id)))
+            .and_then(|integration| integration.target_after_sha.clone())
+            .ok_or_else(|| invalid_plan("range correction requires a current integrated HEAD"))?;
+        let report_head = crate::review_range::correction_barrier::reviewed_head(
+            &self.db,
+            &report.range_id,
+            &request.task_id,
+            &report.repo_id,
+        )
+        .await?
+        .ok_or_else(|| invalid_plan("range correction report has no reviewed HEAD"))?;
+        // Automatic triage may materialize only for the exact head it reviewed.
+        // A report left over after a later integration is stale; newer failing
+        // review evidence must be produced instead. Human-authorized historical
+        // recovery keeps its separate explicit path.
+        if report_head != latest_integrated_head {
+            return Ok(None);
+        }
+        let mut seen_findings = BTreeSet::new();
         let mut groups = BTreeMap::<(String, Option<String>), Group>::new();
         for (_, decision) in ordered.iter().filter(|(_, decision)| {
             decision.disposition == api_types::TaskReviewDisposition::Correct
         }) {
+            if !seen_findings.insert(decision.finding_id.clone()) {
+                continue;
+            }
             let finding = context_findings
                 .iter()
                 .find(|finding| {
@@ -1288,6 +1356,17 @@ impl TaskCoordinationService {
                         == Some(decision.finding_id.as_str())
                 })
                 .ok_or_else(|| invalid_plan("corrected finding is absent from exact context"))?;
+            if crate::review_range::correction_barrier::existing_owner(
+                &self.db,
+                &request.task_id,
+                &report.repo_id,
+                &decision.finding_id,
+            )
+            .await?
+            .is_some()
+            {
+                continue;
+            }
             let locations = finding
                 .get("locations")
                 .and_then(Value::as_array)
@@ -1365,19 +1444,9 @@ impl TaskCoordinationService {
             ));
         }
         if groups.is_empty() {
-            return Err(invalid_plan(
-                "correct dispositions produced no correction groups",
-            ));
+            return Ok(None);
         }
-        let base_commit = rows
-            .integrations
-            .iter()
-            .filter(|integration| {
-                integration.outcome == WorkUnitRepositoryIntegrationOutcome::Success
-            })
-            .max_by(|left, right| (&left.started_at, &left.id).cmp(&(&right.started_at, &right.id)))
-            .and_then(|integration| integration.target_after_sha.clone())
-            .ok_or_else(|| invalid_plan("range correction requires a current integrated HEAD"))?;
+        let base_commit = latest_integrated_head.clone();
         let roles = db::TaskRoleRepo::list_by_task(&*self.db, &request.task_id).await?;
         let memberships =
             db::RoleMembershipRepo::list_by_task(&*self.db, &request.task_id, false).await?;
@@ -1592,14 +1661,14 @@ impl TaskCoordinationService {
             }),
             now,
         ));
-        Ok(ApplyReviewCorrections {
+        Ok(Some(ApplyReviewCorrections {
             round,
             work_units,
             dependencies,
             links,
             max_rework_rounds: max_rounds,
             events,
-        })
+        }))
     }
 }
 

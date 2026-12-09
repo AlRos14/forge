@@ -41,7 +41,9 @@ fn write_error(error: sqlx::Error) -> DbError {
     }
     if let sqlx::Error::Database(database_error) = &error {
         let message = database_error.message();
-        if message.starts_with("FORGE_COORDINATION_") {
+        if message.starts_with("FORGE_COORDINATION_")
+            || message.starts_with("FORGE_REVIEW_CORRECTION_")
+        {
             return check_error(error);
         }
         if message.contains("UNIQUE constraint failed") {

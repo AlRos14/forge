@@ -6,6 +6,7 @@
 
 pub mod attribution;
 pub mod barrier;
+pub mod correction_barrier;
 pub mod coverage;
 pub mod policy;
 pub mod resolution;

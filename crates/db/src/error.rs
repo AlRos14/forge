@@ -135,6 +135,12 @@ pub enum DbError {
     #[error("Task quality-request budget is exhausted")]
     QualityRequestBudgetExhausted,
 
+    #[error("a same-repository range correction prerequisite or exact integrated base is pending")]
+    ReviewCorrectionPrerequisitePending,
+
+    #[error("an active or newer range correction already owns this finding")]
+    ReviewCorrectionOwnerActive,
+
     #[error("dependency gate")]
     DependencyGate,
 

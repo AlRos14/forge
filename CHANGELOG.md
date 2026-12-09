@@ -65,6 +65,17 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Serialize overlapping same-repository range corrections with a durable V198
+  ownership and prerequisite barrier. Pending corrections (including completed
+  results awaiting integration) defer preparation, Execution admission, and
+  provider Start for that repository only; stale preprepared Workspaces are
+  fenced instead of rebased. Successful or unchanged integration releases the
+  fence, while conflict/failed/rejected stays explicit for authorized recovery.
+  Across reports, a pending owner defers an overlapping correct finding through
+  its exact triage row, preserving instructions and report provenance without a
+  duplicate correction, extra provider turn, or extra rework round. Automatic
+  triage from an older reviewed HEAD no longer reapplies stale corrections.
+
 - Close a completed range-triage request with
   `review.correction_source_rejected` when exact correction-source guards reject
   its obsolete range or dispositions. The rejection no longer loops as a

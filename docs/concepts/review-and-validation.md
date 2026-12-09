@@ -382,6 +382,20 @@ preserves the same result and operation. The scheduler reviews the corrected
 integrated head from the required review baseline. A passing report must also
 explicitly resolve earlier P0/P1 findings before checkpoint consumers run.
 
+Corrections for one Task repository also share a durable ownership fence. While
+an earlier correction is open, or completed without a terminal integration
+receipt, later preparation, Execution admission, and provider Start are deferred
+for that repository only; unrelated repositories and WorkUnits remain eligible.
+A correction Workspace prepared before a later integration advances the head is
+fenced as stale rather than rebased or destroyed. Successful or unchanged
+integration releases ownership, so a genuinely newer failing review can request
+the next correction; automatic triage from an older reviewed head does not
+reapply stale work. Across reports, an overlapping correct finding is deferred
+through its exact persisted triage row. That preserves the report, digest,
+instructions, and finding binding without creating a duplicate correction,
+spending another rework round, or starting another provider turn. The existing
+explicit integration/recovery route remains available for a terminal conflict.
+
 One narrowly bounded recovery applies to the historical schema-2 prompt supplied
 for a schema-3 range turn. A new request retains the same current authorization,
 report, digest, and reviewer producer; the failed request and its response remain

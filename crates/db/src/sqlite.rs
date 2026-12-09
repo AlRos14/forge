@@ -342,6 +342,10 @@ fn check_error(error: sqlx::Error) -> DbError {
             }
             "FORGE_VALIDATION_WORKSPACE_LEASED" => return DbError::ValidationWorkspaceLeased,
             "FORGE_PROJECT_PLAN_BATCH_INACTIVE" => return DbError::ProjectPlanBatchInactive,
+            "FORGE_REVIEW_CORRECTION_PREREQUISITE_PENDING" => {
+                return DbError::ReviewCorrectionPrerequisitePending
+            }
+            "FORGE_REVIEW_CORRECTION_OWNER_ACTIVE" => return DbError::ReviewCorrectionOwnerActive,
             _ => {}
         }
         let message = database_error.message();
@@ -406,6 +410,10 @@ pub(super) fn work_unit_execution_admission_error(error: &sqlx::Error) -> Option
         "FORGE_WU_ADMISSION_PROJECT_BATCH_INACTIVE" | "FORGE_PROJECT_PLAN_BATCH_INACTIVE" => {
             Some(DbError::ProjectPlanBatchInactive)
         }
+        "FORGE_REVIEW_CORRECTION_PREREQUISITE_PENDING" => {
+            Some(DbError::ReviewCorrectionPrerequisitePending)
+        }
+        "FORGE_REVIEW_CORRECTION_OWNER_ACTIVE" => Some(DbError::ReviewCorrectionOwnerActive),
         "FORGE_PROJECT_PLAN_APPLY_INCOMPLETE" => Some(DbError::ProjectPlanApplyIncomplete),
         "FORGE_WU_ADMISSION_VERSION_CONFLICT" => Some(DbError::VersionConflict),
         "FORGE_WU_ADMISSION_INVALID" => Some(DbError::Check(
