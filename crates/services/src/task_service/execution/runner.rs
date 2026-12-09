@@ -303,7 +303,12 @@ impl TaskService {
             .verify_execution_handoff_workspace_base(&execution)
             .await?;
             let provider = self.execution_provider_for_execution(&execution).await?;
-            let params = self.execution_start_params(&execution).await?;
+            let mut params = self.execution_start_params(&execution).await?;
+            // Only the exact durable Human probe authorization may cross the
+            // trusted provider boundary. Ordinary Starts keep the default.
+            params.availability_probe = self
+                .execution_availability_probe_authorized(&execution)
+                .await?;
             if snapshot_credential_ref(&params.executor_config)?.is_some() {
                 ensure_snapshot_credential_transport(provider.as_ref(), &params.executor_config)?;
                 if self.credential_env.is_none() {
@@ -1033,6 +1038,9 @@ impl TaskService {
                 ..Default::default()
             })
         } else {
+            let availability_probe = self
+                .execution_availability_probe_authorized(&execution_before_launch)
+                .await?;
             executor
                 .execute(ExecutionContext {
                     invocation,
@@ -1049,6 +1057,7 @@ impl TaskService {
                     worktree_path: worktree_path.clone(),
                     description,
                     agent_config,
+                    availability_probe,
                     logs_path: logs_path.clone(),
                     heartbeat_interval_seconds: 30,
                     max_turns,
@@ -2214,6 +2223,7 @@ impl TaskService {
             executor_config,
             prompt: json!({ "description": description }),
             invocation,
+            availability_probe: false,
             max_turns,
         })
     }

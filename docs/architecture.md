@@ -72,6 +72,15 @@ eligible. TaskLifecycle remains the sole aggregate state authority.
 
 TaskRole and RoleMembership govern eligibility. WorkUnit allocation names the executable Actor and Role. A current active RoleMembership is required for an assigned Agent to run. Membership alone does not grant access to another WorkUnit's Workspace, lease, terminal, or repository scope.
 
+Typed availability recovery continues the exact WorkUnit independently of native
+session reuse. A known pending session without an external identity may start a
+fresh child under the same current Actor, Role, revision and frozen inputs.
+Ordinary follow-up remains strict. An early Human retry records an immutable
+intent bound through the exact child receipt; only that server-verified request
+can issue a one-shot advisory cooldown probe. Normal lease, session identity,
+uncertain-Start and provider authority fences remain unchanged. See
+[harness availability](concepts/orchestration.md#harness-quota-and-availability-waits).
+
 Forge's event-driven Orchestrator reacts to durable domain events through bounded outputs. Dedicated Task coordination turns have separate typed contracts for plans, review and validation findings, Human decisions, and external PR feedback. The coordinator does not grant its own authority, change a review verdict, or merge a repository. The dispatcher may apply only a preauthorized fallback Agent after the exact route and retry checks; this is a separate domain operation, not an Orchestrator side effect.
 
 Task coordination adds a bounded preparation turn over the same durable wake and

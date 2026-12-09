@@ -90,7 +90,37 @@ async fn child_execution_count(fixture: &Fixture) -> i64 {
         .expect("child Execution count loads")
 }
 
+async fn latest_child_execution(fixture: &Fixture) -> db::Execution {
+    let child_id: String = sqlx::query_scalar(
+        "SELECT id FROM execution WHERE parent_execution_id = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&fixture.origin_execution_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("child Execution id loads");
+    ExecutionRepo::get_by_id(&*fixture.db, &child_id)
+        .await
+        .expect("child Execution loads")
+        .expect("child Execution exists")
+}
+
+async fn harness_session(fixture: &Fixture, session_id: &str) -> db::HarnessSession {
+    db::HarnessSessionRepo::get_by_id(&*fixture.db, session_id)
+        .await
+        .expect("HarnessSession loads")
+        .expect("HarnessSession exists")
+}
+
+fn same_agent_retry_prompt() -> String {
+    "Retry the same WorkUnit using its currently assigned Agent profile after the provider retry deadline. Keep the existing TaskRole and WorkUnit scope. Do not switch to a different Agent.".to_owned()
+}
+
 async fn fixture(retry_at: Option<&str>) -> Fixture {
+    fixture_with_executor(retry_at, "shell").await
+}
+
+async fn fixture_with_executor(retry_at: Option<&str>, executor_type: &str) -> Fixture {
     let pool = create_sqlite_pool("sqlite::memory:")
         .await
         .expect("SQLite pool creates");
@@ -199,7 +229,9 @@ async fn fixture(retry_at: Option<&str>) -> Fixture {
             id: daemon_id.clone(),
             last_report_at: now.clone(),
             status: db::DaemonStatus::Online,
-            detected_clis_json: r#"[{"kind":"shell","availability":"authenticated"}]"#.to_owned(),
+            detected_clis_json: format!(
+                r#"[{{"kind":"{executor_type}","availability":"authenticated"}}]"#
+            ),
             labels_json: None,
             updated_at: now.clone(),
         },
@@ -211,7 +243,7 @@ async fn fixture(retry_at: Option<&str>) -> Fixture {
         id: new_uuid_v4(),
         name: name.to_owned(),
         description: None,
-        executor_type: "shell".to_owned(),
+        executor_type: executor_type.to_owned(),
         model: None,
         reasoning_effort: None,
         permission_policy: None,
@@ -406,7 +438,11 @@ async fn fixture(retry_at: Option<&str>) -> Fixture {
     let origin_snapshot = json!({
         "agent_id": current_agent.id, "profile_id": current_agent.profile_id,
         "executor_type": current_agent.executor_type, "resolved_daemon_id": daemon_id,
-        "daemon_authority": db::daemon_authority_snapshot(&current_agent, &daemon), "config": {}
+        "daemon_authority": db::daemon_authority_snapshot(&current_agent, &daemon), "config": {},
+        "harness_capabilities": {
+            "schema_version": 1,
+            "capabilities": {"resume": "native"}
+        }
     });
 
     WorkUnitExecutionRepo::create_for_work_unit(
@@ -859,6 +895,249 @@ async fn due_typed_availability_resumes_the_exact_same_actor_without_a_fallback_
 }
 
 #[tokio::test]
+async fn pending_harness_session_without_native_identity_renews_as_a_fresh_child() {
+    let fixture = fixture_with_executor(Some(&rfc3339_after(-60)), "opencode").await;
+    let origin = ExecutionRepo::get_by_id(&*fixture.db, &fixture.origin_execution_id)
+        .await
+        .expect("origin Execution loads")
+        .expect("origin Execution exists");
+    let parent_session_id = origin
+        .harness_session_id
+        .clone()
+        .expect("the failed typed source records its pre-Start HarnessSession");
+    let parent_session = harness_session(&fixture, &parent_session_id).await;
+    assert_eq!(parent_session.status, db::HarnessSessionStatus::Pending);
+    assert_eq!(parent_session.external_session_id, None);
+
+    let strict = fixture
+        .task_service
+        .follow_up_execution(
+            origin.id.clone(),
+            "ordinary follow-up must not inherit a pending session".to_owned(),
+            Some(fixture.origin_agent_id.clone()),
+            None,
+            "ordinary-pending-session".to_owned(),
+        )
+        .await;
+    assert!(
+        strict.is_err(),
+        "ordinary follow-up keeps rejecting the non-resumable pending session"
+    );
+    assert_eq!(child_execution_count(&fixture).await, 0);
+
+    let _ = tokio::time::timeout(
+        StdDuration::from_secs(60),
+        dispatcher(&fixture).check_once(),
+    )
+    .await;
+    assert_eq!(
+        child_execution_count(&fixture).await,
+        1,
+        "the due typed deadline admits exactly one same-Agent child"
+    );
+    let child = latest_child_execution(&fixture).await;
+    assert_eq!(
+        child.parent_execution_id.as_deref(),
+        Some(origin.id.as_str())
+    );
+    assert_eq!(
+        child.actor_ref(),
+        Some(ActorRef::Agent(fixture.origin_agent_id.clone()))
+    );
+    assert_eq!(child.role, origin.role);
+    assert_eq!(child.work_unit_id, origin.work_unit_id);
+    assert_eq!(child.work_unit_version, origin.work_unit_version);
+    assert_eq!(child.workspace_id, origin.workspace_id);
+    assert_eq!(
+        child.summary.as_deref(),
+        Some(same_agent_retry_prompt().as_str())
+    );
+    let child_session_id = child
+        .harness_session_id
+        .clone()
+        .expect("a fresh Start materializes a new pending HarnessSession");
+    assert_ne!(child_session_id, parent_session_id);
+    let child_session = harness_session(&fixture, &child_session_id).await;
+    assert_eq!(child_session.status, db::HarnessSessionStatus::Pending);
+    assert_eq!(child_session.external_session_id, None);
+    assert_eq!(
+        child_session.agent_id, fixture.origin_agent_id,
+        "the fresh child session preserves the exact Agent identity"
+    );
+
+    let origin_after = ExecutionRepo::get_by_id(&*fixture.db, &origin.id)
+        .await
+        .expect("origin Execution reloads")
+        .expect("origin Execution remains historical");
+    assert_eq!(origin_after.status, ExecutionStatus::Failed);
+    assert_eq!(
+        origin_after.harness_session_id.as_deref(),
+        Some(parent_session_id.as_str())
+    );
+    let parent_session_after = harness_session(&fixture, &parent_session_id).await;
+    assert_eq!(
+        parent_session_after.status,
+        db::HarnessSessionStatus::Pending
+    );
+    assert_eq!(parent_session_after.external_session_id, None);
+
+    let replay = fixture
+        .task_service
+        .follow_up_execution(
+            origin.id.clone(),
+            same_agent_retry_prompt(),
+            Some(fixture.origin_agent_id.clone()),
+            None,
+            format!(
+                "executor-unavailable-same-agent:{}",
+                fixture.origin_execution_id
+            ),
+        )
+        .await
+        .expect("the canonical idempotency key replays the admitted child");
+    assert!(replay.idempotent_replay);
+    assert_eq!(replay.execution.id, child.id);
+    assert_eq!(child_execution_count(&fixture).await, 1);
+}
+
+#[tokio::test]
+async fn resumable_native_session_is_reused_by_the_availability_continuation() {
+    let fixture = fixture_with_executor(Some(&rfc3339_after(-60)), "codex").await;
+    let origin = ExecutionRepo::get_by_id(&*fixture.db, &fixture.origin_execution_id)
+        .await
+        .expect("origin Execution loads")
+        .expect("origin Execution exists");
+    let parent_session_id = origin
+        .harness_session_id
+        .clone()
+        .expect("pre-Start session exists");
+    let mut snapshot: Value = serde_json::from_str(
+        origin
+            .executor_config_snapshot_json
+            .as_deref()
+            .expect("origin snapshot exists"),
+    )
+    .expect("origin snapshot is JSON");
+    snapshot["routing"]["selected_candidate_key"] = json!("codex:fixture");
+    ExecutionRepo::update(
+        &*fixture.db,
+        UpdateExecution {
+            id: origin.id.clone(),
+            status: None,
+            stop_reason: None,
+            stopped_by: None,
+            resume_policy: None,
+            stopped_at: None,
+            external_session_id: None,
+            agent_message_id: None,
+            last_activity_at: None,
+            summary: None,
+            logs_path: None,
+            before_sha: None,
+            after_sha: None,
+            error: None,
+            executor_config_snapshot_json: Some(Some(snapshot.to_string())),
+            updated_at: now_rfc3339(),
+        },
+    )
+    .await
+    .expect("typed source snapshot records its resolved route");
+    ExecutionRepo::record_harness_session_result(
+        &*fixture.db,
+        &origin.id,
+        "native-session-resumable",
+        &now_rfc3339(),
+    )
+    .await
+    .expect("the pre-Start session resolves to a native identity");
+    let parent_session = harness_session(&fixture, &parent_session_id).await;
+    assert_eq!(parent_session.status, db::HarnessSessionStatus::Active);
+    assert_eq!(
+        parent_session.external_session_id.as_deref(),
+        Some("native-session-resumable")
+    );
+
+    let _ = tokio::time::timeout(
+        StdDuration::from_secs(60),
+        dispatcher(&fixture).check_once(),
+    )
+    .await;
+    assert_eq!(child_execution_count(&fixture).await, 1);
+    let child = latest_child_execution(&fixture).await;
+    assert_eq!(
+        child.harness_session_id.as_deref(),
+        Some(parent_session_id.as_str()),
+        "a compatible native session is reused instead of starting fresh"
+    );
+    let child_session = harness_session(
+        &fixture,
+        child
+            .harness_session_id
+            .as_deref()
+            .expect("child inherits its native session"),
+    )
+    .await;
+    assert_eq!(
+        child_session.external_session_id.as_deref(),
+        Some("native-session-resumable")
+    );
+}
+
+#[tokio::test]
+async fn pending_harness_session_with_a_different_harness_identity_is_not_renewed() {
+    let fixture = fixture(Some(&rfc3339_after(-60))).await;
+    let origin = ExecutionRepo::get_by_id(&*fixture.db, &fixture.origin_execution_id)
+        .await
+        .expect("origin Execution loads")
+        .expect("origin Execution exists");
+    assert!(origin.harness_session_id.is_none());
+    let now = now_rfc3339();
+    let session = db::HarnessSessionRepo::create(
+        &*fixture.db,
+        db::CreateHarnessSession {
+            id: new_uuid_v4(),
+            agent_id: fixture.origin_agent_id.clone(),
+            harness_kind: "codex".to_owned(),
+            external_session_id: None,
+            profile_id: None,
+            profile_snapshot_json: origin
+                .executor_config_snapshot_json
+                .clone()
+                .expect("origin snapshot exists"),
+            capabilities_snapshot_json: r#"{"schema_version":1,"capabilities":{}}"#.to_owned(),
+            workspace_id: origin.workspace_id.clone(),
+            status: db::HarnessSessionStatus::Pending,
+            predecessor_session_id: None,
+            created_at: now.clone(),
+            updated_at: now,
+            last_activity_at: None,
+        },
+    )
+    .await
+    .expect("mismatched pending session persists as fixture evidence");
+    sqlx::query("UPDATE execution SET harness_session_id = ? WHERE id = ?")
+        .bind(&session.id)
+        .bind(&origin.id)
+        .execute(fixture.db.pool())
+        .await
+        .expect("fixture attaches the historical session reference");
+
+    tokio::time::timeout(
+        StdDuration::from_secs(60),
+        dispatcher(&fixture).check_once(),
+    )
+    .await
+    .expect("dispatcher tick is bounded")
+    .expect("dispatcher tick succeeds");
+    assert_eq!(
+        child_execution_count(&fixture).await,
+        0,
+        "a session whose harness contradicts the Agent identity is never continued"
+    );
+    assert_eq!(execution_count(&fixture).await, 1);
+}
+
+#[tokio::test]
 async fn paused_or_revoked_authority_never_resumes_even_when_retry_at_is_due() {
     let paused = fixture(Some(&rfc3339_after(-60))).await;
     AgentRepo::set_paused(&*paused.db, &paused.origin_agent_id, true)
@@ -1083,7 +1362,24 @@ async fn explicit_follow_up_recovers_unknown_availability_without_resetting_hist
 
 #[tokio::test]
 async fn active_task_due_availability_never_replays_an_uncertain_provider_start() {
-    let fixture = fixture(Some(&rfc3339_after(-60))).await;
+    let fixture = fixture_with_executor(Some(&rfc3339_after(-60)), "opencode").await;
+    let origin = ExecutionRepo::get_by_id(&*fixture.db, &fixture.origin_execution_id)
+        .await
+        .expect("origin Execution loads")
+        .expect("origin Execution exists");
+    assert!(origin.harness_session_id.is_some());
+    assert_eq!(
+        harness_session(
+            &fixture,
+            origin
+                .harness_session_id
+                .as_deref()
+                .expect("pending parent session exists")
+        )
+        .await
+        .external_session_id,
+        None
+    );
     activate_without_aggregate_block(&fixture).await;
     DomainEventRepo::append_event(
         &*fixture.db,
@@ -1104,3 +1400,6 @@ async fn active_task_due_availability_never_replays_an_uncertain_provider_start(
     assert_eq!(child_execution_count(&fixture).await, 0);
     assert_eq!(execution_count(&fixture).await, 1);
 }
+
+#[path = "quota_availability/operator_cases.rs"]
+mod operator_cases;

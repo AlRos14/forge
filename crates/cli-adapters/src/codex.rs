@@ -1929,6 +1929,7 @@ mod tests {
             logs_path: "/tmp/forge-codex.log".to_owned(),
             heartbeat_interval_seconds: 30,
             max_turns: None,
+            availability_probe: false,
             log_sender: None,
         };
 
@@ -1974,6 +1975,7 @@ mod tests {
             logs_path: "/tmp/forge-codex.log".to_owned(),
             heartbeat_interval_seconds: 30,
             max_turns: None,
+            availability_probe: false,
             log_sender: None,
         };
 
@@ -2029,6 +2031,7 @@ mod tests {
             logs_path: "/tmp/forge-codex.log".to_owned(),
             heartbeat_interval_seconds: 30,
             max_turns: None,
+            availability_probe: false,
             log_sender: None,
         };
 
@@ -2105,6 +2108,7 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"
                 logs_path: dir.path().join("codex.jsonl").display().to_string(),
                 heartbeat_interval_seconds: 30,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await
@@ -2167,6 +2171,7 @@ printf '%s\n' '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"
                 logs_path: dir.path().join("codex.jsonl").display().to_string(),
                 heartbeat_interval_seconds: 30,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await

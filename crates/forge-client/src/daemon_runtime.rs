@@ -414,6 +414,7 @@ impl DaemonRuntime {
             worktree_path: worktree_path.to_string_lossy().into_owned(),
             description,
             agent_config: params.executor_config,
+            availability_probe: params.availability_probe,
             logs_path: logs_path.to_string_lossy().into_owned(),
             heartbeat_interval_seconds: 30,
             max_turns: params.max_turns,
@@ -1057,6 +1058,7 @@ mod tests {
         started: AtomicBool,
         running: AtomicBool,
         cancellations: AtomicUsize,
+        availability_probe: AtomicBool,
         started_notify: Notify,
         cancel: CancellationToken,
         complete: CancellationToken,
@@ -1068,6 +1070,7 @@ mod tests {
                 started: AtomicBool::new(false),
                 running: AtomicBool::new(false),
                 cancellations: AtomicUsize::new(0),
+                availability_probe: AtomicBool::new(false),
                 started_notify: Notify::new(),
                 cancel: CancellationToken::new(),
                 complete: CancellationToken::new(),
@@ -1100,7 +1103,10 @@ mod tests {
             Ok(DiscoveredOptions::default())
         }
 
-        async fn execute(&self, _ctx: ExecutionContext) -> Result<ExecutionResult, ExecutorError> {
+        async fn execute(&self, ctx: ExecutionContext) -> Result<ExecutionResult, ExecutorError> {
+            self.execution
+                .availability_probe
+                .store(ctx.availability_probe, Ordering::SeqCst);
             self.execution.running.store(true, Ordering::SeqCst);
             self.execution.started.store(true, Ordering::SeqCst);
             self.execution.started_notify.notify_one();
@@ -1272,6 +1278,7 @@ mod tests {
             }),
             prompt: serde_json::json!({ "description": "controlled execution" }),
             invocation: executors::HarnessInvocation::Start,
+            availability_probe: false,
             max_turns: None,
         }
     }
@@ -1434,6 +1441,7 @@ mod tests {
                 }),
                 prompt: serde_json::json!({ "description": "printf ok > marker.txt" }),
                 invocation: executors::HarnessInvocation::Start,
+                availability_probe: false,
                 max_turns: None,
             })
             .await
@@ -1482,6 +1490,7 @@ mod tests {
                 }),
                 prompt: serde_json::json!({"description":"resume this exact session"}),
                 invocation: invocation.clone(),
+                availability_probe: false,
                 max_turns: None,
             })
             .await
@@ -1539,6 +1548,7 @@ mod tests {
                 }),
                 prompt: serde_json::json!({"description": "complete Cursor execution"}),
                 invocation: executors::HarnessInvocation::Start,
+                availability_probe: false,
                 max_turns: None,
             })
             .await
@@ -1582,6 +1592,7 @@ mod tests {
                 }),
                 prompt: serde_json::json!({ "description": "printf 'started\\n'; sleep 30" }),
                 invocation: executors::HarnessInvocation::Start,
+                availability_probe: false,
                 max_turns: None,
             })
             .await
@@ -1597,6 +1608,25 @@ mod tests {
 
         let notification = next_terminal_notification(&mut rx, &execution_id).await;
         assert_eq!(notification.status.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn execution_start_propagates_trusted_availability_probe_to_adapter() {
+        let dir = tempfile::tempdir().expect("temp dir creates");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let execution = Arc::new(ControlledExecution::new());
+        let tracker = ActiveExecutionTracker::with_finished_linger(Duration::ZERO);
+        let runtime = controlled_runtime(dir.path(), Arc::clone(&execution), tracker, tx);
+        let mut params = controlled_start_params(dir.path(), "exec-availability-probe");
+        params.availability_probe = true;
+
+        runtime.start(params).await.expect("execution starts");
+        wait_until_started(&execution).await;
+        assert!(execution.availability_probe.load(Ordering::SeqCst));
+        execution.complete.cancel();
+
+        let terminal = next_terminal_notification(&mut rx, "exec-availability-probe").await;
+        assert_eq!(terminal.status.as_deref(), Some("completed"));
     }
 
     #[tokio::test]

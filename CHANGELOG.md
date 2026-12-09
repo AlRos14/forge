@@ -65,6 +65,17 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Recover typed executor-unavailable WorkUnits whose failed native Start left a
+  pending HarnessSession without an external ID. The exact continuation starts
+  a fresh child session or reuses proven compatible native continuity; ordinary
+  follow-up remains strict and uncertain or mismatched bindings stay blocked.
+- Add owner/admin **Retry now** for the current failed Agent WorkUnit Execution,
+  with exact version/idempotency checks and an immutable Human intent. Its
+  server-only one-shot availability probe may bypass a stale account cooldown
+  before the recorded deadline, while a fresh quota rejection parks again.
+  Existing failure/session history, budgets, roles, scope and review evidence
+  remain intact. Server and daemon require the matching probe transport support.
+
 - Enforce persisted worker availability deadlines per exact WorkUnit, Actor and
   profile even when the aggregate Task is active, including formal range reviews.
   Due waits use the existing idempotent same-Agent continuation; missing or

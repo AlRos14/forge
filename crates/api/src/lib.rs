@@ -810,6 +810,11 @@ pub fn api_router(state: AppState) -> Router {
             get(routes::executions::get_hook_logs),
         )
         .route(
+            "/api/v1/executions/{id}/availability-retry",
+            get(routes::execution_availability::get_retry)
+                .post(routes::execution_availability::retry),
+        )
+        .route(
             "/api/v1/executions/{id}/follow-up",
             post(routes::executions::follow_up_execution),
         )

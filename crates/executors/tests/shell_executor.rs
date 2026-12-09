@@ -26,6 +26,7 @@ fn execution_context(
         logs_path: log_path.to_string_lossy().to_string(),
         heartbeat_interval_seconds: 60,
         max_turns: None,
+        availability_probe: false,
         log_sender: None,
     }
 }
@@ -51,6 +52,7 @@ async fn shell_executor_runs_echo_and_writes_logs() {
             logs_path: log_path.to_string_lossy().to_string(),
             heartbeat_interval_seconds: 1,
             max_turns: None,
+            availability_probe: false,
             log_sender: None,
         })
         .await
@@ -230,6 +232,7 @@ async fn shell_executor_non_zero_exit_is_failure_with_stderr_logged() {
             logs_path: log_path.to_string_lossy().to_string(),
             heartbeat_interval_seconds: 60,
             max_turns: None,
+            availability_probe: false,
             log_sender: None,
         })
         .await

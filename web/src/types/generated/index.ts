@@ -441,3 +441,6 @@ export type { StructuredReviewLocation } from './bindings/StructuredReviewLocati
 export type { StructuredReviewFinding } from './bindings/StructuredReviewFinding'
 export type { ReviewResolutionInput } from './bindings/ReviewResolutionInput'
 export type { PlanReviewCheckpoint } from './bindings/PlanReviewCheckpoint'
+
+export type { ExecutionAvailabilityRetryResponse } from './bindings/ExecutionAvailabilityRetryResponse'
+export type { RetryExecutionAvailabilityRequest } from './bindings/RetryExecutionAvailabilityRequest'

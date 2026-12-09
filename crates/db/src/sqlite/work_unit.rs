@@ -2888,6 +2888,24 @@ impl WorkUnitExecutionRepo for SqliteDb {
                 });
             }
         }
+        // A quota failure is one continuation source, regardless of whether
+        // its automatic wake or an explicit Human probe wins admission.
+        // Receipt replays above remain valid; a different key cannot fork it.
+        if let Some(receipt) = input.follow_up_receipt.as_ref() {
+            let duplicate_availability_child: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM execution parent
+                 JOIN execution child ON child.parent_execution_id=parent.id
+                 WHERE parent.id=? AND parent.status='failed'
+                   AND json_extract(parent.executor_config_snapshot_json,
+                       '$.routing.disposition.failure_class')='executor_unavailable')",
+            )
+            .bind(&receipt.parent_execution_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if duplicate_availability_child {
+                return Err(DbError::VersionConflict);
+            }
+        }
         let task_row = sqlx::query(
             "SELECT version, error_annotation, blocked_json, failed_json, metadata_json
              FROM task WHERE id = ? AND deleted_at IS NULL",

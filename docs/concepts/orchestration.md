@@ -158,12 +158,26 @@ Task remaining blocked: another WorkUnit or coordinator may keep that Task
 active. Future deadlines withhold readiness, workspace preparation and fresh
 admission, including range-review WorkUnits. A missing or malformed worker
 deadline withholds fresh admission until valid routing evidence or an explicit
-assignment/profile change exists. A current authorized operator can also use
-`POST /executions/{id}/follow-up` to request one explicit same-Agent child from
-that exact failed Execution, with an idempotency key. This is a new deliberate
-admission through the normal scope, membership, dispatch, lease and provider
-checks; it does not erase the old failure or refund any budget. Automatic
-retry never infers this operator decision.
+assignment/profile change exists. A current Project owner or administrator can
+request `POST /executions/{id}/availability-retry` for an exact failed Agent
+WorkUnit, including before its saved deadline. The UI offers **Retry now** on
+the current failed Execution. This records one immutable Human intent and one
+idempotent child, preserving the original failure, deadline and consumed budgets.
+It is not a claim that the provider has restored quota. A renewed quota rejection
+records the normal bounded wait again; it does not probe other models on that
+same exhausted account in a loop. The advisory cooldown bypass reaches the
+common executor only through the server-authorized daemon Start flag, never
+Agent configuration or model output. Server and daemon must both support this
+Start field. Unrelated WorkUnits retain their persisted waits.
+
+Availability recovery separates continuing the WorkUnit from resuming its native
+session. A matching pending HarnessSession without a native external ID creates
+a fresh session for the child; a compatible active native session is reused.
+Ambiguous/mismatched bindings, pending sessions that already claim a native ID,
+ended/failed sessions, and uncertain provider Starts fail closed. Ordinary
+`POST /executions/{id}/follow-up` retains its existing strict session semantics.
+The retry preserves Actor, Role, WorkUnit revision, workspace and frozen review
+inputs and cannot answer a Human question, change a verdict or release a Gate.
 
 A past deadline renews the exact failed Execution through the existing
 idempotent same-Agent follow-up path. A newer

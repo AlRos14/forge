@@ -352,3 +352,57 @@ pub struct PromptPreviewResponse {
     pub user: String,
     pub tools: Option<Vec<String>>,
 }
+
+/// Server-derived eligibility for one explicit availability attempt on an exact
+/// failed Agent WorkUnit Execution. This is not a quota or review approval.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct ExecutionAvailabilityRetryResponse {
+    pub execution_id: String,
+    pub work_unit_id: Option<String>,
+    #[ts(type = "number | null")]
+    pub work_unit_version: Option<i64>,
+    #[ts(type = "number")]
+    pub task_version: i64,
+    #[ts(type = "number")]
+    pub lifecycle_version: i64,
+    pub can_retry_now: bool,
+    pub is_current_failure: bool,
+    pub retry_at: Option<String>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct RetryExecutionAvailabilityRequest {
+    #[ts(type = "number")]
+    pub expected_task_version: i64,
+    #[ts(type = "number")]
+    pub expected_lifecycle_version: i64,
+    #[ts(type = "number")]
+    pub expected_work_unit_version: i64,
+    pub idempotency_key: String,
+}
+
+#[cfg(test)]
+mod availability_retry_request_tests {
+    #[test]
+    fn retry_body_cannot_supply_a_probe_or_change_actor_configuration() {
+        let mut body = serde_json::json!({"expected_task_version":1,"expected_lifecycle_version":1,
+            "expected_work_unit_version":1,"idempotency_key":"retry"});
+        assert!(
+            serde_json::from_value::<super::RetryExecutionAvailabilityRequest>(body.clone())
+                .is_ok()
+        );
+        body["availability_probe"] = serde_json::json!(true);
+        assert!(
+            serde_json::from_value::<super::RetryExecutionAvailabilityRequest>(body.clone())
+                .is_err()
+        );
+        body.as_object_mut().unwrap().remove("availability_probe");
+        body["agent_id"] = serde_json::json!("other-agent");
+        assert!(serde_json::from_value::<super::RetryExecutionAvailabilityRequest>(body).is_err());
+    }
+}

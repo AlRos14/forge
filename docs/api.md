@@ -530,11 +530,10 @@ newest exact WorkUnit/Actor/profile attempt. A due deadline uses the same-Agent
 idempotent follow-up path; it does not admit a fresh root Execution. Thus
 `ready` means the Task dispatcher can progress the unit, including a due
 same-Agent renewal; manual root Execution creation remains retired. For a
-historical missing/invalid deadline, an authorized operator can explicitly
-request `POST /executions/{id}/follow-up` with the exact current assignee and an
-idempotency key. That request retains normal admission and provider-Start
-fences and preserves the failed parent and consumed budgets. These
-failures do not enqueue generic coordinator turns. See
+historical missing/invalid deadline or externally restored quota, an authorized
+Project owner/admin can use the exact availability-retry operation below. The
+ordinary follow-up operation keeps its strict native-session semantics. Typed
+availability failures do not enqueue generic coordinator turns. See
 [harness availability waits](concepts/orchestration.md#harness-quota-and-availability-waits).
 
 While dispatch is `running`, a current `prepare_and_execute` authorization
@@ -591,6 +590,8 @@ Provider Start rechecks the boundary after admission.
 | `POST /tasks/{task_id}/executions/{execution_id}/recovery` | Explicitly select one cancelled exact crash-recovery, Agent-timeout, or graceful-shutdown Execution for a fresh child attempt. Supply its exact `work_unit_id`, expected Task, TaskLifecycle, and WorkUnit versions, and an `idempotency_key`; an optional `context` is included in the request identity. The selected Execution's Agent must still be the WorkUnit's current assignee and active role member. The requesting Human must be authorized to mutate the Task and is recorded in the decision receipt. A same-key retry returns the exact admitted child without dispatching it again. Selecting one candidate from an ambiguous aggregate block resolves that block and admits the child in one transaction; remaining WorkUnits keep their own pending Execution history and can be selected afterward. This human selection may explicitly override an Auto candidate when the operator chooses a fresh attempt; dispatcher Auto recovery itself resumes only the parent's exact reusable HarnessSession. |
 | `GET /executions/{id}` | Read one exact Execution, including its Actor, role, WorkUnit, HarnessSession reference, frozen execution configuration, scalar workspace identity, and `repository_results` for each exact repository result. |
 | `POST /executions/{id}/follow-up` | Create a child from the exact parent Execution. `idempotency_key`, `message`, and `agent_id` are required. Repeating the same key and request replays the exact child; reusing the key with different request content conflicts. A new authorized follow-up uses a new key. A same-Agent continuation can reuse only the exact compatible HarnessSession; it never substitutes a current role member or latest Execution. |
+| `GET /executions/{id}/availability-retry` | Read server-derived `is_current_failure`, `can_retry_now`, `reason`, saved `retry_at`, exact WorkUnit/version, Task version and lifecycle version. Historical/superseded sources offer no action; unknown session identity, revoked/paused authority and uncertain Starts stay fenced. |
+| `POST /executions/{id}/availability-retry` | A current Project owner/admin who owns the Agent account (or a current global admin) requests one exact attempt, even before a saved wait expires. Supply `expected_task_version`, `expected_lifecycle_version`, `expected_work_unit_version`, and `idempotency_key`. An immutable Human intent precedes normal child admission, and the exact follow-up receipt binds a server-only `availability_probe` Start flag. Same-key/same-request replays the child without another Start; changed payloads or stale scopes conflict. A matching pending session with no native ID starts fresh; usable native continuity is reused. Quota rejection restores normal waiting. No counters, roles, scopes, verdicts or old records are reset. This action is for Agent WorkUnits; workspace-free coordinator wakes retain their separate retry authority. |
 | `POST /executions/{id}/cancel` | Cancel the exact Execution. |
 | `GET /executions/{id}/logs`, `GET /executions/{id}/hook-logs` | Read the exact Execution's persisted log output and hook logs. |
 | `GET /executions/{id}/usage`, `GET /tasks/{id}/usage` | Read Execution or aggregate Task usage. |
@@ -1040,6 +1041,14 @@ and limits; private instructions, rationale and reasons are excluded.
 `quality_route.limit` remains the immutable admission-time ceiling on each
 request. Extending autonomy changes the current Task/route budget returned by
 the limits endpoint, without rewriting that historical snapshot.
+
+Daemon `execution.start` also accepts `availability_probe` (default false).
+Only the trusted server may derive true from an exact durable Human availability
+intent and its child receipt. No public retry body, ExecutionOverrides, Agent
+configuration or model output may supply this flag. The daemon forwards it to
+the common executor for one availability attempt; it grants no filesystem,
+identity, capability, session-resume or provider-Start authority. Deploy server
+and daemon together for manual early retry support.
 
 Daemon `execution.start` adds `review_read_paths` (default empty, omitted when
 empty). Forge derives it from the exact Review WorkUnit subject and/or the

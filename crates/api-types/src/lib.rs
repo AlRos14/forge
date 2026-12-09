@@ -264,6 +264,9 @@ fn export_typescript() {
     ReviewSubjectResponse::export().expect("export ReviewSubjectResponse");
     ReviewSubjectRepositoryResponse::export().expect("export ReviewSubjectRepositoryResponse");
     FollowUpRequest::export().expect("export FollowUpRequest");
+    ExecutionAvailabilityRetryResponse::export()
+        .expect("export ExecutionAvailabilityRetryResponse");
+    RetryExecutionAvailabilityRequest::export().expect("export RetryExecutionAvailabilityRequest");
     RecoverWorkUnitExecutionRequest::export().expect("export RecoverWorkUnitExecutionRequest");
     ClaimOverrides::export().expect("export ClaimOverrides");
     ExecutionResponse::export().expect("export ExecutionResponse");

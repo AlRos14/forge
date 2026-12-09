@@ -2,9 +2,9 @@ use super::*;
 
 impl TaskService {
     /// Renew one exact due typed executor-availability deadline through the
-    /// canonical idempotent follow-up path. The origin must still be the newest
-    /// attempt for this exact open WorkUnit, and the current assignment must
-    /// still be the same pending Actor.
+    /// dedicated idempotent continuation path. The origin must still be the
+    /// newest attempt for this exact open WorkUnit, and the current assignment
+    /// must still be the same pending Actor.
     pub(crate) async fn retry_executor_unavailable_same_agent(
         &self,
         origin_execution_id: &str,
@@ -62,18 +62,32 @@ impl TaskService {
         if agent.paused {
             return Ok(None);
         }
-        let execution = self
-            .dispatch_role_follow_up_with_agent(
-                &work_unit.task_id,
-                &work_unit.role,
+        let result = self
+            .follow_up_executor_unavailable(
                 origin.id.clone(),
-                agent_id.clone(),
                 crate::executor_availability::same_agent_retry_prompt(work_unit),
-                "executor_unavailable_retry_at",
+                agent_id.clone(),
                 crate::executor_availability::same_agent_retry_idempotency_key(&origin.id),
             )
             .await?;
-        Ok(Some(execution))
+        if !result.idempotent_replay {
+            self.start_execution(result.execution.id.clone()).await?;
+            self.publish(ForgeEvent {
+                event_type: "follow_up.dispatched".to_owned(),
+                entity_id: work_unit.task_id.clone(),
+                timestamp: event_timestamp(),
+                context: EventContext::FollowUpDispatched {
+                    task_id: work_unit.task_id.clone(),
+                    parent_execution_id: origin.id.clone(),
+                    execution_id: result.execution.id.clone(),
+                    trigger: "executor_unavailable_retry_at".to_owned(),
+                },
+            });
+        }
+        ExecutionRepo::get_by_id(&*self.db, &result.execution.id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("execution", result.execution.id))
+            .map(Some)
     }
 
     #[allow(clippy::too_many_arguments)]

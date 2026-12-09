@@ -3909,6 +3909,7 @@ async fn embedded_dispatch_failure_terminalizes_accepted_execution_and_releases_
             executor_config: json!({}),
             prompt: json!({}),
             invocation: api_types::HarnessInvocation::Start,
+            availability_probe: false,
             max_turns: None,
         })
         .await

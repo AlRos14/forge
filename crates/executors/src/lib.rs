@@ -90,6 +90,10 @@ pub struct ExecutionContext {
     pub description: String,
     pub agent_config: serde_json::Value,
     pub invocation: api_types::HarnessInvocation,
+    /// Trusted one-shot availability probe for this exact Execution. Only the
+    /// server may set it from a durable Human request; adapters must treat it
+    /// as transport metadata, never as Agent configuration.
+    pub availability_probe: bool,
     pub logs_path: String,
     pub heartbeat_interval_seconds: u64,
     pub max_turns: Option<u32>,
