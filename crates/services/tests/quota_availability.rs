@@ -1403,3 +1403,24 @@ async fn active_task_due_availability_never_replays_an_uncertain_provider_start(
 
 #[path = "quota_availability/operator_cases.rs"]
 mod operator_cases;
+
+#[tokio::test]
+async fn fresh_availability_session_retains_the_exact_rendered_review_contract() {
+    let fixture = fixture_with_executor(Some(&rfc3339_after(-60)), "codex").await;
+    let original_prompt = "Review only the exact pinned range. Do not edit repositories.\nReturn the required FORGE_RESULT schema with the immutable review subject.";
+    sqlx::query("UPDATE execution SET prompt=? WHERE id=?")
+        .bind(original_prompt)
+        .bind(&fixture.origin_execution_id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    dispatcher(&fixture).check_once().await;
+    let child = latest_child_execution(&fixture).await;
+    assert_eq!(child.summary.as_deref(), Some(original_prompt));
+    let parent = ExecutionRepo::get_by_id(&*fixture.db, &fixture.origin_execution_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent.prompt.as_deref(), Some(original_prompt));
+    assert_ne!(child.harness_session_id, parent.harness_session_id);
+}

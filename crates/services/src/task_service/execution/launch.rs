@@ -922,6 +922,26 @@ impl TaskService {
             validate_executor_unavailable_source(&self.db, &parent_execution, &work_unit, &agent)
                 .await?;
         }
+        // A fresh native session has no conversational context. Reuse the
+        // exact rendered source prompt, including formal review/result schema
+        // and pinned inputs, rather than a generic retry instruction. Keep the
+        // receipt digest above bound to the caller's original request.
+        let message = if continuation == FollowUpContinuation::ExecutorUnavailable {
+            parent_execution
+                .prompt
+                .as_ref()
+                .filter(|prompt| !prompt.trim().is_empty())
+                .or_else(|| {
+                    parent_execution
+                        .summary
+                        .as_ref()
+                        .filter(|text| !text.trim().is_empty())
+                })
+                .cloned()
+                .unwrap_or(message)
+        } else {
+            message
+        };
         let workspace = match parent_execution.workspace_id.as_deref() {
             Some(workspace_id) => Some(
                 WorkspaceRepo::get_by_id(&*self.db, workspace_id)

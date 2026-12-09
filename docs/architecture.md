@@ -75,6 +75,9 @@ TaskRole and RoleMembership govern eligibility. WorkUnit allocation names the ex
 Typed availability recovery continues the exact WorkUnit independently of native
 session reuse. A known pending session without an external identity may start a
 fresh child under the same current Actor, Role, revision and frozen inputs.
+The child retains the exact rendered source prompt, including review ranges,
+read-only boundaries and the result schema; a generic retry instruction cannot
+replace that contract when native conversational context is absent.
 Ordinary follow-up remains strict. An early Human retry records an immutable
 intent bound through the exact child receipt; only that server-verified request
 can issue a one-shot advisory cooldown probe. Normal lease, session identity,

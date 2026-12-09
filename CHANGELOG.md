@@ -65,6 +65,10 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Preserve the exact rendered WorkUnit prompt during quota recovery, including
+  formal-review ranges, read-only boundaries and the required result schema.
+  A fresh native session no longer receives only a generic retry instruction.
+
 - Recover typed executor-unavailable WorkUnits whose failed native Start left a
   pending HarnessSession without an external ID. The exact continuation starts
   a fresh child session or reuses proven compatible native continuity; ordinary
