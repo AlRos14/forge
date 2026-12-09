@@ -39,7 +39,7 @@ describe('Execution availability recovery', () => {
     const button = await screen.findByRole('button', { name: 'Retry now' })
     fireEvent.click(button)
     await waitFor(() => expect(api.fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1))
-    await waitFor(() => expect(button).not.toBeDisabled())
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false))
     fireEvent.click(button)
     await waitFor(() => expect(onRetried).toHaveBeenCalled())
     const bodies = api.fetch.mock.calls.filter(([, init]) => init?.method === 'POST').map(([, init]) => JSON.parse(init.body as string))
@@ -50,7 +50,7 @@ describe('Execution availability recovery', () => {
 
   it('disables the action and explains current authority blockers', async () => {
     mount({ ...eligible, can_retry_now: false, reason: 'Task dispatch must be running' })
-    expect(await screen.findByRole('button', { name: 'Retry now' })).toBeDisabled()
+    expect((await screen.findByRole('button', { name: 'Retry now' }) as HTMLButtonElement).disabled).toBe(true)
     expect(screen.getByText('Task dispatch must be running')).toBeTruthy()
   })
 
