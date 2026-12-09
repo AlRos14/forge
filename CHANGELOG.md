@@ -65,6 +65,19 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Enforce persisted worker availability deadlines per exact WorkUnit, Actor and
+  profile even when the aggregate Task is active, including formal range reviews.
+  Due waits use the existing idempotent same-Agent continuation; missing or
+  invalid deadlines withhold fresh admission. The common harness router uses
+  its bounded cooldown for zero quota retry hints instead of immediately
+  respawning the provider.
+
+- Keep typed worker executor-availability failures out of generic cognitive
+  coordination. Quota/cooldown failures use their exact retry/fallback circuit
+  across harnesses; previously queued availability wakes are reclassified
+  before reserving attempts or spending further coordination turns. Existing
+  failure history, consumed budgets and explicit fallback authority remain intact.
+
 - Admit authorized review rework and correction-batch rounds above eight. V197
   rebuilds only the two current range ledgers with the same 1..1000 storage
   bound as `task_autonomy_limits`, preserving every row, dependent foreign key,

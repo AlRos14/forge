@@ -120,6 +120,45 @@ impl TaskDispatcher {
             else {
                 continue;
             };
+            let availability =
+                crate::executor_availability::work_unit_executor_availability(&self.db, &work_unit)
+                    .await?;
+            if availability.blocks_readiness() {
+                tracing::debug!(
+                    task_id = %task.id,
+                    work_unit_id = %work_unit.id,
+                    reason = availability.reason().as_deref().unwrap_or("executor availability wait"),
+                    "automatic WorkUnit admission is waiting on its exact executor deadline"
+                );
+                continue;
+            }
+            if availability.same_agent_retry_due() {
+                let Some(origin_execution_id) = availability.origin_execution_id() else {
+                    continue;
+                };
+                match self
+                    .task_service
+                    .retry_executor_unavailable_same_agent(origin_execution_id, &work_unit)
+                    .await
+                {
+                    Ok(Some(execution)) => {
+                        if !outcome.admitted_execution_ids.contains(&execution.id) {
+                            outcome.admitted_execution_ids.push(execution.id.clone());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            task_id = %task.id,
+                            work_unit_id = %work_unit.id,
+                            origin_execution_id,
+                            %error,
+                            "automatic same-Agent executor availability renewal failed"
+                        );
+                    }
+                }
+                continue;
+            }
             let prompt = work_unit
                 .execution_instructions
                 .clone()

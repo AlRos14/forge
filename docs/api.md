@@ -523,6 +523,20 @@ TaskLifecycle authority and does not create Executions directly in the request.
 | `POST /tasks/{id}/rework` | Create or replay one correction plus new-review round from an exact request-changes ReviewReport whose subject names the reviewed WorkUnit and version. Supply `correction_role_id`; the next review role comes from the producer role's persisted route. The operation checks current authority, independence, and the per-Task rework budget, then returns the exact units and review subject. A transaction that observes concurrent pause or cancellation returns `409 task_dispatch_paused` or `409 task_dispatch_cancelled`. |
 | `GET /tasks/{id}/rework/automation` | Read durable automatic rework intents and their `pending`, `completed`, `blocked`, or `cancelled` state. A paused Task retains a pending intent; after resume the processor revalidates the captured TaskRole configuration, Execution snapshot, membership, exact subject, Actors, and round budget. `reconciled_manual_receipt_id` identifies the exact manual receipt when it fulfilled an automatic intent. |
 
+Worker quota and availability waits apply even when TaskLifecycle is `active`.
+The dispatch/preflight projection uses the existing `waiting_dependency` state
+and its reason for a future, missing or invalid typed retry deadline on the
+newest exact WorkUnit/Actor/profile attempt. A due deadline uses the same-Agent
+idempotent follow-up path; it does not admit a fresh root Execution. Thus
+`ready` means the Task dispatcher can progress the unit, including a due
+same-Agent renewal; manual root Execution creation remains retired. For a
+historical missing/invalid deadline, an authorized operator can explicitly
+request `POST /executions/{id}/follow-up` with the exact current assignee and an
+idempotency key. That request retains normal admission and provider-Start
+fences and preserves the failed parent and consumed budgets. These
+failures do not enqueue generic coordinator turns. See
+[harness availability waits](concepts/orchestration.md#harness-quota-and-availability-waits).
+
 While dispatch is `running`, a current `prepare_and_execute` authorization
 with repository-write and integration grants also permits deterministic local
 integration of exact completed plan, quality, and rework results. V189 records

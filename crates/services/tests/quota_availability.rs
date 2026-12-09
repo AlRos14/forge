@@ -1,4 +1,5 @@
 //! Focused domain tests for typed executor-availability continuation.
+//! Touched invariants: INV-016, INV-018, INV-022, INV-030 and INV-038.
 //!
 //! The persisted routing snapshot is the only authority: assistant text and
 //! generic failure reasons never create an availability wait or refund budget.
@@ -23,6 +24,7 @@ use db::{
 use events::EventBus;
 use serde_json::{json, Value};
 use services::task_failure_retry::TaskFailureRetryService;
+use services::task_lifecycle::TaskLifecycleService;
 use services::{TaskDispatcher, TaskService};
 use sha2::{Digest, Sha256};
 
@@ -617,6 +619,66 @@ async fn lifecycle_reason(
     (lifecycle.state, lifecycle.reason_kind, lifecycle.reason_ref)
 }
 
+/// Remove only the aggregate lifecycle block so the exact WorkUnit availability
+/// evidence is the sole reason a fresh attempt may be withheld.
+async fn activate_without_aggregate_block(fixture: &Fixture) {
+    let task = TaskRepo::get_by_id(&*fixture.db, &fixture.task_id, false)
+        .await
+        .expect("Task loads")
+        .expect("Task exists");
+    let lifecycle = TaskLifecycleRepo::get_task_lifecycle(&*fixture.db, &fixture.task_id)
+        .await
+        .expect("TaskLifecycle loads")
+        .expect("TaskLifecycle exists");
+    if lifecycle.state == TaskLifecycleState::Active {
+        return;
+    }
+    let now = now_rfc3339();
+    TaskLifecycleRepo::transition_task_lifecycle(
+        &*fixture.db,
+        TransitionTaskLifecycle {
+            id: new_uuid_v4(),
+            task_id: fixture.task_id.clone(),
+            expected_task_version: task.version,
+            expected_lifecycle_version: lifecycle.version,
+            expected_state: lifecycle.state,
+            to_state: TaskLifecycleState::Active,
+            cause_kind: "system".to_owned(),
+            cause_ref: None,
+            reason_kind: None,
+            reason_ref: None,
+            gate_evaluation_id: None,
+            idempotency_key: format!("test-activate-without-block:{}", lifecycle.version),
+            updated_at: now.clone(),
+            event: CreateDomainEvent {
+                id: new_uuid_v4(),
+                event_type: "task.lifecycle_changed".to_owned(),
+                entity_type: "task".to_owned(),
+                entity_id: fixture.task_id.clone(),
+                actor_type: "system".to_owned(),
+                actor_id: None,
+                scope_type: "task".to_owned(),
+                scope_id: fixture.task_id.clone(),
+                correlation_id: new_uuid_v4(),
+                causation_id: None,
+                causation_depth: 0,
+                dedupe_key: Some(format!(
+                    "task-lifecycle:{}:test-activate-without-block:{}",
+                    fixture.task_id, lifecycle.version
+                )),
+                payload_json: json!({
+                    "task_id": fixture.task_id,
+                    "to_state": "active",
+                })
+                .to_string(),
+                created_at: now,
+            },
+        },
+    )
+    .await
+    .expect("aggregate lifecycle block clears");
+}
+
 #[tokio::test]
 async fn typed_executor_unavailable_does_not_consume_the_cognitive_failure_budget() {
     let fixture = fixture(Some(&rfc3339_after(60))).await;
@@ -854,4 +916,191 @@ async fn missing_retry_at_fails_closed_without_a_repeated_execution() {
     .expect("fail-closed fallback event exists");
     let payload: Value = serde_json::from_str(&payload).expect("event payload is JSON");
     assert_eq!(payload["reason"], "chain_exhausted");
+}
+
+#[tokio::test]
+async fn active_task_future_availability_never_admits_a_fresh_execution() {
+    let retry_at = rfc3339_after(600);
+    let fixture = fixture(Some(&retry_at)).await;
+    activate_without_aggregate_block(&fixture).await;
+    let dispatcher = dispatcher(&fixture);
+    for _ in 0..2 {
+        tokio::time::timeout(StdDuration::from_secs(60), dispatcher.check_once())
+            .await
+            .expect("dispatcher tick is bounded")
+            .expect("dispatcher tick succeeds");
+    }
+    assert_eq!(execution_count(&fixture).await, 1);
+    assert_eq!(child_execution_count(&fixture).await, 0);
+
+    let preflight =
+        TaskLifecycleService::new(Arc::clone(&fixture.db), Arc::clone(&fixture.event_bus))
+            .launch_preflight(&fixture.task_id)
+            .await
+            .expect("preflight loads");
+    let unit = preflight
+        .work_units
+        .iter()
+        .find(|unit| unit.work_unit_id == fixture.work_unit_id)
+        .expect("exact WorkUnit appears in preflight");
+    assert_eq!(unit.state, "waiting_dependency");
+    assert!(!unit.readiness.runnable);
+    assert!(unit
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("unavailable until")));
+    let work_unit = WorkUnitRepo::get_by_id(&*fixture.db, &fixture.work_unit_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let admission = fixture
+        .task_service
+        .launch_work_unit_execution(
+            &work_unit.id,
+            work_unit.version,
+            "Try the exact waiting work".to_owned(),
+            Vec::new(),
+            None,
+        )
+        .await;
+    assert!(matches!(admission,
+        Err(services::ServiceError::Conflict(message)) if message.contains("executor is unavailable until")));
+    assert_eq!(execution_count(&fixture).await, 1);
+}
+
+#[tokio::test]
+async fn active_task_due_availability_renews_the_same_actor_once() {
+    let fixture = fixture(Some(&rfc3339_after(-60))).await;
+    activate_without_aggregate_block(&fixture).await;
+    tokio::time::timeout(
+        StdDuration::from_secs(60),
+        dispatcher(&fixture).check_once(),
+    )
+    .await
+    .expect("dispatcher tick is bounded")
+    .expect("dispatcher tick succeeds");
+    assert_eq!(
+        child_execution_count(&fixture).await,
+        1,
+        "the due typed deadline starts one same-Agent follow-up"
+    );
+    let child: (String, Option<String>) = sqlx::query_as(
+        "SELECT actor_id, parent_execution_id FROM execution
+         WHERE parent_execution_id = ? ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(&fixture.origin_execution_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("child Execution loads");
+    assert_eq!(child.0, fixture.origin_agent_id);
+    assert_eq!(
+        child.1.as_deref(),
+        Some(fixture.origin_execution_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn active_task_due_availability_respects_paused_and_revoked_authority() {
+    let paused = fixture(Some(&rfc3339_after(-60))).await;
+    activate_without_aggregate_block(&paused).await;
+    AgentRepo::set_paused(&*paused.db, &paused.origin_agent_id, true)
+        .await
+        .expect("origin Agent pauses");
+    tokio::time::timeout(StdDuration::from_secs(60), dispatcher(&paused).check_once())
+        .await
+        .expect("dispatcher tick is bounded")
+        .expect("dispatcher tick succeeds");
+    assert_eq!(child_execution_count(&paused).await, 0);
+
+    let revoked = fixture(Some(&rfc3339_after(-60))).await;
+    activate_without_aggregate_block(&revoked).await;
+    sqlx::query(
+        "UPDATE task_coordination SET revoked_at = ?, revoke_reason = 'test' WHERE task_id = ?",
+    )
+    .bind(now_rfc3339())
+    .bind(&revoked.task_id)
+    .execute(revoked.db.pool())
+    .await
+    .expect("coordination revocation persists");
+    tokio::time::timeout(
+        StdDuration::from_secs(60),
+        dispatcher(&revoked).check_once(),
+    )
+    .await
+    .expect("dispatcher tick is bounded")
+    .expect("dispatcher tick succeeds");
+    assert_eq!(child_execution_count(&revoked).await, 0);
+}
+
+#[tokio::test]
+async fn explicit_follow_up_recovers_unknown_availability_without_resetting_history() {
+    for retry_at in [None, Some("invalid-deadline")] {
+        let fixture = fixture(retry_at).await;
+        let key = format!("operator-retry:{}", fixture.origin_execution_id);
+        let message = "Explicitly retry this exact same-Agent WorkUnit".to_owned();
+        let launch = fixture
+            .task_service
+            .follow_up_execution(
+                fixture.origin_execution_id.clone(),
+                message.clone(),
+                Some(fixture.origin_agent_id.clone()),
+                None,
+                key.clone(),
+            )
+            .await
+            .expect("explicit exact follow-up admits despite unknown automatic deadline");
+        assert!(!launch.idempotent_replay);
+        assert_eq!(
+            launch.execution.actor_ref(),
+            Some(ActorRef::Agent(fixture.origin_agent_id.clone()))
+        );
+        assert_eq!(
+            launch.execution.parent_execution_id.as_deref(),
+            Some(fixture.origin_execution_id.as_str())
+        );
+        let replay = fixture
+            .task_service
+            .follow_up_execution(
+                fixture.origin_execution_id.clone(),
+                message,
+                Some(fixture.origin_agent_id.clone()),
+                None,
+                key,
+            )
+            .await
+            .expect("same explicit request replays");
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.execution.id, launch.execution.id);
+        assert_eq!(child_execution_count(&fixture).await, 1);
+        let origin = ExecutionRepo::get_by_id(&*fixture.db, &fixture.origin_execution_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(origin.status, ExecutionStatus::Failed);
+        assert_eq!(execution_count(&fixture).await, 2);
+    }
+}
+
+#[tokio::test]
+async fn active_task_due_availability_never_replays_an_uncertain_provider_start() {
+    let fixture = fixture(Some(&rfc3339_after(-60))).await;
+    activate_without_aggregate_block(&fixture).await;
+    DomainEventRepo::append_event(
+        &*fixture.db,
+        event(
+            "execution.provider_start_uncertain",
+            "execution",
+            &fixture.origin_execution_id,
+            &fixture.task_id,
+            &ActorRef::Agent(fixture.origin_agent_id.clone()),
+        ),
+    )
+    .await
+    .expect("exact uncertain provider Start is recorded");
+    dispatcher(&fixture)
+        .check_once()
+        .await
+        .expect("dispatcher checks safely");
+    assert_eq!(child_execution_count(&fixture).await, 0);
+    assert_eq!(execution_count(&fixture).await, 1);
 }

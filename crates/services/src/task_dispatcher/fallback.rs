@@ -147,13 +147,30 @@ impl TaskDispatcher {
         if execution.status != db::ExecutionStatus::Failed {
             return Ok(false);
         }
+        let Some(work_unit_id) = execution.work_unit_id.as_deref() else {
+            return Ok(false);
+        };
+        if !crate::executor_availability::execution_is_latest_for_work_unit(
+            &self.db,
+            &execution.id,
+            work_unit_id,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
         let Some(route) = unavailable_route(&execution)? else {
             return Ok(false);
         };
         if route.attempts.is_empty() || !route_attempts_exhausted(&route.attempts) {
             return Ok(false);
         }
-        if execution_has_uncertain_provider_start(&self.db, &execution.id).await? {
+        if crate::executor_availability::execution_has_uncertain_provider_start(
+            &self.db,
+            &execution.id,
+        )
+        .await?
+        {
             return Ok(false);
         }
 
@@ -540,35 +557,13 @@ impl TaskDispatcher {
         context: &FallbackContext,
         work_unit: &db::WorkUnit,
     ) -> Result<bool> {
-        let Some(agent) = AgentRepo::get_by_id(&*self.db, &context.origin_agent_id).await? else {
+        let Some(execution) = self
+            .task_service
+            .retry_executor_unavailable_same_agent(&context.origin_execution_id, work_unit)
+            .await?
+        else {
             return Ok(false);
         };
-        if agent.paused {
-            return Ok(false);
-        }
-        let prompt = work_unit
-            .execution_instructions
-            .clone()
-            .filter(|instructions| !instructions.trim().is_empty())
-            .unwrap_or_else(|| {
-                "Retry the same WorkUnit using its currently assigned Agent profile after the provider retry deadline. Keep the existing TaskRole and WorkUnit scope. Do not switch to a different Agent."
-                    .to_owned()
-            });
-        let execution = self
-            .task_service
-            .dispatch_role_follow_up_with_agent(
-                &context.task_id,
-                &work_unit.role,
-                context.origin_execution_id.clone(),
-                context.origin_agent_id.clone(),
-                prompt,
-                "executor_unavailable_retry_at",
-                format!(
-                    "executor-unavailable-same-agent:{}",
-                    context.origin_execution_id
-                ),
-            )
-            .await?;
         tracing::info!(
             task_id = %context.task_id,
             work_unit_id = %context.work_unit_id,
@@ -1088,22 +1083,6 @@ fn fallback_actor_is_distinct_and_non_coordinator(
     candidate_agent_id != origin_agent_id
         && !coordinator_actor
             .is_some_and(|actor| actor == &db::ActorRef::Agent(candidate_agent_id.to_owned()))
-}
-
-async fn execution_has_uncertain_provider_start(
-    db: &db::SqliteDb,
-    execution_id: &str,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM domain_event
-            WHERE entity_type = 'execution' AND entity_id = ?
-              AND event_type = 'execution.provider_start_uncertain'
-        )",
-    )
-    .bind(execution_id)
-    .fetch_one(db.pool())
-    .await?)
 }
 
 fn route_attempts_digest(attempts: &[Value]) -> Result<String> {

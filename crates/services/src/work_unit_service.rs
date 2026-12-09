@@ -1550,8 +1550,13 @@ impl WorkUnitService {
         .bind(id)
         .fetch_one(self.db.pool())
         .await?;
+        let executor_available =
+            !crate::executor_availability::work_unit_executor_availability(&self.db, &unit)
+                .await?
+                .blocks_readiness();
         let scope_ready = unit.status == WorkUnitStatus::Open
             && !awaiting_review_checkpoint
+            && executor_available
             && active_execution_ids.is_empty()
             && unsatisfied_dependency_ids.is_empty()
             && !awaiting_acceptance
@@ -1614,6 +1619,14 @@ impl WorkUnitService {
             .ok_or_else(|| not_found("work_unit", id))?;
         if current.version != expected_version || current.status != WorkUnitStatus::Open {
             return Err(db::DbError::VersionConflict.into());
+        }
+        if !crate::executor_availability::work_unit_executor_availability(&self.db, &current)
+            .await?
+            .fresh_admission_allowed()
+        {
+            return Err(invalid(
+                "WorkUnit executor availability defers fresh admission until its exact retry deadline; use the idempotent same-Agent follow-up path",
+            ));
         }
         let mut workspace_lock_keys = vec![format!("work-unit-workspace:{id}")];
         workspace_lock_keys.extend(

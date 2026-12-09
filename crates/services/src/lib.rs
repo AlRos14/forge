@@ -16,6 +16,7 @@ pub mod demo;
 pub mod diff;
 pub mod domain_event_service;
 pub mod embedded_daemon;
+pub(crate) mod executor_availability;
 pub mod external_api;
 pub mod external_sync;
 pub mod gate_engine;

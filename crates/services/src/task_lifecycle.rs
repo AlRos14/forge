@@ -195,6 +195,7 @@ impl TaskLifecycleService {
                 .filter(|dependency| !dependency.satisfied)
                 .map(|dependency| dependency.depends_on_work_unit_id.clone())
                 .collect::<Vec<_>>();
+            let mut executor_wait = None;
             let (allocation_eligible, agent_unavailable) = match unit.assigned_actor.as_ref() {
                 Some(db::ActorRef::Agent(agent_id)) => {
                     let active: i64 = sqlx::query_scalar(
@@ -212,6 +213,19 @@ impl TaskLifecycleService {
                     .fetch_one(self.db.pool())
                     .await?;
                     let agent = AgentRepo::get_by_id(&*self.db, agent_id).await?;
+                    if let Some(agent) = agent.as_ref() {
+                        let availability =
+                            crate::executor_availability::work_unit_executor_availability_for_agent(
+                                &self.db,
+                                &unit,
+                                agent,
+                                chrono::Utc::now(),
+                            )
+                            .await?;
+                        if availability.blocks_readiness() {
+                            executor_wait = availability.reason();
+                        }
+                    }
                     (
                         active != 0,
                         agent.is_none() || agent.as_ref().is_some_and(|agent| agent.paused),
@@ -477,6 +491,11 @@ impl TaskLifecycleService {
                 WorkUnitStatus::Open if review_barrier_message.is_some() => (
                     "awaiting_review_checkpoint",
                     review_barrier_message.as_deref(),
+                    None,
+                ),
+                WorkUnitStatus::Open if executor_wait.is_some() => (
+                    "waiting_dependency",
+                    executor_wait.as_deref(),
                     None,
                 ),
                 WorkUnitStatus::Open if !result_available => (

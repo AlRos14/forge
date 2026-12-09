@@ -323,7 +323,7 @@ fn harness_identity_matches_snapshot(
     )
 }
 
-fn harness_identity_matches_value(
+pub(crate) fn harness_identity_matches_value(
     agent_harness_kind: &str,
     agent_config_json: &str,
     agent_credential_ref: Option<&str>,

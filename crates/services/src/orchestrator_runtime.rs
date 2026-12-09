@@ -36,6 +36,9 @@ use crate::{
 };
 
 use crate::coordinator_outputs::{self, CoordinatorOutputKind};
+#[cfg(test)]
+use crate::executor_availability::executor_availability_hint_from_snapshot;
+use crate::executor_availability::{executor_availability_hint, ExecutorAvailabilityHint};
 use db::HandoffIntent;
 use serde::{Deserialize, Serialize};
 
@@ -980,6 +983,18 @@ impl OrchestratorRuntime {
                         | "execution.cancelled"
                 ) && !terminal_event_matches_execution(&event.event_type, &execution.status)
                 {
+                    return Ok(None);
+                }
+                if event.event_type == "execution.failed"
+                    && executor_availability_hint(&execution)
+                        != ExecutorAvailabilityHint::NotApplicable
+                {
+                    // Availability belongs to the exact worker retry/fallback
+                    // circuit. It is not a cognitive failure to coordinate.
+                    // Reclassifying at dispatch also retires historical queued
+                    // wakes before reserving an attempt or charging a turn.
+                    // Only the persisted typed route is authoritative here;
+                    // error strings and harness names cannot suppress failures.
                     return Ok(None);
                 }
                 if !execution_lifecycle_is_orchestrator_wake(
@@ -4610,53 +4625,6 @@ fn recent_page(limit: i64) -> PageRequest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExecutorAvailabilityHint {
-    NotApplicable,
-    MissingRetryAt,
-    InvalidRetryAt,
-    RetryAt(DateTime<Utc>),
-}
-
-/// Reads only the authoritative persisted routing snapshot. Assistant text,
-/// Execution.error, and event payload strings never classify availability.
-fn executor_availability_hint(execution: &db::Execution) -> ExecutorAvailabilityHint {
-    executor_availability_hint_from_snapshot(
-        &execution.status,
-        execution.executor_config_snapshot_json.as_deref(),
-    )
-}
-
-fn executor_availability_hint_from_snapshot(
-    status: &ExecutionStatus,
-    snapshot: Option<&str>,
-) -> ExecutorAvailabilityHint {
-    if status != &ExecutionStatus::Failed {
-        return ExecutorAvailabilityHint::NotApplicable;
-    }
-    let Some(snapshot) = snapshot.and_then(|raw| serde_json::from_str::<Value>(raw).ok()) else {
-        return ExecutorAvailabilityHint::NotApplicable;
-    };
-    let Some(routing) = snapshot.get(executors::ROUTING_SNAPSHOT_KEY) else {
-        return ExecutorAvailabilityHint::NotApplicable;
-    };
-    if routing
-        .pointer("/disposition/failure_class")
-        .and_then(Value::as_str)
-        != Some("executor_unavailable")
-    {
-        return ExecutorAvailabilityHint::NotApplicable;
-    }
-    match routing.pointer("/disposition/retry_at") {
-        None | Some(Value::Null) => ExecutorAvailabilityHint::MissingRetryAt,
-        Some(Value::String(retry_at)) => match DateTime::parse_from_rfc3339(retry_at) {
-            Ok(retry_at) => ExecutorAvailabilityHint::RetryAt(retry_at.with_timezone(&Utc)),
-            Err(_) => ExecutorAvailabilityHint::InvalidRetryAt,
-        },
-        Some(_) => ExecutorAvailabilityHint::InvalidRetryAt,
-    }
-}
-
 /// Returns the exact durable `available_at` for an availability wake. Valid
 /// future deadlines are preserved; a due deadline becomes available now. A
 /// missing or malformed deadline uses one bounded 15-minute park so it cannot
@@ -6768,6 +6736,181 @@ mod tests {
             .expect("HarnessSession count is queryable");
         assert_eq!(executions, 0);
         assert_eq!(sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn availability_worker_failures_never_wake_coordinator_or_replay_queued_turns() {
+        use db::{CreateExecution, ExecutionRepo};
+
+        let pool = db::create_sqlite_pool("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let database = Arc::new(db::SqliteDb::new(pool));
+        let event_bus = Arc::new(EventBus::new(16));
+        let owner = test_user(&database, "Availability routing owner").await;
+        let project = test_project(&database, &owner).await;
+        let task = test_task(&database, &project, "Availability is not cognitive work").await;
+        let role = test_orchestrator_role(
+            &database,
+            &task,
+            Some(CoordinationMode::Collaborative),
+            "{}",
+        )
+        .await;
+        test_membership(&database, &role, &owner, RoleMembershipStatus::Active).await;
+        let service = Arc::new(TaskService::new(
+            Arc::clone(&database),
+            Arc::clone(&event_bus),
+        ));
+        let runtime = OrchestratorRuntime::new(Arc::clone(&database), event_bus, service);
+        let mut legacy_event = None;
+        let mut worker_count = 0;
+        // All harnesses supply the same trusted routing disposition. Neither
+        // their name nor future/due/missing/malformed deadlines justify a new
+        // cognitive turn from an availability failure.
+        for harness in [
+            "codex",
+            "claude-code",
+            "opencode",
+            "cursor",
+            "ordinary-worker",
+        ] {
+            let unavailable = harness != "ordinary-worker";
+            for retry_at in [
+                json!("2099-01-01T00:00:00Z"),
+                json!("2020-01-01T00:00:00Z"),
+                Value::Null,
+                json!("invalid-deadline"),
+            ] {
+                let now = now_rfc3339();
+                let id = new_uuid_v4();
+                ExecutionRepo::create(
+                    &*database,
+                    CreateExecution {
+                        id: id.clone(),
+                        task_id: task.clone(),
+                        agent_id: None,
+                        actor_ref: Some(ActorRef::Human(owner.clone())),
+                        role: "implementer".to_owned(),
+                        status: ExecutionStatus::Failed,
+                        stop_reason: None,
+                        stopped_by: None,
+                        resume_policy: None,
+                        stopped_at: None,
+                        parent_execution_id: None,
+                        harness_session_id: None,
+                        agent_message_id: None,
+                        last_activity_at: None,
+                        summary: None,
+                        logs_path: None,
+                        before_sha: None,
+                        after_sha: None,
+                        error: Some(if unavailable {
+                            "ordinary-looking failure message".to_owned()
+                        } else {
+                            "usage exhausted; cooldown 900s".to_owned()
+                        }),
+                        executor_config_snapshot_json: Some(
+                            json!({
+                                "executor_type": harness,
+                                "routing": {"disposition": {
+                                    "failure_class": if unavailable {
+                                        "executor_unavailable"
+                                    } else {
+                                        "task_failed"
+                                    },
+                                    "retry_at": retry_at
+                                }}
+                            })
+                            .to_string(),
+                        ),
+                        workspace_id: None,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+                let event = DomainEventRepo::append_event(
+                    &*database,
+                    db::CreateDomainEvent {
+                        id: new_uuid_v4(),
+                        event_type: "execution.failed".to_owned(),
+                        entity_type: "execution".to_owned(),
+                        entity_id: id,
+                        actor_type: "system".to_owned(),
+                        actor_id: None,
+                        scope_type: "task".to_owned(),
+                        scope_id: task.clone(),
+                        correlation_id: new_uuid_v4(),
+                        causation_id: None,
+                        causation_depth: 0,
+                        dedupe_key: None,
+                        payload_json: "{}".to_owned(),
+                        created_at: now,
+                    },
+                )
+                .await
+                .unwrap();
+                if unavailable {
+                    assert!(runtime.classify_event(&event).await.unwrap().is_none());
+                    legacy_event.get_or_insert(event);
+                } else {
+                    assert!(runtime.classify_event(&event).await.unwrap().is_some());
+                }
+                worker_count += 1;
+            }
+        }
+        let admitted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orchestrator_wake")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(admitted, 0);
+        let event = legacy_event.unwrap();
+        // Model the stale queue produced by an older runtime. Admission and
+        // event delivery can race an upgrade, so dispatch must reclassify too.
+        assert_eq!(
+            runtime
+                .admit_signal(
+                    &event,
+                    WakeSignal {
+                        work_unit_id: None,
+                        target: WakeTarget::Task
+                    },
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            runtime.dispatch_one().await.unwrap(),
+            DispatchOutcome::Retried
+        ));
+        let wake_state: String =
+            sqlx::query_scalar("SELECT state FROM orchestrator_wake WHERE event_id = ?")
+                .bind(&event.id)
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(wake_state, "failed");
+        let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orchestrator_wake_execution")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        let executions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM execution WHERE task_id = ?")
+                .bind(&task)
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        let charges: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM task_orchestration_turn_receipt")
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(attempts, 0);
+        assert_eq!(executions, worker_count);
+        assert_eq!(charges, 0);
+        assert!(runtime.classify_event(&event).await.unwrap().is_none());
     }
 
     #[tokio::test]

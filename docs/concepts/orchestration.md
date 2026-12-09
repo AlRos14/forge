@@ -142,12 +142,37 @@ path. Structured retry delays and exhausted account-window reset timestamps
 supply the wait deadline. Unknown reset information uses the normal bounded
 cooldown; Forge does not guess a reset time from human-readable clock text.
 When multiple account windows are exhausted, the wait covers all of them.
+The common router also treats a zero quota retry delay as an unknown reset
+and applies its existing bounded cooldown, for every harness.
 
 Persisted routing records retain the `executor_unavailable` disposition and
 retry deadline. Waiting does not start another Execution or coordination turn.
+Worker availability failures do not create generic coordinator wakes: quota,
+cooldown and unavailable executors belong to the exact retry/fallback circuit,
+regardless of harness. Dispatch reclassifies the original durable event, so an
+older queued availability wake is closed before reserving another attempt or
+charging a coordinator turn. Historical Executions and charges remain recorded.
+The worker wait is bound to the newest Execution for the exact current
+WorkUnit revision, Actor and Agent profile. It does not depend on the aggregate
+Task remaining blocked: another WorkUnit or coordinator may keep that Task
+active. Future deadlines withhold readiness, workspace preparation and fresh
+admission, including range-review WorkUnits. A missing or malformed worker
+deadline withholds fresh admission until valid routing evidence or an explicit
+assignment/profile change exists. A current authorized operator can also use
+`POST /executions/{id}/follow-up` to request one explicit same-Agent child from
+that exact failed Execution, with an idempotency key. This is a new deliberate
+admission through the normal scope, membership, dispatch, lease and provider
+checks; it does not erase the old failure or refund any budget. Automatic
+retry never infers this operator decision.
+
+A past deadline renews the exact failed Execution through the existing
+idempotent same-Agent follow-up path. A newer
+attempt or a different current assignment/profile supersedes the old wait.
 After the deadline, normal admission revalidates the exact Actor, WorkUnit,
-TaskRole, authorization, dispatch, lifecycle and provider-Start authority. A
-same-Agent retry needs no cross-Agent fallback grant. Moving to a different
+TaskRole, authorization, dispatch, lifecycle and provider-Start authority.
+A due deadline is not a workspace repair or new authority: exact source results
+and ready Workspaces with valid leases are still required by normal admission.
+A same-Agent retry needs no cross-Agent fallback grant. Moving to a different
 Agent still requires the current explicit fallback policy. Unknown or invalid
 scope, an uncertain provider start, and unrelated Task blocks remain fenced.
 

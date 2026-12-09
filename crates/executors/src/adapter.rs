@@ -595,12 +595,22 @@ impl FallbackExecutor {
         }
     }
 
-    fn note_exhausted(&self, account_key: &str, retry_after: Option<std::time::Duration>) {
-        let cooldown = retry_after.unwrap_or(DEFAULT_ACCOUNT_COOLDOWN);
+    fn note_exhausted(
+        &self,
+        account_key: &str,
+        retry_after: Option<std::time::Duration>,
+    ) -> std::time::Duration {
+        // A fresh quota rejection cannot authorize an immediate hot retry.
+        // Missing/zero reset hints share the existing bounded default across
+        // every adapter; positive provider deadlines remain unchanged.
+        let cooldown = retry_after
+            .filter(|delay| !delay.is_zero())
+            .unwrap_or(DEFAULT_ACCOUNT_COOLDOWN);
         self.cooldowns
             .lock()
             .expect("cooldown lock poisoned")
             .insert(account_key.to_owned(), std::time::Instant::now() + cooldown);
+        cooldown
     }
 
     fn cancellation_state(&self, execution_id: &str) -> Arc<CancellationState> {
@@ -867,11 +877,12 @@ impl TaskExecutor for FallbackExecutor {
                     Err(error) if error.is_availability() => {
                         let (outcome, retry_after, reason) = match &error {
                             ExecutorError::UsageExhausted { retry_after, usage } => {
-                                self.note_exhausted(&candidate.account_key, *retry_after);
+                                let retry_after =
+                                    self.note_exhausted(&candidate.account_key, *retry_after);
                                 absorb(&mut aggregated_usage, usage);
                                 (
                                     crate::config::RouteAttemptOutcome::UsageExhausted,
-                                    retry_after.unwrap_or(DEFAULT_ACCOUNT_COOLDOWN),
+                                    retry_after,
                                     "usage exhausted".to_owned(),
                                 )
                             }
@@ -1571,6 +1582,36 @@ mod tests {
             Some(crate::ExecutionFailureClass::TaskFailed)
         );
         assert_eq!(*calls.lock().unwrap(), vec!["model-a"]);
+    }
+
+    #[tokio::test]
+    async fn zero_quota_retry_hint_uses_bounded_default_without_respawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) = fallback_executor(&[(
+            "model-a",
+            ScriptedBehavior::Exhausted {
+                retry_after_ms: 0,
+                usage_output_tokens: 0,
+            },
+        )]);
+        let first = executor
+            .execute(routed_ctx("exec-zero-1", dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.failure_class,
+            Some(crate::ExecutionFailureClass::ExecutorUnavailable)
+        );
+        assert!(first.retry_after.unwrap() > std::time::Duration::from_secs(60));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let second = executor
+            .execute(routed_ctx("exec-zero-2", dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(second.route_attempts.iter().all(|attempt| {
+            attempt.outcome == crate::config::RouteAttemptOutcome::SkippedCooldown
+        }));
     }
 
     #[tokio::test]

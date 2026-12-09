@@ -1,6 +1,81 @@
 use super::*;
 
 impl TaskService {
+    /// Renew one exact due typed executor-availability deadline through the
+    /// canonical idempotent follow-up path. The origin must still be the newest
+    /// attempt for this exact open WorkUnit, and the current assignment must
+    /// still be the same pending Actor.
+    pub(crate) async fn retry_executor_unavailable_same_agent(
+        &self,
+        origin_execution_id: &str,
+        work_unit: &db::WorkUnit,
+    ) -> Result<Option<Execution>> {
+        let Some(origin) = ExecutionRepo::get_by_id(&*self.db, origin_execution_id).await? else {
+            return Ok(None);
+        };
+        if origin.status != ExecutionStatus::Failed
+            || origin.task_id != work_unit.task_id
+            || origin.work_unit_id.as_deref() != Some(work_unit.id.as_str())
+            || origin.work_unit_version != Some(work_unit.version)
+            || origin.role != work_unit.role
+        {
+            return Ok(None);
+        }
+        if !crate::executor_availability::execution_is_latest_for_work_unit(
+            &self.db,
+            origin_execution_id,
+            &work_unit.id,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        if crate::executor_availability::execution_has_uncertain_provider_start(
+            &self.db,
+            origin_execution_id,
+        )
+        .await?
+        {
+            return Ok(None);
+        }
+        match crate::executor_availability::executor_availability_hint(&origin) {
+            crate::executor_availability::ExecutorAvailabilityHint::RetryAt(retry_at)
+                if retry_at <= chrono::Utc::now() => {}
+            _ => return Ok(None),
+        }
+        let Some(db::ActorRef::Agent(agent_id)) = work_unit.assigned_actor.as_ref() else {
+            return Ok(None);
+        };
+        if origin.actor_ref() != Some(db::ActorRef::Agent(agent_id.clone())) {
+            return Ok(None);
+        }
+        if let Some(coordination) =
+            db::TaskCoordinationRepo::get_task_coordination(&*self.db, &work_unit.task_id).await?
+        {
+            if coordination.revoked_at.is_some() || coordination.team_stale {
+                return Ok(None);
+            }
+        }
+        let Some(agent) = AgentRepo::get_by_id(&*self.db, agent_id).await? else {
+            return Ok(None);
+        };
+        if agent.paused {
+            return Ok(None);
+        }
+        let execution = self
+            .dispatch_role_follow_up_with_agent(
+                &work_unit.task_id,
+                &work_unit.role,
+                origin.id.clone(),
+                agent_id.clone(),
+                crate::executor_availability::same_agent_retry_prompt(work_unit),
+                "executor_unavailable_retry_at",
+                crate::executor_availability::same_agent_retry_idempotency_key(&origin.id),
+            )
+            .await?;
+        Ok(Some(execution))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn dispatch_role_follow_up(
         &self,

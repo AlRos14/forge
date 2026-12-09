@@ -401,6 +401,42 @@ impl TaskService {
         if agent.paused {
             return Err(ServiceError::AgentPaused { agent_id });
         }
+        match crate::executor_availability::work_unit_executor_availability_for_agent(
+            &self.db,
+            &work_unit,
+            &agent,
+            chrono::Utc::now(),
+        )
+        .await?
+        {
+            crate::executor_availability::WorkUnitExecutorAvailability::Available => {}
+            crate::executor_availability::WorkUnitExecutorAvailability::WaitingUntil {
+                retry_at,
+                ..
+            } => {
+                return Err(ServiceError::Conflict(format!(
+                    "WorkUnit executor is unavailable until {}; fresh admission is deferred",
+                    retry_at.to_rfc3339()
+                )));
+            }
+            crate::executor_availability::WorkUnitExecutorAvailability::RetryDue { .. } => {
+                return Err(ServiceError::Conflict(
+                    "WorkUnit executor deadline is due; progress requires the idempotent same-Agent follow-up path"
+                        .to_owned(),
+                ));
+            }
+            crate::executor_availability::WorkUnitExecutorAvailability::MissingRetryAt {
+                ..
+            }
+            | crate::executor_availability::WorkUnitExecutorAvailability::InvalidRetryAt {
+                ..
+            } => {
+                return Err(ServiceError::Conflict(
+                    "WorkUnit executor typed unavailability has no usable retry deadline; fresh admission is withheld"
+                        .to_owned(),
+                ));
+            }
+        }
         if !crate::agent_capacity::has_running_execution_capacity(&self.db, &agent).await? {
             return Err(db::DbError::AgentAtCapacity.into());
         }
