@@ -27,7 +27,7 @@ increase its limits, assign its work or launch its Agents during this change.
 - [x] A16: one actionable current step, direct controls and separated diagnostics.
 - [x] A17: exact Human retry-exhaustion override through Proposal/Decision authority.
 - [x] Required docs, migration and meaningful positive/negative regressions authored (Rust execution pending GitHub).
-- [ ] Frontend validation; Rust NOT RUN locally.
+- [x] Frontend validation: GitHub Web PASS on 2af3623f (lint, typecheck, unit, build, browser smoke); Rust NOT RUN locally.
 - [ ] Commit and push; exact-head GitHub validation/build; resolve failures.
 - [ ] Backup, install and restart without unblocking FP-003; verify current state.
 
@@ -89,3 +89,11 @@ intentional index replacement, and an API assertion expecting 15 remaining
 rounds instead of the new default's 63. Those concrete failures are corrected;
 Rust validation of the next commit remains pending GitHub. No failing runtime
 bundle is installed, and no existing Task budget/decision has been changed.
+
+
+GitHub Web and bundle build also PASS on 2af3623f. The next Clippy pass
+identified two appended impl blocks after test modules and a preexisting
+unhandled dispatcher Result in the quota test. Move the implementations before
+tests and assert that Result; these corrections do not change runtime behavior.
+Rebuild the resulting exact commit for the early local rollout. Full Rust CI
+remains a separate pending validation and will not delay the owner's UI trial.

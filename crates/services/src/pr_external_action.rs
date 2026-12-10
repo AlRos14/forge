@@ -1495,6 +1495,110 @@ async fn git_push_cas(
     })
 }
 
+impl PrExternalActionService {
+    /// A read-only local preview of the exact immutable external action inputs.
+    /// No remote fetch, push, comment or credential access is performed.
+    pub async fn preview(
+        &self,
+        task_id: &str,
+        action_id: &str,
+    ) -> Result<api_types::PrActionPreview> {
+        let action = PrExternalActionRepo::get_pr_external_action(&*self.db, action_id)
+            .await?
+            .filter(|action| action.task_id == task_id)
+            .ok_or_else(|| ServiceError::not_found("pr external action", action_id))?;
+        let admission = self.load_admission(&action.admission_id).await?;
+        let key = RemotePrAdmissionKey::from_admission(&admission)?;
+        let content = match action.kind {
+            PrExternalActionKind::PostComment => {
+                let id = action
+                    .summary_artifact_id
+                    .as_deref()
+                    .ok_or_else(|| action_error(CODE_NOT_AUTHORIZED, "No summary is pinned"))?;
+                let artifact = CollaborationRepo::get_artifact(&*self.db, id)
+                    .await?
+                    .filter(|artifact| artifact.task_id == task_id)
+                    .ok_or_else(|| ServiceError::not_found("summary Artifact", id))?;
+                let content = artifact.content.ok_or_else(|| {
+                    action_error(CODE_NOT_AUTHORIZED, "Summary content is unavailable")
+                })?;
+                if Some(verify_summary(id, &content)?) != action.body_digest {
+                    return Err(action_error(
+                        CODE_NOT_AUTHORIZED,
+                        "The summary no longer matches its pinned digest",
+                    ));
+                }
+                content
+            }
+            PrExternalActionKind::PushUpdate => {
+                let head = action
+                    .subject_commit_sha
+                    .as_deref()
+                    .filter(|sha| {
+                        sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .ok_or_else(|| {
+                        action_error(CODE_NOT_AUTHORIZED, "No exact subject SHA is pinned")
+                    })?;
+                let base = action
+                    .expected_remote_head_sha
+                    .as_deref()
+                    .filter(|sha| {
+                        sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .ok_or_else(|| {
+                        action_error(CODE_NOT_AUTHORIZED, "No exact remote SHA is pinned")
+                    })?;
+                if head != admission.admitted_source_sha {
+                    return Err(action_error(
+                        CODE_NOT_AUTHORIZED,
+                        "The subject differs from the admission",
+                    ));
+                }
+                let (directory, _) = self.push_target(&admission).await?;
+                let output = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    Command::new("git")
+                        .current_dir(directory)
+                        .args([
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--binary",
+                            base,
+                            head,
+                            "--",
+                        ])
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await
+                .map_err(|_| ServiceError::invalid_operation("Exact diff preview timed out"))?
+                .map_err(|_| {
+                    ServiceError::invalid_operation("Exact diff preview could not start")
+                })?;
+                if !output.status.success() || output.stdout.len() > 1024 * 1024 {
+                    return Err(ServiceError::invalid_operation("The exact diff is unavailable or exceeds the 1 MiB inline preview limit; inspect it in the repository before approving through the API"));
+                }
+                String::from_utf8(output.stdout).map_err(|_| {
+                    ServiceError::invalid_operation("The exact diff preview is not UTF-8")
+                })?
+            }
+        };
+        Ok(api_types::PrActionPreview {
+            action_id: action.id,
+            action_version: action.version,
+            repo_id: key.repo_id,
+            remote_repository: admission.remote_repo_identity,
+            kind: action.kind.to_string(),
+            subject_commit_sha: action.subject_commit_sha,
+            expected_remote_head_sha: action.expected_remote_head_sha,
+            content_digest: hex::encode(Sha256::digest(content.as_bytes())),
+            content,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -1686,109 +1790,5 @@ mod multirepo_lane_c_tests {
         assert_eq!(payload["task_id"], key.task_id);
         assert_eq!(payload["admission_id"], key.admission_id);
         assert_eq!(payload["repo_id"], key.repo_id);
-    }
-}
-
-impl PrExternalActionService {
-    /// A read-only local preview of the exact immutable external action inputs.
-    /// No remote fetch, push, comment or credential access is performed.
-    pub async fn preview(
-        &self,
-        task_id: &str,
-        action_id: &str,
-    ) -> Result<api_types::PrActionPreview> {
-        let action = PrExternalActionRepo::get_pr_external_action(&*self.db, action_id)
-            .await?
-            .filter(|action| action.task_id == task_id)
-            .ok_or_else(|| ServiceError::not_found("pr external action", action_id))?;
-        let admission = self.load_admission(&action.admission_id).await?;
-        let key = RemotePrAdmissionKey::from_admission(&admission)?;
-        let content = match action.kind {
-            PrExternalActionKind::PostComment => {
-                let id = action
-                    .summary_artifact_id
-                    .as_deref()
-                    .ok_or_else(|| action_error(CODE_NOT_AUTHORIZED, "No summary is pinned"))?;
-                let artifact = CollaborationRepo::get_artifact(&*self.db, id)
-                    .await?
-                    .filter(|artifact| artifact.task_id == task_id)
-                    .ok_or_else(|| ServiceError::not_found("summary Artifact", id))?;
-                let content = artifact.content.ok_or_else(|| {
-                    action_error(CODE_NOT_AUTHORIZED, "Summary content is unavailable")
-                })?;
-                if Some(verify_summary(id, &content)?) != action.body_digest {
-                    return Err(action_error(
-                        CODE_NOT_AUTHORIZED,
-                        "The summary no longer matches its pinned digest",
-                    ));
-                }
-                content
-            }
-            PrExternalActionKind::PushUpdate => {
-                let head = action
-                    .subject_commit_sha
-                    .as_deref()
-                    .filter(|sha| {
-                        sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                    .ok_or_else(|| {
-                        action_error(CODE_NOT_AUTHORIZED, "No exact subject SHA is pinned")
-                    })?;
-                let base = action
-                    .expected_remote_head_sha
-                    .as_deref()
-                    .filter(|sha| {
-                        sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-                    })
-                    .ok_or_else(|| {
-                        action_error(CODE_NOT_AUTHORIZED, "No exact remote SHA is pinned")
-                    })?;
-                if head != admission.admitted_source_sha {
-                    return Err(action_error(
-                        CODE_NOT_AUTHORIZED,
-                        "The subject differs from the admission",
-                    ));
-                }
-                let (directory, _) = self.push_target(&admission).await?;
-                let output = tokio::time::timeout(
-                    Duration::from_secs(30),
-                    Command::new("git")
-                        .current_dir(directory)
-                        .args([
-                            "diff",
-                            "--no-ext-diff",
-                            "--no-textconv",
-                            "--binary",
-                            base,
-                            head,
-                            "--",
-                        ])
-                        .kill_on_drop(true)
-                        .output(),
-                )
-                .await
-                .map_err(|_| ServiceError::invalid_operation("Exact diff preview timed out"))?
-                .map_err(|_| {
-                    ServiceError::invalid_operation("Exact diff preview could not start")
-                })?;
-                if !output.status.success() || output.stdout.len() > 1024 * 1024 {
-                    return Err(ServiceError::invalid_operation("The exact diff is unavailable or exceeds the 1 MiB inline preview limit; inspect it in the repository before approving through the API"));
-                }
-                String::from_utf8(output.stdout).map_err(|_| {
-                    ServiceError::invalid_operation("The exact diff preview is not UTF-8")
-                })?
-            }
-        };
-        Ok(api_types::PrActionPreview {
-            action_id: action.id,
-            action_version: action.version,
-            repo_id: key.repo_id,
-            remote_repository: admission.remote_repo_identity,
-            kind: action.kind.to_string(),
-            subject_commit_sha: action.subject_commit_sha,
-            expected_remote_head_sha: action.expected_remote_head_sha,
-            content_digest: hex::encode(Sha256::digest(content.as_bytes())),
-            content,
-        })
     }
 }

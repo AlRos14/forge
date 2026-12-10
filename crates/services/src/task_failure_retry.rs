@@ -1293,6 +1293,61 @@ fn parse_payload(event: &DomainEvent) -> Value {
     serde_json::from_str(&event.payload_json).unwrap_or(Value::Null)
 }
 
+impl TaskFailureRetryService {
+    pub async fn pending_exhaustions(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<api_types::RetryExhaustionResponse>> {
+        let rows=sqlx::query("SELECT receipt.id,receipt.failure_kind,receipt.failure_ref,t.version FROM task_failure_retry_receipt receipt JOIN task t ON t.id=receipt.task_id JOIN task_lifecycle lifecycle ON lifecycle.task_id=t.id WHERE t.id=? AND t.deleted_at IS NULL AND lifecycle.state='blocked' AND lifecycle.reason_kind='retry_budget_exhausted' AND receipt.disposition='exhausted' AND NOT EXISTS(SELECT 1 FROM task_retry_override o WHERE o.exhaustion_receipt_id=receipt.id) ORDER BY receipt.created_at,receipt.id")
+            .bind(task_id).fetch_all(self.db.pool()).await?;
+        let mut result = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let failure_kind: String = row.try_get("failure_kind")?;
+            let action = retry_override_action(&failure_kind, &id);
+            let proposal=sqlx::query("SELECT p.id,p.content_version,(SELECT d.id FROM decision d WHERE d.proposal_id=p.id AND d.task_id=p.task_id AND d.proposal_version=p.content_version AND d.outcome='approve' AND d.policy_ref=? AND d.policy_version=? AND d.policy_digest=? ORDER BY d.created_at DESC,d.id DESC LIMIT 1) AS decision_id FROM proposal p WHERE p.task_id=? AND p.action=? AND p.target_kind='task' AND p.target_id=? AND p.required_policy_ref=? AND p.required_policy_version=? AND p.required_policy_digest=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1")
+                .bind(OVERRIDE_POLICY_REF).bind(OVERRIDE_POLICY_VERSION).bind(override_policy_digest()).bind(task_id).bind(&action).bind(task_id).bind(OVERRIDE_POLICY_REF).bind(OVERRIDE_POLICY_VERSION).bind(override_policy_digest()).fetch_optional(self.db.pool()).await?;
+            result.push(api_types::RetryExhaustionResponse {
+                id,
+                failure_kind,
+                failure_ref: row.try_get("failure_ref")?,
+                task_version: row.try_get("version")?,
+                action,
+                policy_ref: OVERRIDE_POLICY_REF.to_owned(),
+                policy_version: OVERRIDE_POLICY_VERSION,
+                policy_digest: override_policy_digest(),
+                proposal_id: proposal.as_ref().map(|row| row.try_get("id")).transpose()?,
+                proposal_version: proposal
+                    .as_ref()
+                    .map(|row| row.try_get("content_version"))
+                    .transpose()?,
+                decision_id: proposal
+                    .as_ref()
+                    .map(|row| row.try_get::<Option<String>, _>("decision_id"))
+                    .transpose()?
+                    .flatten(),
+            });
+        }
+        Ok(result)
+    }
+
+    pub async fn authorize_human_retry_override(
+        &self,
+        task_id: &str,
+        receipt_id: &str,
+        decision_id: &str,
+        user_id: &str,
+    ) -> Result<TaskLifecycleTransitionResult> {
+        if let Some(event) = self
+            .persist_retry_exhaustion_override(task_id, receipt_id, decision_id, Some(user_id))
+            .await?
+        {
+            DomainEventService::publish_committed_hint(&self.event_bus, &event);
+        }
+        self.resume_retry_exhaustion_effect(task_id).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3727,60 +3782,5 @@ mod tests {
         .await
         .expect("TaskMerge exhaustion count");
         assert_eq!(exhausted_task_merge, 0);
-    }
-}
-
-impl TaskFailureRetryService {
-    pub async fn pending_exhaustions(
-        &self,
-        task_id: &str,
-    ) -> Result<Vec<api_types::RetryExhaustionResponse>> {
-        let rows=sqlx::query("SELECT receipt.id,receipt.failure_kind,receipt.failure_ref,t.version FROM task_failure_retry_receipt receipt JOIN task t ON t.id=receipt.task_id JOIN task_lifecycle lifecycle ON lifecycle.task_id=t.id WHERE t.id=? AND t.deleted_at IS NULL AND lifecycle.state='blocked' AND lifecycle.reason_kind='retry_budget_exhausted' AND receipt.disposition='exhausted' AND NOT EXISTS(SELECT 1 FROM task_retry_override o WHERE o.exhaustion_receipt_id=receipt.id) ORDER BY receipt.created_at,receipt.id")
-            .bind(task_id).fetch_all(self.db.pool()).await?;
-        let mut result = Vec::new();
-        for row in rows {
-            let id: String = row.try_get("id")?;
-            let failure_kind: String = row.try_get("failure_kind")?;
-            let action = retry_override_action(&failure_kind, &id);
-            let proposal=sqlx::query("SELECT p.id,p.content_version,(SELECT d.id FROM decision d WHERE d.proposal_id=p.id AND d.task_id=p.task_id AND d.proposal_version=p.content_version AND d.outcome='approve' AND d.policy_ref=? AND d.policy_version=? AND d.policy_digest=? ORDER BY d.created_at DESC,d.id DESC LIMIT 1) AS decision_id FROM proposal p WHERE p.task_id=? AND p.action=? AND p.target_kind='task' AND p.target_id=? AND p.required_policy_ref=? AND p.required_policy_version=? AND p.required_policy_digest=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1")
-                .bind(OVERRIDE_POLICY_REF).bind(OVERRIDE_POLICY_VERSION).bind(override_policy_digest()).bind(task_id).bind(&action).bind(task_id).bind(OVERRIDE_POLICY_REF).bind(OVERRIDE_POLICY_VERSION).bind(override_policy_digest()).fetch_optional(self.db.pool()).await?;
-            result.push(api_types::RetryExhaustionResponse {
-                id,
-                failure_kind,
-                failure_ref: row.try_get("failure_ref")?,
-                task_version: row.try_get("version")?,
-                action,
-                policy_ref: OVERRIDE_POLICY_REF.to_owned(),
-                policy_version: OVERRIDE_POLICY_VERSION,
-                policy_digest: override_policy_digest(),
-                proposal_id: proposal.as_ref().map(|row| row.try_get("id")).transpose()?,
-                proposal_version: proposal
-                    .as_ref()
-                    .map(|row| row.try_get("content_version"))
-                    .transpose()?,
-                decision_id: proposal
-                    .as_ref()
-                    .map(|row| row.try_get::<Option<String>, _>("decision_id"))
-                    .transpose()?
-                    .flatten(),
-            });
-        }
-        Ok(result)
-    }
-
-    pub async fn authorize_human_retry_override(
-        &self,
-        task_id: &str,
-        receipt_id: &str,
-        decision_id: &str,
-        user_id: &str,
-    ) -> Result<TaskLifecycleTransitionResult> {
-        if let Some(event) = self
-            .persist_retry_exhaustion_override(task_id, receipt_id, decision_id, Some(user_id))
-            .await?
-        {
-            DomainEventService::publish_committed_hint(&self.event_bus, &event);
-        }
-        self.resume_retry_exhaustion_effect(task_id).await
     }
 }

@@ -1414,7 +1414,10 @@ async fn fresh_availability_session_retains_the_exact_rendered_review_contract()
         .execute(fixture.db.pool())
         .await
         .unwrap();
-    dispatcher(&fixture).check_once().await;
+    dispatcher(&fixture)
+        .check_once()
+        .await
+        .expect("dispatcher checks safely");
     let child = latest_child_execution(&fixture).await;
     assert_eq!(child.summary.as_deref(), Some(original_prompt));
     let parent = ExecutionRepo::get_by_id(&*fixture.db, &fixture.origin_execution_id)
