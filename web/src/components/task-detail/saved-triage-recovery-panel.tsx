@@ -39,6 +39,16 @@ export function openTaskControl(id: string) {
     ?.focus({ preventScroll: true })
 }
 
+export function isCorrectionOwnerFailure(
+  request: TaskCoordinationRequestResponse | null | undefined,
+) {
+  return (
+    request?.kind === 'human_decision_resume' &&
+    request.state === 'failed' &&
+    request.failure_code === 'review_correction_owner_active'
+  )
+}
+
 export function SavedTriageRecoveryPanel({
   taskId,
   request,
@@ -58,7 +68,7 @@ export function SavedTriageRecoveryPanel({
       apiFetch<SavedTriageRecovery>(
         `/tasks/${taskId}/coordination/requests/${requestId}/saved-effects`,
       ),
-    enabled: request?.kind === 'review_findings',
+    enabled: request?.kind === 'review_findings' || request?.kind === 'human_decision_resume',
     refetchInterval: 5_000,
   })
   const intent = useRef<RetrySavedTriageRequest | null>(null)
@@ -96,6 +106,7 @@ export function SavedTriageRecoveryPanel({
   })
   if (
     !isCorrectionBudgetFailure(request) &&
+    !isCorrectionOwnerFailure(request) &&
     !query.data?.applied &&
     !query.data?.applying &&
     !query.data?.previous_failure_message
@@ -111,9 +122,9 @@ export function SavedTriageRecoveryPanel({
         {query.data?.applied ? text('recovered') : text('recovery')}
       </h3>
       <p className="text-sm">
-        The coordinator already completed its review decision. Forge can apply that exact saved
-        output after you authorize enough correction rounds, preserving its original response and
-        failure.
+        {request?.kind === 'human_decision_resume'
+          ? 'Your answer is recorded. Apply its saved continuation while preserving existing corrections and your instructions.'
+          : 'The coordinator already completed its review decision. Forge can apply that exact saved output after you authorize enough correction rounds, preserving its original response and failure.'}
       </p>
       <p className="text-sm text-muted-foreground">
         This does not call the model again, reset consumed rounds, answer a Human question or expand
@@ -140,13 +151,15 @@ export function SavedTriageRecoveryPanel({
       ) : null}
       {!query.data?.applied ? (
         <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => openTaskControl('task-autonomy-limits')}
-          >
-            Review correction budget
-          </Button>
+          {isCorrectionBudgetFailure(request) ? (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => openTaskControl('task-autonomy-limits')}
+            >
+              Review correction budget
+            </Button>
+          ) : null}
           <Button
             size="sm"
             disabled={!canManage || !query.data?.can_retry || retry.isPending}

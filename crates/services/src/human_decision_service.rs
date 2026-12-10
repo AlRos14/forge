@@ -630,7 +630,7 @@ impl HumanDecisionService {
     }
 
     /// Deterministically replace redundant open range questions with the exact
-    /// current applicable open question. This is a system reconciliation: it
+    /// current applicable open or answered question. This is a system reconciliation: it
     /// never answers, resumes, corrects, or consumes a turn. The DB writer
     /// revalidates every immutable finding ID/digest and current authority fact
     /// inside `BEGIN IMMEDIATE`; a changed or ambiguous candidate stays distinct.
@@ -645,7 +645,7 @@ impl HumanDecisionService {
              JOIN task_coordination_request request
                ON request.id = decision.source_id
               AND request.task_id = decision.task_id
-             WHERE decision.task_id = ? AND decision.state = 'open'
+             WHERE decision.task_id = ? AND decision.state IN ('open', 'answered')
                AND decision.source_kind = 'coordination_request'
                AND request.kind = 'review_findings' AND request.state = 'triaged'
              ORDER BY decision.created_at DESC, decision.id DESC
@@ -660,7 +660,7 @@ impl HumanDecisionService {
             if let Some(decision) =
                 HumanDecisionRepo::get_human_decision_request(&*self.db, &decision_id).await?
             {
-                if decision.state == HumanDecisionState::Open {
+                if matches!(decision.state, HumanDecisionState::Open | HumanDecisionState::Answered) {
                     decisions.push(decision);
                 }
             }
@@ -669,6 +669,9 @@ impl HumanDecisionService {
         let mut superseded = 0;
         for index in 0..decisions.len() {
             let old = &decisions[index];
+            if old.state != HumanDecisionState::Open {
+                continue;
+            }
             let Some(old_human_ids) = binding_human_finding_ids(old) else {
                 continue;
             };

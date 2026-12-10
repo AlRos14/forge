@@ -288,7 +288,26 @@ impl TaskReworkService {
         .bind(&report.report_artifact_id)
         .fetch_all(self.db.pool())
         .await?;
-        let linked = linked_ids.into_iter().collect::<BTreeSet<_>>();
+        let mut linked = linked_ids.into_iter().collect::<BTreeSet<_>>();
+        if batch_source.is_some() {
+            // Mixed triage already starts technical corrections. A later
+            // Human answer adds only unowned, unresolved findings, including
+            // when an earlier report still owns a carried-forward finding.
+            // The DB pending-owner guard remains the atomic race fence.
+            let handled: Vec<String> = sqlx::query_scalar(
+                "SELECT finding_id FROM review_correction_ownership
+                 WHERE task_id = ? AND repo_id = ? AND pending_owner = 1
+                 UNION SELECT finding_id FROM review_finding_resolution
+                 WHERE task_id = ? AND repo_id = ?",
+            )
+            .bind(&task.id)
+            .bind(&report.repo_id)
+            .bind(&task.id)
+            .bind(&report.repo_id)
+            .fetch_all(self.db.pool())
+            .await?;
+            linked.extend(handled);
+        }
         let requested_ids = finding_ids.clone();
         finding_ids.retain(|finding_id| !linked.contains(finding_id));
         if finding_ids.is_empty() {
@@ -296,12 +315,20 @@ impl TaskReworkService {
                 serde_json::to_string(&requested_ids.iter().cloned().collect::<Vec<_>>())
                     .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
             let work_ids: Vec<String> = sqlx::query_scalar(
-                "SELECT DISTINCT correction_work_unit_id FROM review_correction_link
-                 WHERE task_id = ? AND report_artifact_id = ?
-                   AND finding_id IN (SELECT value FROM json_each(?))
-                 ORDER BY correction_work_unit_id",
+                "SELECT DISTINCT link.correction_work_unit_id FROM review_correction_link link
+                 WHERE link.task_id = ? AND link.repo_id = ?
+                   AND (link.report_artifact_id = ? OR EXISTS (
+                       SELECT 1 FROM review_correction_ownership owner
+                       WHERE owner.task_id = link.task_id AND owner.repo_id = link.repo_id
+                         AND owner.finding_id = link.finding_id
+                         AND owner.correction_work_unit_id = link.correction_work_unit_id
+                         AND owner.pending_owner = 1
+                   ))
+                   AND link.finding_id IN (SELECT value FROM json_each(?))
+                 ORDER BY link.correction_work_unit_id",
             )
             .bind(&task.id)
+            .bind(&report.repo_id)
             .bind(&report.report_artifact_id)
             .bind(requested_json)
             .fetch_all(self.db.pool())

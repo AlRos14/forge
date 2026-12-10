@@ -649,7 +649,11 @@ and any existing correction work are preserved. An immutable V196 receipt and
 `task.human_decision_closed` event name the exact replacement decision/request;
 the event includes `supersession_id`, `replacement_decision_id`,
 `replacement_request_id` and `authorization_version`. This is not a Human answer,
-a waiver or a preparation turn. Changed scope/options/findings remain distinct.
+a waiver or a preparation turn. V202 also permits an already-answered exact
+replacement with its own bound continuation; it never copies the answer. An
+older Task version may be superseded while the replacement pins today's Task
+and all current authorization/scope checks still match. Changed
+scope/options/findings remain distinct.
 
 ValidationRunResponse includes `repo_id` resolved from the exact Workspace, `run_origin` (legacy_command|coordinator_request|after_integration|baseline), `definition_digest`, `catalog_check_id`, and `check_request_id`. A requested catalog check binds `(repo_id, check_key)` to that repository's exact Workspace, commit, and snapshot. Coordination request responses include exact nullable source_subject_kind/id/digest and resumes_request_id fields.
 
@@ -1089,7 +1093,7 @@ continue independently of Human-routed findings.
 reports (null for result-based reviews). Clients scope mixed-finding progress to
 that repository rather than importing unrelated findings from the Task.
 
-## Task UI operation controls (V199–V201)
+## Task UI operation controls (V199–V203)
 
 These authenticated REST operations use current durable membership. They grant
 no new MCP worker capability. `Authorization: Bearer` remains the only reusable
@@ -1112,9 +1116,13 @@ Task limits retain their existing route and request schema. No migration changes
 installed Task limits or consumed counters. The most-used-route counter is a
 maximum across quality chains, not a global sum.
 
-Saved effect recovery is restricted to completed exact schema-3 range
-ReviewFindings output with no additional outputs and a currently applicable
-report/authorization. V200 records the original failure, response, digest,
+Saved effect recovery accepts completed exact schema-3 range ReviewFindings
+output or schema-2 range HumanDecisionResume output with no additional outputs
+and a currently applicable report/authorization. V203 admits the latter after
+`review_correction_owner_active`; the saved answer, exact resume binding and
+report must match. It appends only unowned, unresolved corrections, preserving
+existing technical correction owners, and includes the Human note in new scope.
+It grants no external-action permission. V200 records the original failure, response, digest,
 Execution and versions before the request moves from `failed` to `running` for
 its normal transactional effect application. Success becomes `triaged`;
 a new application error remains a recorded failure. The original Execution

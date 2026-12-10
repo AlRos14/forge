@@ -8,6 +8,15 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+### Fixed
+
+- Retire equivalent stale range questions even after their current replacement
+  has been answered (V202), preserving exact authority and finding evidence.
+  Human corrections reuse existing correction owners across reports and carry
+  the saved Human instructions. Recover a completed Human continuation blocked
+  by an existing owner through the Task's saved-effect action (V203), without
+  another model turn, repeated answer, or duplicate correction.
+
 ### Added
 
 - Update the locked serde_json dependency to 1.0.157 after the GitHub Security Audit flagged the previous 1.0.149 lockfile.

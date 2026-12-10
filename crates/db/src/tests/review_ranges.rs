@@ -5093,6 +5093,68 @@ async fn successive_equivalent_range_questions_keep_one_current_and_record_histo
 }
 
 #[tokio::test]
+async fn review_range_answered_current_question_retires_stale_equivalent_without_copying_answer() {
+    let w = world().await;
+    let (_, first, _, current) = supersession_reports(&w).await;
+    for table in ["task_coordination_request", "human_decision_request"] {
+        drop_triggers(w.db.pool(), table, &[]).await;
+    }
+    let old_request = new_uuid_v4();
+    let current_request = new_uuid_v4();
+    let old_decision = new_uuid_v4();
+    let current_decision = new_uuid_v4();
+    insert_open_range_question(
+        &w, &first, &old_request, &old_decision, &[&first.p0.id], &[],
+        "2026-01-01T00:00:00Z",
+    ).await;
+    sqlx::query("UPDATE task SET version=version+1 WHERE id=?")
+        .bind(&w.task).execute(w.db.pool()).await.unwrap();
+    insert_open_range_question(
+        &w, &current, &current_request, &current_decision, &[&first.p0.id], &[],
+        "2026-01-02T00:00:00Z",
+    ).await;
+    let resume_id = new_uuid_v4();
+    sqlx::query(
+        "INSERT INTO task_coordination_request (
+            id,task_id,authorization_version,mode,brief_json,objective_digest,
+            request_digest,idempotency_key,state,version,created_at,updated_at,
+            kind,source_subject_kind,source_subject_id,resumes_request_id
+         ) SELECT ?,task_id,authorization_version,mode,brief_json,objective_digest,
+                  request_digest,?,'requested',1,created_at,updated_at,
+                  'human_decision_resume','human_decision',?,id
+           FROM task_coordination_request WHERE id=?"
+    ).bind(&resume_id).bind(&resume_id).bind(&old_decision).bind(&current_request)
+        .execute(w.db.pool()).await.unwrap();
+    sqlx::query(
+        "UPDATE human_decision_request SET state='answered',answered_option_id='correct',
+         answered_by_user_id=?,answered_at=updated_at,resume_request_id=?,version=version+1
+         WHERE id=?"
+    ).bind(&w.owner).bind(&resume_id).bind(&current_decision)
+        .execute(w.db.pool()).await.unwrap();
+    let input = || crate::SupersedeRangeHumanDecision {
+        superseded_decision_id: old_decision.clone(), expected_version: 1,
+        replacement_decision_id: current_decision.clone(), receipt_id: new_uuid_v4(),
+        superseded_at: now_rfc3339(),
+    };
+    assert!(HumanDecisionRepo::supersede_redundant_range_human_decision(
+        &w.db,input(),None,
+    ).await.is_err(), "an answer with another decision's resume is not a replacement");
+    sqlx::query("UPDATE task_coordination_request SET source_subject_id=? WHERE id=?")
+        .bind(&current_decision).bind(&resume_id).execute(w.db.pool()).await.unwrap();
+    HumanDecisionRepo::supersede_redundant_range_human_decision(&w.db,input(),None)
+        .await.expect("exact answered replacement retires the stale version's question");
+    let old: (String,Option<String>,Option<String>) = sqlx::query_as(
+        "SELECT state,answered_option_id,resume_request_id FROM human_decision_request WHERE id=?"
+    ).bind(&old_decision).fetch_one(w.db.pool()).await.unwrap();
+    assert_eq!(old,("superseded".to_owned(),None,None));
+    let replacement: (String,String,String) = sqlx::query_as(
+        "SELECT state,answered_option_id,resume_request_id FROM human_decision_request WHERE id=?"
+    ).bind(&current_decision).fetch_one(w.db.pool()).await.unwrap();
+    assert_eq!(replacement,("answered".to_owned(),"correct".to_owned(),resume_id));
+    assert_eq!(count(w.db.pool(),"SELECT COUNT(*) FROM range_human_decision_supersession").await,1);
+}
+
+#[tokio::test]
 async fn review_range_human_context_is_pinned_at_activation_and_never_retrofitted() {
     async fn context(w: &World, revision: i64) {
         sqlx::query("INSERT INTO task_review_context(task_id,revision,content_json,media_checksums_json,content_digest,created_by,created_at,idempotency_key,request_digest) VALUES(?,?,'[]','{}',?,?,?,?,?)")

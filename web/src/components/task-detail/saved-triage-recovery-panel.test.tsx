@@ -25,12 +25,12 @@ const recovery: SavedTriageRecovery = {
   previous_failure_code: null,
   previous_failure_message: null,
 }
-function show() {
+function show(current = request) {
   return render(
     <QueryClientProvider
       client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
     >
-      <SavedTriageRecoveryPanel taskId="task-1" request={request} canManage />
+      <SavedTriageRecoveryPanel taskId="task-1" request={current} canManage />
     </QueryClientProvider>,
   )
 }
@@ -60,6 +60,26 @@ describe('saved coordinator effect recovery', () => {
     expect(api.fetch.mock.calls.some(([path]) => path.endsWith('/coordination/requests'))).toBe(
       false,
     )
+  })
+  it('recovers a saved Human continuation without asking for the same answer or a budget change', async () => {
+    api.fetch.mockImplementation((_path: string, init?: RequestInit) =>
+      Promise.resolve(init?.method === 'POST' ? {} : recovery),
+    )
+    show({
+      ...request,
+      kind: 'human_decision_resume',
+      failure_code: 'review_correction_owner_active',
+      failure_message: 'a pending correction already owns a finding',
+    })
+    const button = await screen.findByRole('button', { name: 'Apply saved coordinator decision' })
+    await waitFor(() => expect((button as HTMLButtonElement).disabled).toBe(false))
+    expect(screen.queryByRole('button', { name: 'Review correction budget' })).toBeNull()
+    expect(api.fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true)
+    fireEvent.click(button)
+    await waitFor(() =>
+      expect(api.fetch.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1),
+    )
+    expect(api.fetch.mock.calls.every(([path]) => !path.includes('/answer'))).toBe(true)
   })
   it('keeps apply disabled when more correction authority is needed', async () => {
     api.fetch.mockResolvedValue({

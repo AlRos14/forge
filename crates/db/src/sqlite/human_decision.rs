@@ -604,10 +604,14 @@ impl HumanDecisionRepo for SqliteDb {
         if superseded.decision.task_id != replacement.decision.task_id
             || superseded.decision.id == replacement.decision.id
             || superseded.decision.state != HumanDecisionState::Open
-            || replacement.decision.state != HumanDecisionState::Open
+            || !matches!(
+                replacement.decision.state,
+                HumanDecisionState::Open | HumanDecisionState::Answered
+            )
             || superseded.decision.version != input.expected_version
             || superseded.decision.resume_request_id.is_some()
-            || replacement.decision.resume_request_id.is_some()
+            || (replacement.decision.state == HumanDecisionState::Open
+                && replacement.decision.resume_request_id.is_some())
             || superseded.decision.source_kind != HumanDecisionSourceKind::CoordinationRequest
             || replacement.decision.source_kind != HumanDecisionSourceKind::CoordinationRequest
             || superseded.request_kind != "review_findings"
@@ -700,8 +704,10 @@ impl HumanDecisionRepo for SqliteDb {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or(DbError::NotFound)?;
-        if superseded.frozen_task_version.is_none()
-            || superseded.frozen_task_version != replacement.frozen_task_version
+        // Superseding a stale question grants no authority. The replacement
+        // must pin today's Task; the old question may predate Task edits while
+        // its exact findings, policy, team and authorization still match.
+        if !matches!(superseded.frozen_task_version, Some(version) if version >= 1 && version <= task_version)
             || replacement.frozen_task_version != Some(task_version)
         {
             return Err(invalid);
@@ -782,16 +788,57 @@ impl HumanDecisionRepo for SqliteDb {
         let active_resume: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                 SELECT 1 FROM task_coordination_request
-                WHERE task_id = ? AND resumes_request_id IN (?, ?)
+                WHERE task_id = ? AND resumes_request_id = ?
             )",
         )
         .bind(&superseded.decision.task_id)
         .bind(&superseded.decision.source_id)
-        .bind(&replacement.decision.source_id)
         .fetch_one(&mut *tx)
         .await?;
         if active_resume {
             return Err(invalid);
+        }
+        if replacement.decision.state == HumanDecisionState::Answered {
+            let exact_resume: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM task_coordination_request resume
+                    WHERE resume.id = ? AND resume.task_id = ?
+                      AND resume.kind = 'human_decision_resume'
+                      AND resume.resumes_request_id = ?
+                      AND resume.source_subject_kind = 'human_decision'
+                      AND resume.source_subject_id = ?
+                      AND resume.authorization_version = ?
+                )",
+            )
+            .bind(&replacement.decision.resume_request_id)
+            .bind(&replacement.decision.task_id)
+            .bind(&replacement.decision.source_id)
+            .bind(&replacement.decision.id)
+            .bind(authorization_version)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !exact_resume
+                || replacement.decision.answered_by_user_id.is_none()
+                || replacement.decision.answered_at.is_none()
+                || !matches!(
+                    replacement.decision.answered_option_id.as_deref(),
+                    Some("correct" | "keep_open")
+                )
+            {
+                return Err(invalid);
+            }
+        } else {
+            let replacement_resume: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM task_coordination_request
+                 WHERE task_id = ? AND resumes_request_id = ?)",
+            )
+            .bind(&replacement.decision.task_id)
+            .bind(&replacement.decision.source_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if replacement_resume {
+                return Err(invalid);
+            }
         }
 
         if superseded.option_signature != replacement.option_signature
@@ -901,7 +948,7 @@ impl HumanDecisionRepo for SqliteDb {
 
         let newer_ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM human_decision_request
-             WHERE task_id = ? AND state = 'open'
+             WHERE task_id = ? AND state IN ('open', 'answered')
                AND source_kind = 'coordination_request'
                AND (created_at > ? OR (created_at = ? AND id > ?))
              ORDER BY created_at, id",
@@ -918,8 +965,7 @@ impl HumanDecisionRepo for SqliteDb {
                 Err(DbError::InvalidTransition | DbError::NotFound) => continue,
                 Err(error) => return Err(error),
             };
-            if newer.decision.state != HumanDecisionState::Open
-                || newer.decision.resume_request_id.is_some()
+            if !matches!(newer.decision.state, HumanDecisionState::Open | HumanDecisionState::Answered)
                 || newer.decision.authorization_version != Some(authorization_version)
                 || newer.request_kind != "review_findings"
                 || newer.request_state != "triaged"

@@ -296,7 +296,7 @@ impl TaskCoordinationService {
                     .await?
                     .filter(|unit| unit.task_id == task.id)
                     .ok_or_else(|| invalid_plan("range ReviewReport WorkUnit is missing"))?;
-            let instructions = selected
+            let mut instructions = selected
                 .iter()
                 .map(|id| {
                     format!(
@@ -308,6 +308,12 @@ impl TaskCoordinationService {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
+            if let Some(note) = decision.answer_note.as_deref().filter(|note| !note.trim().is_empty()) {
+                instructions.push_str(&format!(
+                    "\n\nHuman decision instructions ({}):\n{note}\n\nThese instructions do not widen the Task's authorized scope or external-action permissions.",
+                    decision.id,
+                ));
+            }
             let result = rework
                 .request_manual_range_rework_for_findings(
                     crate::collaboration_service::CollaborationActorSource::Human(

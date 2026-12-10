@@ -23,8 +23,21 @@ fn saved_findings_output(request: &TaskCoordinationRequest, execution: &db::Exec
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return false;
     };
-    value.get("schema_version").and_then(Value::as_u64) == Some(3)
-        && value.get("request_id").and_then(Value::as_str) == Some(request.id.as_str())
+    let subject_matches = match request.kind {
+        TaskCoordinationRequestKind::ReviewFindings => {
+            value.get("schema_version").and_then(Value::as_u64) == Some(3)
+        }
+        TaskCoordinationRequestKind::HumanDecisionResume => {
+            value.get("schema_version").and_then(Value::as_u64) == Some(2)
+                && value.get("human_decision_id").and_then(Value::as_str)
+                    == request.source_subject_id.as_deref()
+                && value.get("resumes_request_id").and_then(Value::as_str)
+                    == request.resumes_request_id.as_deref()
+                && value.get("range_review").is_some_and(Value::is_object)
+        }
+        _ => false,
+    };
+    subject_matches && value.get("request_id").and_then(Value::as_str) == Some(request.id.as_str())
         && value.get("task_id").and_then(Value::as_str) == Some(request.task_id.as_str())
         && value.get("authorization_version").and_then(Value::as_i64)
             == Some(request.authorization_version)
@@ -70,12 +83,19 @@ impl TaskCoordinationService {
         .fetch_one(self.db.pool())
         .await?;
         let source_current: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM task_review_coordination_source_current s
-             JOIN task_coordination_request q ON q.review_report_artifact_id=s.report_id
-              AND q.task_id=s.task_id AND q.review_report_digest=s.report_digest
-              AND q.review_producer_execution_id=s.producer_execution_id
-              AND q.authorization_version=s.authorization_version
-             WHERE q.id=? AND NOT EXISTS(SELECT 1 FROM project_plan_batch_coordination_request b WHERE b.request_id=q.id))",
+            "SELECT EXISTS(SELECT 1 FROM task_coordination_request q WHERE q.id=?
+             AND NOT EXISTS(SELECT 1 FROM project_plan_batch_coordination_request b WHERE b.request_id=q.id)
+             AND ((q.kind='review_findings' AND EXISTS (
+                 SELECT 1 FROM task_review_coordination_source_current s
+                 WHERE s.task_id=q.task_id AND s.report_id=q.review_report_artifact_id
+                   AND s.report_digest=q.review_report_digest
+                   AND s.producer_execution_id=q.review_producer_execution_id
+                   AND s.authorization_version=q.authorization_version
+             )) OR (q.kind='human_decision_resume' AND EXISTS (
+                 SELECT 1 FROM review_range_correction_request_current s
+                 WHERE s.request_id=q.resumes_request_id AND s.task_id=q.task_id
+                   AND s.authorization_version=q.authorization_version
+             ))))",
         ).bind(request_id).fetch_one(self.db.pool()).await?;
         let consumed: i64 = sqlx::query_scalar(
             "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id=?),0)",
@@ -85,9 +105,13 @@ impl TaskCoordinationService {
         .await?;
         let applied = request.state == TaskCoordinationRequestState::Triaged && has_prior;
         let applying = request.state == TaskCoordinationRequestState::Running && has_prior;
-        let recoverable = request.kind == TaskCoordinationRequestKind::ReviewFindings
+        let eligible_kind = matches!(request.kind,
+            TaskCoordinationRequestKind::ReviewFindings | TaskCoordinationRequestKind::HumanDecisionResume);
+        let owner_failure = request.kind == TaskCoordinationRequestKind::HumanDecisionResume
+            && request.failure_code.as_deref() == Some("review_correction_owner_active");
+        let recoverable = eligible_kind
             && ((request.state == TaskCoordinationRequestState::Failed
-                && (is_budget_failure(&request) || has_prior))
+                && (is_budget_failure(&request) || owner_failure || has_prior))
                 || applying);
         let reason = if applied {
             "The saved coordinator decision was applied. Its earlier failure is preserved."
@@ -157,7 +181,7 @@ impl TaskCoordinationService {
             .ok_or_else(|| ServiceError::not_found("Execution", execution_id.to_owned()))?;
         if !saved_findings_output(&original, &execution) {
             return Err(output_not_permitted(
-                "The saved response is not a completed exact schema-3 findings-only decision",
+                "The saved response is not a completed exact range-triage or Human-resume decision",
             ));
         }
         let output = execution.summary.as_deref().unwrap_or_default();
@@ -245,10 +269,12 @@ impl TaskCoordinationService {
                 "This retry already ended; inspect its current state before a new recovery",
             ));
         }
-        if let Err(error) = self
-            .complete_range_review_findings_turn(&current, &execution, None)
-            .await
-        {
+        let result = if current.kind == TaskCoordinationRequestKind::HumanDecisionResume {
+            self.complete_turn(&current, &execution).await
+        } else {
+            self.complete_range_review_findings_turn(&current, &execution, None).await
+        };
+        if let Err(error) = result {
             let code = match &error {
                 ServiceError::Coordination { code, .. } => *code,
                 _ => "coordination.effect_retry_failed",

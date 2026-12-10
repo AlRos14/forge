@@ -178,6 +178,20 @@ Supersession never fabricates
 an answer, resolves a finding, waives review, changes a budget or starts a model
 turn; final checks and the state change happen atomically.
 
+A newer exact question may already be answered when reconciliation runs (V202).
+Its bound continuation is checked without copying that answer to the older
+question. An older Task version alone does not keep a stale question actionable;
+the replacement must pin the current Task and all findings, options, repository,
+policy, team, envelope and authorization checks still apply.
+
+A range Human answer appends only corrections not already linked, pending under
+another report, or resolved. Existing correction owners remain intact. The saved
+Human note is included in new correction scope without expanding authorization.
+An exact completed Human continuation that failed with
+`review_correction_owner_active` can use saved-effect recovery (V203) from the
+Task decision panel. Recovery is an explicit Human action, preserves the failed
+output and answer, and does not start another model turn.
+
 ## Review
 
 Review is an Execution admitted under a TaskRole with `formal_review`. Human and Agent reviewers use

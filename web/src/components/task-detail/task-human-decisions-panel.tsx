@@ -163,6 +163,23 @@ import {
   humanDecisionSummary,
   type ReviewFindingQuestion,
 } from './human-decision-summary'
+import { isCorrectionOwnerFailure, SavedTriageRecoveryPanel } from './saved-triage-recovery-panel'
+
+function AnsweredDecisionRecovery({
+  taskId,
+  decision,
+  canManage,
+}: {
+  taskId: string
+  decision: HumanDecisionResponse
+  canManage: boolean
+}) {
+  const continuation = useTaskCoordinationRequestQuery(taskId, decision.resume_request_id)
+  if (!isCorrectionOwnerFailure(continuation.data)) return null
+  return (
+    <SavedTriageRecoveryPanel taskId={taskId} request={continuation.data} canManage={canManage} />
+  )
+}
 
 function DecisionEvidenceList({ decision }: { decision: HumanDecisionResponse }) {
   if (!decision.evidence_links.length) return null
@@ -673,6 +690,16 @@ export function TaskHumanDecisionsPanel({
           </Button>
         </div>
       ) : null}
+      {closedItems
+        .filter((decision) => decision.state === 'answered' && decision.resume_request_id)
+        .map((decision) => (
+          <AnsweredDecisionRecovery
+            key={decision.id}
+            taskId={task.id}
+            decision={decision}
+            canManage={canAuthority}
+          />
+        ))}
       {openItems.length ? (
         <p className="text-sm text-muted-foreground">
           {summary.findings} hallazgos distintos · {summary.otherQuestions} otras preguntas ·{' '}
