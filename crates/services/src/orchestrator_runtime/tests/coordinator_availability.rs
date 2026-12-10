@@ -297,7 +297,7 @@ async fn coordinator_availability_probe_requires_the_exact_next_attempt_and_curr
             agent_id: source.agent_id.clone(),
             actor_ref: source.actor_ref(),
             role: source.role.clone(),
-            status: db::ExecutionStatus::Pending,
+            status: db::ExecutionStatus::Running,
             stop_reason: None,
             stopped_by: None,
             resume_policy: None,

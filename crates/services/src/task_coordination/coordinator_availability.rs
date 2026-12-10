@@ -40,7 +40,7 @@ const SOURCE_SQL: &str = "SELECT EXISTS(
    AND w.attempt_count=attempt.attempt_number
    AND (w.current_attempt IS NULL OR w.current_attempt=attempt.attempt_number)
    AND NOT EXISTS(SELECT 1 FROM execution active WHERE active.task_id=t.id
-       AND active.role=e.role AND active.status IN ('pending','running'))
+       AND active.role=e.role AND active.status='running')
    AND NOT EXISTS(SELECT 1 FROM domain_event uncertain WHERE uncertain.entity_id=e.id
        AND uncertain.event_type='execution.provider_start_uncertain')
 )";
@@ -322,7 +322,7 @@ pub(crate) async fn coordinator_availability_probe_authorized(
            AND member.actor_kind='agent' AND member.actor_id=a.id AND member.status='active'
          JOIN task_role_capability_configuration configuration ON configuration.task_role_id=role.id
          WHERE e.id=? AND e.work_unit_id IS NULL AND source.work_unit_id IS NULL
-           AND e.status IN ('pending','running')
+           AND e.status='running'
            AND source.actor_kind=e.actor_kind AND source.actor_id=e.actor_id AND source.role=e.role
            AND e.actor_kind='agent' AND e.agent_id=a.id
            AND e.role=role.role AND role.version=wake.task_role_version
