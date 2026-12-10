@@ -1,3 +1,5 @@
+import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
+import { humanDecisionSummary } from './human-decision-summary'
 import { Link } from '@tanstack/react-router'
 import {
   useTaskHumanDecisionsQuery,
@@ -139,8 +141,8 @@ function groupBlockers(blockers: JourneyProjection['blockerDetails']): BlockerGr
 
 function openHumanDecisionLabel(count: number) {
   return count === 1
-    ? 'Review the open Human decision'
-    : `Review the ${String(count)} open Human decisions`
+    ? 'Revisar el asunto pendiente'
+    : `Revisar los ${String(count)} asuntos pendientes`
 }
 
 export function TaskJourneyPanel({
@@ -264,9 +266,7 @@ export function TaskJourneyPanel({
     workUnits.flatMap((unit) => unit.readiness?.active_execution_ids ?? []),
   ).size
   const openHumanDecisionCount =
-    humanDecisionsState === 'loaded'
-      ? humanDecisions.filter((decision) => decision.state === 'open').length
-      : 0
+    humanDecisionsState === 'loaded' ? humanDecisionSummary(humanDecisions).actions : 0
   const activeActors = journey.activeActors.map(
     (actor) => `${resolveActorIdentity(actor, agents, members, daemons).name} (${actor.kind})`,
   )
@@ -327,6 +327,25 @@ export function TaskJourneyPanel({
           <p className="mt-1 break-words text-sm opacity-90">
             Working now: {activeActors.join(', ')}
           </p>
+        ) : null}
+        {isCorrectionBudgetFailure(currentRequest) ? (
+          <Button
+            className="mt-2"
+            size="sm"
+            variant="outline"
+            onClick={() => openTaskControl('task-saved-triage-recovery')}
+          >
+            Continuar la decisión guardada
+          </Button>
+        ) : coordination.turn_count >= coordination.max_turns ? (
+          <Button
+            className="mt-2"
+            size="sm"
+            variant="outline"
+            onClick={() => openTaskControl('task-autonomy-limits')}
+          >
+            Revisar presupuesto de coordinación
+          </Button>
         ) : null}
         {openHumanDecisionCount ? (
           <a

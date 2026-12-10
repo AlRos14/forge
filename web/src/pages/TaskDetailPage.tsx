@@ -1,5 +1,12 @@
+import { useOperabilityText } from '@/lib/operability-copy'
+import { openTaskControl } from '@/components/task-detail/saved-triage-recovery-panel'
+import { TaskRetryExhaustionsPanel } from '@/components/task-detail/task-retry-exhaustions-panel'
+import { TaskReviewContextPanel } from '@/components/task-detail/task-review-context-panel'
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link } from '@tanstack/react-router'
+import { RepositoryCatalogProvider } from '@/components/repository-identity'
+import { ReviewPolicyEditor } from '@/components/review-policy-editor'
+import { SavedTriageRecoveryPanel } from '@/components/task-detail/saved-triage-recovery-panel'
 import { toast } from 'sonner'
 import {
   useAgentsInfiniteQuery,
@@ -117,16 +124,6 @@ const tabs: TaskDetailTab[] = [
   'history',
 ]
 
-const tabLabels: Record<TaskDetailTab, string> = {
-  overview: 'Overview',
-  work: 'Advanced work',
-  executions: 'Activity',
-  artifacts: 'Results',
-  review: 'Review',
-  terminal: 'Terminal',
-  history: 'History',
-}
-
 const lifecycleLabels: Record<TaskLifecycleState, string> = {
   backlog: 'Backlog',
   ready: 'Ready',
@@ -162,6 +159,7 @@ export function TaskDetailPage({
   initialTab?: TaskDetailTab
 }) {
   const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
+  const text = useOperabilityText()
   const taskQuery = useTaskQuery(taskId)
   const transitionsQuery = useTaskLifecycleTransitionsQuery(taskId)
   const executionsQuery = useExecutionsQuery(taskId)
@@ -194,6 +192,16 @@ export function TaskDetailPage({
   const projectQuery = useProjectQuery(projectId, Boolean(projectId))
   const membersQuery = useMembersQuery(projectId, Boolean(projectId))
   const agentsQuery = useAgentsInfiniteQuery(100, Boolean(projectId))
+  useEffect(() => {
+    if (agentsQuery.hasNextPage && !agentsQuery.isFetchingNextPage && !agentsQuery.isError) {
+      void agentsQuery.fetchNextPage()
+    }
+  }, [
+    agentsQuery.hasNextPage,
+    agentsQuery.isFetchingNextPage,
+    agentsQuery.isError,
+    agentsQuery.fetchNextPage,
+  ])
   const daemonsQuery = useDaemonsQuery(Boolean(projectId))
   const reviews = reviewsQuery.data ?? []
   const validations = validationsQuery.data ?? []
@@ -453,7 +461,7 @@ export function TaskDetailPage({
   }
   if (!task) return null
 
-  return (
+  const page = (
     <main className="mx-auto w-full max-w-6xl space-y-5 p-4 sm:p-6">
       <header className="space-y-3">
         <Link
@@ -585,6 +593,21 @@ export function TaskDetailPage({
               {dispatch.blockers.map((blocker) => (
                 <li key={`${blocker.code}:${blocker.work_unit_id ?? ''}`}>
                   {launchBlockerMessage(blocker.code, blocker.message)}
+                  {blocker.work_unit_id ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="ml-2"
+                      onClick={() => {
+                        setActiveTab('work')
+                        requestAnimationFrame(() =>
+                          openTaskControl(`work-unit-${blocker.work_unit_id}`),
+                        )
+                      }}
+                    >
+                      Revisar este trabajo
+                    </Button>
+                  ) : null}
                   <details className="mt-1 text-xs">
                     <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                       Technical details
@@ -613,7 +636,7 @@ export function TaskDetailPage({
               className={`shrink-0 whitespace-nowrap border-b-2 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${activeTab === tab ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground'}`}
               onClick={() => setActiveTab(tab)}
             >
-              {tabLabels[tab]}
+              {text(tab)}
             </button>
           ))}
         </nav>
@@ -769,24 +792,36 @@ export function TaskDetailPage({
           <div className={`min-w-0 ${coordinatorBudgetExhausted ? '' : 'lg:col-span-2'}`}>
             <TaskHumanDecisionsPanel task={task} members={members} />
           </div>
-          {coordinatorBudgetExhausted ? (
-            <div className="min-w-0">
-              <TaskAutonomyLimitsPanel
-                taskId={task.id}
-                canManage={canManageAutonomy}
-                compact
-                usedTurns={coordination?.turn_count}
-                authorityState={
-                  membersQuery.isError
-                    ? 'error'
-                    : membersQuery.data === undefined
-                      ? 'loading'
-                      : 'loaded'
-                }
-                onRetryAuthority={() => void membersQuery.refetch()}
-              />
-            </div>
-          ) : null}
+          <div className="min-w-0 lg:col-span-2">
+            <TaskRetryExhaustionsPanel
+              key={`retry:${task.id}`}
+              task={task}
+              canManage={canManageAutonomy}
+            />
+            <SavedTriageRecoveryPanel
+              key={coordination?.latest_request?.id}
+              taskId={task.id}
+              request={coordination?.latest_request}
+              canManage={canManageAutonomy}
+            />
+          </div>
+          <div className="min-w-0 lg:col-span-2">
+            <TaskAutonomyLimitsPanel
+              key={task.id}
+              taskId={task.id}
+              canManage={canManageAutonomy}
+              compact
+              usedTurns={coordination?.turn_count}
+              authorityState={
+                membersQuery.isError
+                  ? 'error'
+                  : membersQuery.data === undefined
+                    ? 'loading'
+                    : 'loaded'
+              }
+              onRetryAuthority={() => void membersQuery.refetch()}
+            />
+          </div>
           {showPrimaryCoordinationControls ? (
             <div className="min-w-0 lg:col-span-2">
               <TaskCoordinationPanel
@@ -795,7 +830,7 @@ export function TaskDetailPage({
                 members={members}
                 daemons={daemons}
                 onOpenAdvancedWork={() => setActiveTab('work')}
-                showAutonomyLimits={!coordinatorBudgetExhausted}
+                showAutonomyLimits={false}
               />
             </div>
           ) : null}
@@ -810,7 +845,7 @@ export function TaskDetailPage({
                     members={members}
                     daemons={daemons}
                     onOpenAdvancedWork={() => setActiveTab('work')}
-                    showAutonomyLimits={!coordinatorBudgetExhausted}
+                    showAutonomyLimits={false}
                   />
                 </div>
               ) : null}
@@ -1361,12 +1396,27 @@ export function TaskDetailPage({
         </section>
       ) : null}
 
-      {activeTab === 'artifacts' ? <TaskArtifactsPanel taskId={task.id} /> : null}
+      {activeTab === 'artifacts' ? (
+        <div className="space-y-4">
+          <TaskReviewContextPanel key={task.id} task={task} canManage={canManageAutonomy} />
+          <TaskArtifactsPanel taskId={task.id} />
+        </div>
+      ) : null}
 
       {activeTab === 'review' ? (
         <section className="space-y-4">
+          <ReviewPolicyEditor
+            key={task.id}
+            projectId={task.project_id}
+            taskId={task.id}
+            canManage={canManageAutonomy}
+            reviewerRoles={task.task_roles
+              .filter((role) => role.configuration.capabilities.includes('formal_review'))
+              .map((role) => role.role)}
+          />
           <TaskReviewCoveragePanel
             taskId={task.id}
+            canManage={canManageAutonomy}
             projectPolicy={projectQuery.data?.default_review_policy ?? null}
           />
           <TaskReviewFindingsPanel taskId={task.id} />
@@ -1430,7 +1480,9 @@ export function TaskDetailPage({
                 </details>
               </article>
             ))}
-            {!reviewLinesQuery.isLoading && (reviewLinesQuery.data?.length ?? 0) === 0 ? (
+            {!reviewLinesQuery.isLoading &&
+            !reviewLinesQuery.isError &&
+            (reviewLinesQuery.data?.length ?? 0) === 0 ? (
               <p className="text-sm text-muted-foreground">
                 No durable review line is recorded yet.
               </p>
@@ -1504,13 +1556,22 @@ export function TaskDetailPage({
               />
             </div>
           ))}
-          {!reviewsQuery.isLoading && reviews.length === 0 ? (
+          {!reviewsQuery.isLoading && !reviewsQuery.isError && reviews.length === 0 ? (
             <p className="rounded-lg border p-4 text-sm text-muted-foreground">
               No Review Execution is recorded.
             </p>
           ) : null}
           <section className="space-y-2 rounded-lg border p-4">
             <h3 className="font-semibold">ValidationRuns and Evidence</h3>
+            {validationsQuery.isLoading ? <p role="status">Loading validation evidence…</p> : null}
+            {validationsQuery.isError ? (
+              <p role="alert" className="text-sm text-destructive">
+                Validation evidence could not be loaded.{' '}
+                <Button size="sm" variant="outline" onClick={() => void validationsQuery.refetch()}>
+                  Retry validation evidence
+                </Button>
+              </p>
+            ) : null}
             {validations.map((run) => (
               <article key={run.id} className="space-y-1 rounded border p-3 text-xs">
                 <div className="flex flex-wrap gap-2">
@@ -1535,7 +1596,9 @@ export function TaskDetailPage({
                 </details>
               </article>
             ))}
-            {validations.length === 0 ? (
+            {!validationsQuery.isLoading &&
+            !validationsQuery.isError &&
+            validations.length === 0 ? (
               <p className="text-sm text-muted-foreground">No ValidationRun is recorded.</p>
             ) : null}
           </section>
@@ -1547,6 +1610,15 @@ export function TaskDetailPage({
       {activeTab === 'history' ? (
         <section className="space-y-3 rounded-lg border p-4">
           <h2 className="font-semibold">TaskLifecycle transition facts</h2>
+          {transitionsQuery.isLoading ? <p role="status">Loading Task history…</p> : null}
+          {transitionsQuery.isError ? (
+            <p role="alert" className="text-sm text-destructive">
+              Task history could not be loaded.{' '}
+              <Button size="sm" variant="outline" onClick={() => void transitionsQuery.refetch()}>
+                Retry Task history
+              </Button>
+            </p>
+          ) : null}
           {(transitionsQuery.data ?? []).map((fact) => (
             <article key={fact.id} className="space-y-1 rounded-md border p-3 text-sm">
               <div className="flex flex-wrap gap-2">
@@ -1569,13 +1641,16 @@ export function TaskDetailPage({
               <p className="text-xs text-muted-foreground">{fact.created_at}</p>
             </article>
           ))}
-          {(transitionsQuery.data?.length ?? 0) === 0 ? (
+          {!transitionsQuery.isLoading &&
+          !transitionsQuery.isError &&
+          (transitionsQuery.data?.length ?? 0) === 0 ? (
             <p className="text-sm text-muted-foreground">No lifecycle transitions are recorded.</p>
           ) : null}
         </section>
       ) : null}
     </main>
   )
+  return <RepositoryCatalogProvider projectId={task.project_id}>{page}</RepositoryCatalogProvider>
 }
 
 export function ReviewExecutionCard({

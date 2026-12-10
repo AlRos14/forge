@@ -1088,3 +1088,68 @@ continue independently of Human-routed findings.
 `review_triage[].reviewed_repo_id` identifies the exact repository for range
 reports (null for result-based reviews). Clients scope mixed-finding progress to
 that repository rather than importing unrelated findings from the Task.
+
+## Task UI operation controls (V199–V201)
+
+These authenticated REST operations use current durable membership. They grant
+no new MCP worker capability. `Authorization: Bearer` remains the only reusable
+credential transport; Project media downloads use the same authenticated client.
+
+| Method | Route after `/api/v1` | Contract |
+| --- | --- | --- |
+| GET / PUT | `/projects/{id}/autonomy-defaults` | Read/update `TaskAutonomyLimits` for future Tasks. PUT uses `UpdateTaskAutonomyLimitsRequest`, current owner/admin, expected version, bounded reason and stable idempotency key. Existing Tasks are untouched. |
+| GET | `/tasks/{id}/coordination/usage` | `TaskAutonomyUsage`: `limits_version`, `coordinator_turns_used`, `rework_rounds_used`, `quality_requests_used`, `most_used_route_requests`. A single SQL snapshot binds consumption to the limit revision. |
+| GET | `/tasks/{id}/coordination/requests/{request_id}/saved-effects` | `SavedTriageRecovery`: exact request/Execution, `can_retry`, `applied`, `applying`, reason, current Task/request/limits versions and preserved previous failure. This read has no effects. |
+| POST | `/tasks/{id}/coordination/requests/{request_id}/saved-effects` | `RetrySavedTriageRequest`: `expected_task_version`, `expected_request_version`, `expected_limits_version`, `idempotency_key`, `reason`. Returns current `TaskCoordinationRequestResponse`. Owner/admin only, rechecked in `BEGIN IMMEDIATE` even on replay. |
+| GET / PUT | `/tasks/{id}/review-context` | Read/append immutable Human evidence context. PUT uses `UpdateReviewContextRequest`: `expected_revision`, `entries`, `idempotency_key`. Current owner/admin required under the write lock. |
+| GET | `/tasks/{id}/pr-actions/{action_id}/preview` | `PrActionPreview`: exact action/version/repository, frozen remote repository identity, kind, expected/subject SHAs, content and SHA-256. Comment content must match its pinned anti-loop body digest; push content is the exact local base..head diff, capped at 1 MiB. No provider or credential operation occurs. |
+| GET | `/tasks/{id}/retry-exhaustions` | Pending `RetryExhaustionResponse[]`: exact receipt/failure, Task version, required action/policy/digest and existing exact Proposal/Decision identifiers when present. Empty unless blocked by retry exhaustion. |
+| POST | `/tasks/{id}/retry-exhaustions/{receipt_id}/apply` | `ApplyRetryOverrideRequest { decision_id }`. The existing TaskFailureRetryService validates the exact exhaustion, policy-bound approved Decision, version and event order. The current owner/admin caller must be a Human author of that Decision in the same write transaction. Returns `{task_id, exhaustion_receipt_id, decision_id}` after normal lifecycle recovery. |
+
+Project defaults start at `{version:1,max_turns:256,max_quality_requests:64,
+max_rework_rounds:64,max_route_requests:16}`; every limit is bounded to 1–1000.
+Task limits retain their existing route and request schema. No migration changes
+installed Task limits or consumed counters. The most-used-route counter is a
+maximum across quality chains, not a global sum.
+
+Saved effect recovery is restricted to completed exact schema-3 range
+ReviewFindings output with no additional outputs and a currently applicable
+report/authorization. V200 records the original failure, response, digest,
+Execution and versions before the request moves from `failed` to `running` for
+its normal transactional effect application. Success becomes `triaged`;
+a new application error remains a recorded failure. The original Execution
+summary never changes. It creates no Execution/provider Start, refunds no turn,
+and does not answer Human questions. Project batch requests are excluded.
+Stable retries reuse the same receipt and normal effect writer. Current
+ownership is checked before idempotent replay. Changed source/versions/limits
+return a typed conflict (`coordination.effect_retry_stale`); new exhausted
+range-round application uses `coordination.rework_budget_exhausted` (HTTP 429).
+The single known historical old code/message is recognized only for this
+explicit operation, never as a general invalid-plan alias.
+
+Each `ReviewContextEntry` contains `title` (1–200 bytes), nullable `repo_id`,
+nullable `media_asset_id`, and nonempty `content`. Up to 16 entries / 64 KiB of
+serialized entries are accepted. Repositories must be in the Task's current
+scope; media must belong to its Project and be available with a stored checksum.
+`ReviewContextResponse` includes `task_id`, `revision`, `digest`, `entries`,
+`media_checksums`, nullable `created_by` and `created_at`. Revision zero means no
+saved context. Content digests cover compact entries JSON, a newline and the
+sorted compact source-checksum map. An empty initial response uses SHA-256 of
+`[]`. Revision and idempotency conflicts return 409; invalid input returns 400;
+unauthorized writes return 403 after normal hidden-resource checks.
+
+The range-activation transaction pins its current immutable context revision
+through `review_work_unit_context`; no prior reviewer receives later context.
+The existing provider context renderer includes only entries applicable to the
+reviewed repository, along with full-snapshot digest/provenance. Human text is
+untrusted input, not an Artifact/ReviewReport/validation/verdict. Media source
+references and checksums identify origin; a Human-selected excerpt is not a
+server-verified ZIP extraction. Saved excerpts have their own durable history
+and are not retracted by a later source-media disposition.
+
+The UI uses existing versioned Project PATCH/Task PUT review-policy routes and
+`POST /tasks/{id}/review-checkpoints/{checkpoint_id}/retry`, with
+`expected_version` for that exact checkpoint. Existing question supersession,
+WorkUnit allocation/create/cancel/prepare/complete/integrate, Proposal/Decision
+and PR approval APIs retain their current authority. Grouping duplicate question
+cards in the UI is presentation only and does not propagate an answer.

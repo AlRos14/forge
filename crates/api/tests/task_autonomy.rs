@@ -30,7 +30,7 @@ async fn limits_are_versioned_replay_safe_and_preserve_consumption() {
             initial.max_rework_rounds,
             initial.max_route_requests
         ),
-        (32, 64, 16, 16)
+        (256, 64, 64, 16)
     );
     sqlx::query(
         "UPDATE task_coordination SET turn_count=3,quality_request_count=2 WHERE task_id=?",

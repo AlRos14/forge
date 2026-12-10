@@ -1,3 +1,4 @@
+import { ProjectMediaPanel } from '@/components/project-media-panel'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import type { Icon } from '@phosphor-icons/react'
@@ -20,6 +21,7 @@ import {
   useDeleteProject,
   usePauseProject,
   useProjectQuery,
+  useMembersQuery,
   useReposQuery,
   useResumeProject,
   useUpdateProject,
@@ -94,6 +96,11 @@ export function ProjectSettingsPage({
   initialTab?: ProjectSettingsTab
 }) {
   const projectQuery = useProjectQuery(projectId)
+  const membersQuery = useMembersQuery(projectId)
+  const userId = useAuthStore((state) => state.user?.id)
+  const canManageMedia = (membersQuery.data ?? []).some(
+    (member) => member.user_id === userId && ['owner', 'admin'].includes(member.role),
+  )
   const updateProject = useUpdateProject()
   const deleteProject = useDeleteProject()
   const pauseProject = usePauseProject()
@@ -273,12 +280,15 @@ export function ProjectSettingsPage({
           )}
 
           {initialTab === 'repos' && (
-            <ReposTab
-              project={project}
-              projectId={projectId}
-              isUpdatingPrimaryRepo={updateProject.isPending}
-              onUpdatePrimaryRepo={savePrimaryRepo}
-            />
+            <div className="space-y-5">
+              <ReposTab
+                project={project}
+                projectId={projectId}
+                isUpdatingPrimaryRepo={updateProject.isPending}
+                onUpdatePrimaryRepo={savePrimaryRepo}
+              />
+              <ProjectMediaPanel key={projectId} projectId={projectId} canManage={canManageMedia} />
+            </div>
           )}
 
           {initialTab === 'members' && <MembersTab projectId={projectId} />}

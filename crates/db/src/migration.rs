@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// V199 adds Project autonomy defaults; V200 preserves exact saved-triage retries.
 // Embed every migration .sql file into the binary at compile time so a released
 // binary has no filesystem dependency on the source tree.
 // Keep this module's source revisioned when adding a migration: include_dir's

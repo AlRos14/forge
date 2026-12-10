@@ -1,9 +1,14 @@
+import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TaskCreateDialog } from '@/components/task-create-dialog'
 import type { Execution, Task, WorkUnitResponse } from '@/types/generated'
 import { TaskWorkManagement } from './task-work-management'
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
+}))
 
 const { createTaskMutation } = vi.hoisted(() => ({ createTaskMutation: vi.fn() }))
 
@@ -270,7 +275,11 @@ describe('TaskWorkManagement reviewer setup', () => {
       return new Response('[]', { status: 200 })
     })
     const taskCreate = render(
-      <TaskCreateDialog open projectId="project-1" onOpenChange={vi.fn()} />,
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <TaskCreateDialog open projectId="project-1" onOpenChange={vi.fn()} />
+      </QueryClientProvider>,
     )
     fireEvent.change(screen.getByLabelText('Task'), {
       target: { value: '# Update Web UI\nImplement the new interface.' },

@@ -1,9 +1,21 @@
-import { render, screen, within } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ReactElement } from 'react'
+import { render as rtlRender, screen, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useOperationsStatusQuery, useRefreshOperationsMutation } from '@/api/hooks'
 import { OperationsPage } from '@/pages/OperationsPage'
 import type { OperatorStatusResponse } from '@/types/generated'
+
+function render(element: ReactElement) {
+  return rtlRender(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      {element}
+    </QueryClientProvider>,
+  )
+}
 
 type LinkProps = {
   to: string
@@ -197,7 +209,9 @@ describe('OperationsPage', () => {
       '/tasks/task-blocked-1',
     )
     expect(screen.getByText('execution · execution-4')).toBeTruthy()
-    expect(screen.getByText('Blocked lifecycle v3 · transition lifecycle-transition-3')).toBeTruthy()
+    expect(
+      screen.getByText('Blocked lifecycle v3 · transition lifecycle-transition-3'),
+    ).toBeTruthy()
   })
 
   it('renders daemon issues', () => {

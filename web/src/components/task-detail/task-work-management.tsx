@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { apiFetch } from '@/api/client'
 import {
-  useAgentsQuery,
+  useAgentsInfiniteQuery,
   useMembersQuery,
   useProjectQuery,
   useReposQuery,
@@ -133,7 +133,16 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
   })
   const projectQuery = useProjectQuery(task.project_id)
   const reposQuery = useReposQuery(task.project_id)
-  const agentsQuery = useAgentsQuery()
+  const agentsQuery = useAgentsInfiniteQuery(100)
+  useEffect(() => {
+    if (agentsQuery.hasNextPage && !agentsQuery.isFetchingNextPage && !agentsQuery.isError)
+      void agentsQuery.fetchNextPage()
+  }, [
+    agentsQuery.hasNextPage,
+    agentsQuery.isFetchingNextPage,
+    agentsQuery.isError,
+    agentsQuery.fetchNextPage,
+  ])
   const membersQuery = useMembersQuery(task.project_id)
   const gatesQuery = useTaskGatesQuery(task.id)
   const reviewLinesQuery = useTaskReviewLinesQuery(task.id)
@@ -142,10 +151,10 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
   // Project's canonical owner account to pass current execution authority.
   const authorizedAgents = useMemo(
     () =>
-      (agentsQuery.data?.items ?? []).filter((agent) =>
+      (agentsQuery.data?.pages.flatMap((page) => page.items) ?? []).filter((agent) =>
         Boolean(projectOwnerId && agent.owner_id === projectOwnerId),
       ),
-    [agentsQuery.data?.items, projectOwnerId],
+    [agentsQuery.data, projectOwnerId],
   )
   const projectMembers = membersQuery.data ?? []
   const rolePath = `/tasks/${task.id}/task-roles`
@@ -162,6 +171,7 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
   const [freshReadiness, setFreshReadiness] = useState<Record<string, WorkUnitReadinessResponse>>(
     {},
   )
+  const [replacementSource, setReplacementSource] = useState<string | null>(null)
   const [creation, setCreation] = useState({
     title: '',
     scope: '',
@@ -325,6 +335,19 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
 
   const createWorkUnit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (replacementSource) {
+      const original = workUnits.find((unit) => unit.id === replacementSource)
+      if (original?.status !== 'cancelled') {
+        toast.error(
+          'Cancela primero la WorkUnit original para evitar dos trabajos activos con el mismo alcance',
+        )
+        return
+      }
+      if (writableRepositories.length > 0 && creation.repositoryIds.length === 0) {
+        toast.error('Selecciona explícitamente los repositorios de la sustitución')
+        return
+      }
+    }
     const role = creation.role || task.task_roles[0]?.role || ''
     if (!creation.title.trim() || !creation.scope.trim() || !role) {
       toast.error('Title, scope, and an existing TaskRole are required')
@@ -388,6 +411,7 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
     }
     try {
       await postOrPatch<WorkUnitResponse>(`/tasks/${task.id}/work-units`, 'POST', body)
+      setReplacementSource(null)
       toast.success('WorkUnit created')
       setCreation({
         title: '',
@@ -784,8 +808,22 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
         )
       })}
 
-      <div className="space-y-3 border-t pt-4">
+      <div id="work-unit-creation" className="space-y-3 border-t pt-4">
         <h3 className="font-medium">Create a WorkUnit</h3>
+        {replacementSource ? (
+          <div role="status" className="rounded border p-3 text-sm">
+            Borrador de sustitución de{' '}
+            {workUnits.find((unit) => unit.id === replacementSource)?.title}. El alcance de
+            repositorios de la original ya está fijado y no se modifica. Cancela la original,
+            selecciona el alcance exacto y crea la sustitución con su procedencia conservada.
+            Después asigna un Actor y prepara su espacio. Este trabajo manual requiere completar e
+            integrar explícitamente su resultado; no se convierte en un plan autorizado
+            automáticamente.
+            <Button size="sm" variant="outline" onClick={() => setReplacementSource(null)}>
+              Salir del borrador de sustitución
+            </Button>
+          </div>
+        ) : null}
         <p className="max-w-3xl text-xs leading-relaxed text-muted-foreground">
           Forge WorkUnits are executable scopes for this Task. Enable a repository Workspace when
           the Agent needs to read this Task&apos;s repository. Forge prepares an isolated Workspace
@@ -1145,6 +1183,29 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
             onRefreshReadiness={() => void refreshReadiness(unit)}
             onPrepareWorkspace={() => void prepareWorkspace(unit)}
             onIntegrate={(executionId) => void integrateWorkUnit(unit, executionId)}
+            onReplacementDraft={() => {
+              setReplacementSource(unit.id)
+              setCreation({
+                title: unit.title,
+                scope: unit.scope,
+                executionInstructions: unit.execution_instructions ?? '',
+                role: unit.role,
+                parentId: unit.parent_work_unit_id ?? '',
+                assignedActor: '',
+                reviewedWorkUnitId: unit.review_subject?.reviewed_work_unit_id ?? '',
+                artifactInputIds: '',
+                approvalGateId: '',
+                approvalLineId: '',
+                requiresIntegration: unit.requires_integration,
+                provenanceKind: 'work_unit',
+                provenanceRef: unit.id,
+                provenanceActor: '',
+                repositoryIds: [...unit.repository_ids],
+              })
+              document
+                .getElementById('work-unit-creation')
+                ?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+            }}
           />
         ))}
       </div>
@@ -1173,10 +1234,12 @@ type WorkUnitCardProps = {
   onRemoveDependency: (id: string) => void
   onRefreshReadiness: () => void
   onPrepareWorkspace: () => void
+  onReplacementDraft: () => void
   onIntegrate: (executionId: string) => void
 }
 
 function WorkUnitCard(props: WorkUnitCardProps) {
+  const [integrationExecutionId, setIntegrationExecutionId] = useState('')
   const { unit, units, roles, agents, members, executions } = props
   const reviewSubject = unit.review_subject
   const reviewedUnit = units.find((item) => item.id === reviewSubject?.reviewed_work_unit_id)
@@ -1194,7 +1257,7 @@ function WorkUnitCard(props: WorkUnitCardProps) {
   const isFormalReviewUnit = hasFormalReview(roles.find((role) => role.role === unit.role))
   const artifactPackageQuery = useWorkUnitArtifactPackageQuery(unit.id)
   return (
-    <article className="space-y-3 rounded-md border p-3">
+    <article id={`work-unit-${unit.id}`} className="space-y-3 rounded-md border p-3">
       <div className="flex flex-wrap items-center gap-2">
         <strong>{unit.title}</strong>
         <span className="text-xs text-muted-foreground">
@@ -1202,6 +1265,26 @@ function WorkUnitCard(props: WorkUnitCardProps) {
         </span>
         <code className="ml-auto text-xs text-muted-foreground">{unit.id}</code>
       </div>
+      {unit.status === 'open' && !unit.assigned_actor ? (
+        <div className="space-y-2 rounded border border-amber-400/60 p-3 text-sm">
+          <p>
+            Este trabajo necesita un Actor concreto. Revisa primero su alcance y selecciona un
+            miembro activo del rol en la asignación de abajo.
+          </p>
+          <p className="text-xs">
+            {unit.repository_ids.length
+              ? `Repositorios seleccionados: ${unit.repository_ids.length}.`
+              : 'Sin selección explícita: incluye todos los repositorios escribibles de la tarea.'}{' '}
+            Si ese alcance es incorrecto, prepara una sustitución y conserva la original cancelada
+            como historial.
+          </p>
+          {!executions.length ? (
+            <Button size="sm" variant="outline" onClick={props.onReplacementDraft}>
+              Preparar borrador de sustitución
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       {isFormalReviewUnit ? (
         <div className="rounded bg-amber-50/60 p-2 text-xs" aria-label="Reviewer subject">
           {reviewSubject ? (
@@ -1461,10 +1544,8 @@ function WorkUnitCard(props: WorkUnitCardProps) {
                 key={unit.version}
                 aria-label={`Execution to integrate ${unit.title}`}
                 className="h-9 w-full rounded-md border bg-background px-2 text-sm"
-                defaultValue=""
-                onChange={(event) => {
-                  if (event.target.value) props.onIntegrate(event.target.value)
-                }}
+                value={integrationExecutionId}
+                onChange={(event) => setIntegrationExecutionId(event.target.value)}
               >
                 <option value="">Select exact completed Execution</option>
                 {completedExecutions.map((execution) => (
@@ -1475,6 +1556,18 @@ function WorkUnitCard(props: WorkUnitCardProps) {
                 ))}
               </select>
             </label>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={
+                !completedExecutions.some((execution) => execution.id === integrationExecutionId)
+              }
+              onClick={() => {
+                if (integrationExecutionId) props.onIntegrate(integrationExecutionId)
+              }}
+            >
+              Integrate selected result
+            </Button>
             <p className="text-xs text-muted-foreground">
               The API validates that the selected Execution produced this WorkUnit&apos;s current
               result.

@@ -10,6 +10,34 @@ source version is 0.9.3.
 
 ### Added
 
+- Complete Task operation controls for Project/Task review policy, exact blocked
+  checkpoint retry, Project media and immutable Human review context, precise PR
+  comment/diff previews, and policy-bound retry-exhaustion recovery. Range
+  reviewers pin their Human context at activation (V201); prior reviewers and
+  reports remain unchanged. Context is untrusted supporting input, never a
+  ReviewReport or approval.
+- Versioned Project autonomy defaults (V199): 256 coordinator turns, 64
+  correction/recheck rounds, 64 quality requests and 16 requests per chain for
+  new Tasks. Existing Task limits, authorizations and consumption remain intact.
+  Overview shows separate counters, 80/95 percent notices and direct bounded
+  Human extensions.
+- Explicit `GET/POST .../coordination/requests/{request_id}/saved-effects`
+  recovery for a completed exact schema-3 range triage blocked by correction
+  budget. V200 preserves its old failure/output before resuming the same
+  request's effects. This deliberately adds a Human-authorized failed-to-running
+  transition with an immutable retry receipt; it does not create another model
+  turn or rewrite the original response. New exhaustion uses the typed
+  `coordination.rework_budget_exhausted` error. Historical eligibility recognizes
+  only the one exact recorded old code/message, not arbitrary invalid plans.
+- Human finding counts distinguish unique findings from source-specific
+  requests, retain grouped duplicate cards/history, and rely on the existing
+  exact V196 supersession contract. Incomplete WorkUnits link to setup and can
+  seed a bounded, provenance-preserving replacement draft after cancellation.
+- Full server-backed Task search, complete Actor discovery, honest unknown
+  catalogue states, readable repository names, valid Operations execution links,
+  explicit integration after result selection, and localized primary Task and
+  autonomy controls.
+
 - Add `POST /api/v1/tasks/{id}/coordination/plans/{artifact_id}/execute` for an
   explicit current Human approval-and-execution action. It approves a proposed
   plan or reuses an already approved one, materializes and requests normal

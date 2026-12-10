@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Plus, Trash } from '@phosphor-icons/react'
 import { toast } from 'sonner'
+import { TaskAutonomyLimitsPanel } from '@/components/task-detail/task-autonomy-limits'
+import { ReviewPolicyEditor } from '@/components/review-policy-editor'
 import {
   useAgentsInfiniteQuery,
   useDaemonsQuery,
@@ -211,6 +213,8 @@ export function ProjectWorkersTab({ projectId }: { projectId: string }) {
 
   return (
     <div className="max-w-3xl">
+      <TaskAutonomyLimitsPanel key={projectId} projectId={projectId} canManage={canManage} />
+      <ReviewPolicyEditor key={projectId} projectId={projectId} canManage={canManage} reviewerRoles={(defaults?.roles ?? []).filter((role) => role.configuration.capabilities.includes('formal_review')).map((role) => role.role)} />
       <div className="mb-6 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">

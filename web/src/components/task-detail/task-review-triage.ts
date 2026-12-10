@@ -495,6 +495,26 @@ function projectReviewFindingsAction(
     }
   }
 
+  if (
+    request.state === 'failed' &&
+    (request.failure_code === 'coordination.rework_budget_exhausted' ||
+      (request.failure_code === 'coordination.plan_invalid' &&
+        request.failure_message ===
+          'conflict: range correction and recheck round budget is exhausted'))
+  ) {
+    return {
+      action: action(
+        'blocked',
+        'blocked',
+        'You',
+        'Se ha agotado el presupuesto de corrección.',
+        'Revisa las rondas de corrección y aplica después la decisión ya guardada del coordinador desde el control de recuperación. No hace falta otra llamada al modelo.',
+      ),
+      blockers: ['El resultado del coordinador está guardado y pendiente de aplicación.'],
+      escalatedToHuman: false,
+    }
+  }
+
   if (request.state === 'failed') {
     return {
       action: action(

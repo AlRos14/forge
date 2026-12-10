@@ -1,4 +1,11 @@
 import { Badge } from '@/components/ui/badge'
+import { useState } from 'react'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { apiFetch } from '@/api/client'
+import { qk } from '@/api/query-keys'
+import { Button } from '@/components/ui/button'
+import { getApiErrorMessage } from '@/lib/api-error'
+import { RepositoryIdentity } from '@/components/repository-identity'
 import {
   useTaskReviewCheckpointsQuery,
   useTaskReviewCoverageQuery,
@@ -17,10 +24,31 @@ function policyLabel(policy: NonNullable<ProjectReviewPolicyResponse['policy']>)
 export function TaskReviewCoveragePanel({
   taskId,
   projectPolicy,
+  canManage = false,
 }: {
   taskId: string
   projectPolicy?: ProjectReviewPolicyResponse | null
+  canManage?: boolean
 }) {
+  const client = useQueryClient()
+  const [retryError, setRetryError] = useState<string | null>(null)
+  const retry = useMutation({
+    mutationFn: ({ id, version }: { id: string; version: number }) =>
+      apiFetch(`/tasks/${taskId}/review-checkpoints/${id}/retry`, {
+        method: 'POST',
+        body: JSON.stringify({ expected_version: version }),
+      }),
+    onSuccess: async () => {
+      setRetryError(null)
+      await Promise.all([
+        client.invalidateQueries({ queryKey: qk.reviewCheckpoints(taskId) }),
+        client.invalidateQueries({ queryKey: qk.reviewCoverage(taskId) }),
+        client.invalidateQueries({ queryKey: qk.taskCoordination(taskId) }),
+      ])
+    },
+    onError: (error) =>
+      setRetryError(getApiErrorMessage(error, 'The exact checkpoint could not be retried')),
+  })
   const policyQuery = useTaskReviewPolicyQuery(taskId)
   const coverageQuery = useTaskReviewCoverageQuery(taskId)
   const checkpointsQuery = useTaskReviewCheckpointsQuery(taskId)
@@ -37,6 +65,11 @@ export function TaskReviewCoveragePanel({
           Coverage follows integrated commits and exact range reports for each writable repository.
         </p>
       </div>
+      {retryError ? (
+        <p role="alert" className="text-sm text-destructive">
+          {retryError}
+        </p>
+      ) : null}
 
       <div className="rounded-md border p-3 text-sm">
         <h4 className="font-medium">Review policy</h4>
@@ -49,13 +82,16 @@ export function TaskReviewCoveragePanel({
         ) : effectivePolicy ? (
           <div className="mt-2 space-y-1 text-xs">
             <p>
-              Effective Task policy · revision {taskPolicy?.revision} · {taskPolicy?.source.replaceAll('_', ' ')}
+              Effective Task policy · revision {taskPolicy?.revision} ·{' '}
+              {taskPolicy?.source.replaceAll('_', ' ')}
             </p>
             <p>{policyLabel(effectivePolicy)}</p>
             <p>Reviewer role: {effectivePolicy.reviewer_role}</p>
           </div>
         ) : (
-          <p className="mt-1 text-xs text-muted-foreground">No review policy is pinned to this Task.</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            No review policy is pinned to this Task.
+          </p>
         )}
         {projectPolicy?.policy ? (
           <p className="mt-2 text-xs text-muted-foreground">
@@ -80,7 +116,9 @@ export function TaskReviewCoveragePanel({
         return (
           <article key={repository.repo_id} className="space-y-2 rounded-md border p-3">
             <div className="flex flex-wrap items-center gap-2">
-              <h4 className="font-medium">Repository {repository.repo_id}</h4>
+              <h4 className="font-medium">
+                <RepositoryIdentity repoId={repository.repo_id} copy />
+              </h4>
               <Badge variant="outline">{repository.status.replaceAll('_', ' ')}</Badge>
               <span className="text-xs text-muted-foreground">
                 {repository.unreviewed_commits} unreviewed commit(s)
@@ -94,7 +132,9 @@ export function TaskReviewCoveragePanel({
               <span>Candidate: {shortCommit(repository.candidate_commit)}</span>
             </div>
             {repository.reason_code ? (
-              <p className="text-xs text-muted-foreground">Coverage reason: {repository.reason_code}</p>
+              <p className="text-xs text-muted-foreground">
+                Coverage reason: {repository.reason_code}
+              </p>
             ) : null}
             <div className="space-y-1 text-xs">
               <p className="font-medium">Reviewed ranges</p>
@@ -104,7 +144,9 @@ export function TaskReviewCoveragePanel({
                 repository.ranges.map((range) => (
                   <p key={range.range_id} className="break-all text-muted-foreground">
                     {shortCommit(range.base_commit)} → {shortCommit(range.head_commit)} ·{' '}
-                    {range.valid_edge ? `${range.reports.length} report(s)` : 'no valid coverage edge'}
+                    {range.valid_edge
+                      ? `${range.reports.length} report(s)`
+                      : 'no valid coverage edge'}
                   </p>
                 ))
               )}
@@ -113,27 +155,52 @@ export function TaskReviewCoveragePanel({
               <p className="font-medium">Checkpoints</p>
               {checkpointsQuery.isLoading ? (
                 <p className="text-muted-foreground">Loading checkpoints…</p>
+              ) : checkpointsQuery.isError ? (
+                <p role="alert" className="text-destructive">
+                  Checkpoints could not be loaded.{' '}
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void checkpointsQuery.refetch()}
+                  >
+                    Retry checkpoints
+                  </Button>
+                </p>
               ) : checkpoints.length === 0 ? (
                 <p className="text-muted-foreground">No checkpoint is recorded.</p>
               ) : (
                 checkpoints.map((checkpoint) => (
-                  <p key={checkpoint.id} className="break-all text-muted-foreground">
-                    {checkpoint.state.replaceAll('_', ' ')} · attempt {checkpoint.attempt} · head{' '}
-                    {shortCommit(checkpoint.head_commit)}
-                    {checkpoint.blocked_code ? ` · ${checkpoint.blocked_code}` : ''}
-                  </p>
+                  <div
+                    key={checkpoint.id}
+                    className="space-y-1 rounded border p-2 text-muted-foreground"
+                  >
+                    <p className="break-all">
+                      {checkpoint.state.replaceAll('_', ' ')} · attempt {checkpoint.attempt} · head{' '}
+                      {shortCommit(checkpoint.head_commit)}
+                      {checkpoint.blocked_code ? ` · ${checkpoint.blocked_code}` : ''}
+                    </p>
+                    {canManage && checkpoint.state === 'blocked' ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={retry.isPending}
+                        onClick={() =>
+                          retry.mutate({ id: checkpoint.id, version: checkpoint.version })
+                        }
+                      >
+                        Retry checkpoint {shortCommit(checkpoint.head_commit)}
+                      </Button>
+                    ) : null}
+                  </div>
                 ))
               )}
-              {checkpointsQuery.isError ? (
-                <p role="alert" className="text-destructive">
-                  Checkpoints could not be loaded.
-                </p>
-              ) : null}
             </div>
           </article>
         )
       })}
-      {!coverageQuery.isLoading && !coverageQuery.isError && coverageQuery.data?.repositories.length === 0 ? (
+      {!coverageQuery.isLoading &&
+      !coverageQuery.isError &&
+      coverageQuery.data?.repositories.length === 0 ? (
         <p className="text-sm text-muted-foreground">This Task has no writable repositories.</p>
       ) : null}
     </section>

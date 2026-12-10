@@ -1,8 +1,20 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ReactElement } from 'react'
+import { fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
 import type { PrExternalActionListResponse, ProjectMemberResponse, Task } from '@/types/generated'
 import { TaskPrActionsPanel } from './task-pr-actions-panel'
+
+function render(element: ReactElement) {
+  return rtlRender(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      {element}
+    </QueryClientProvider>,
+  )
+}
 
 const actions = vi.hoisted(() => ({
   query: {
@@ -14,7 +26,13 @@ const actions = vi.hoisted(() => ({
     refetch: vi.fn(),
     fetchNextPage: vi.fn(),
   },
+  preview: vi.fn(),
   decide: { mutateAsync: vi.fn(), isPending: false, variables: undefined },
+}))
+
+vi.mock('@/api/client', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/api/client')>()),
+  apiFetch: actions.preview,
 }))
 
 vi.mock('@/api/hooks', () => ({
@@ -74,6 +92,16 @@ describe('TaskPrActionsPanel', () => {
     actions.query.hasNextPage = false
     actions.query.refetch.mockReset()
     actions.query.fetchNextPage.mockReset()
+    actions.preview.mockResolvedValue({
+      action_id: 'action-1',
+      action_version: 4,
+      repo_id: 'repo-1',
+      subject_commit_sha: 'commit-1',
+      expected_remote_head_sha: 'head-1',
+      remote_repository: 'owner/repo',
+      content: 'exact pinned diff',
+      content_digest: 'digest',
+    })
     actions.decide.mutateAsync.mockReset()
     actions.decide.isPending = false
     actions.decide.variables = undefined
@@ -83,6 +111,14 @@ describe('TaskPrActionsPanel', () => {
     actions.decide.mutateAsync.mockResolvedValue({})
     render(<TaskPrActionsPanel task={task} members={members} />)
 
+    expect(
+      (screen.getByRole('button', { name: 'Approve action' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Revisar contenido exacto antes de aprobar' }),
+    )
+    await screen.findByText('exact pinned diff')
+    fireEvent.click(screen.getByRole('button', { name: 'He revisado este contenido' }))
     fireEvent.click(screen.getByRole('button', { name: 'Approve action' }))
 
     await waitFor(() => expect(actions.decide.mutateAsync).toHaveBeenCalled())

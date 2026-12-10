@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use api_types::{TaskAutonomyLimits, UpdateTaskAutonomyLimitsRequest};
+use api_types::{TaskAutonomyLimits, TaskAutonomyUsage, UpdateTaskAutonomyLimitsRequest};
 use db::{now_rfc3339, DomainEventRepo, SqliteDb};
 use events::EventBus;
 use sha2::{Digest, Sha256};
@@ -10,6 +10,25 @@ use crate::{
     collaboration_service::{CollaborationActorSource, CollaborationService},
     Result, ServiceError,
 };
+
+mod project_defaults;
+
+fn validate_update(input: &UpdateTaskAutonomyLimitsRequest) -> Result<()> {
+    if input.limits.version != input.expected_version {
+        return Err(ServiceError::conflict("Limits version must match expected_version"));
+    }
+    for value in [input.limits.max_turns, input.limits.max_quality_requests,
+        input.limits.max_rework_rounds, input.limits.max_route_requests] {
+        if !(1..=1000).contains(&value) {
+            return Err(ServiceError::invalid_operation("Autonomy limits must be between 1 and 1000"));
+        }
+    }
+    if input.idempotency_key.trim().is_empty() || input.idempotency_key.len() > 256
+        || input.reason.trim().is_empty() || input.reason.len() > 4096 {
+        return Err(ServiceError::invalid_operation("A bounded idempotency key and reason are required"));
+    }
+    Ok(())
+}
 
 pub struct TaskAutonomyService {
     db: Arc<SqliteDb>,
@@ -45,32 +64,7 @@ impl TaskAutonomyService {
         user_id: &str,
         input: UpdateTaskAutonomyLimitsRequest,
     ) -> Result<TaskAutonomyLimits> {
-        if input.limits.version != input.expected_version {
-            return Err(ServiceError::conflict(
-                "Limits version must match expected_version",
-            ));
-        }
-        for value in [
-            input.limits.max_turns,
-            input.limits.max_quality_requests,
-            input.limits.max_rework_rounds,
-            input.limits.max_route_requests,
-        ] {
-            if !(1..=1000).contains(&value) {
-                return Err(ServiceError::invalid_operation(
-                    "Autonomy limits must be between 1 and 1000",
-                ));
-            }
-        }
-        if input.idempotency_key.trim().is_empty()
-            || input.idempotency_key.len() > 256
-            || input.reason.trim().is_empty()
-            || input.reason.len() > 4096
-        {
-            return Err(ServiceError::invalid_operation(
-                "A bounded idempotency key and reason are required",
-            ));
-        }
+        validate_update(&input)?;
         let digest = hex::encode(Sha256::digest(
             serde_json::to_vec(&(user_id, &input))
                 .map_err(|e| ServiceError::invalid_operation(e.to_string()))?,
@@ -186,5 +180,23 @@ impl TaskAutonomyService {
             &event,
         );
         Ok(result)
+    }
+
+    pub async fn usage(&self, task_id: &str, user_id: &str) -> Result<TaskAutonomyUsage> {
+        self.get(task_id, user_id).await?;
+        let row = sqlx::query(
+            "SELECT l.version, c.turn_count, c.quality_request_count,
+             COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id=c.task_id),0) AS rework_used,
+             COALESCE((SELECT MAX(budget_used) FROM task_quality_route WHERE task_id=c.task_id),0) AS route_used
+             FROM task_coordination c JOIN task_autonomy_limits l ON l.task_id=c.task_id
+             WHERE c.task_id=?",
+        ).bind(task_id).fetch_one(self.db.pool()).await?;
+        Ok(TaskAutonomyUsage {
+            limits_version: row.try_get("version")?,
+            coordinator_turns_used: row.try_get("turn_count")?,
+            rework_rounds_used: row.try_get("rework_used")?,
+            quality_requests_used: row.try_get("quality_request_count")?,
+            most_used_route_requests: row.try_get("route_used")?,
+        })
     }
 }

@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react'
+import { useOperabilityText } from '@/lib/operability-copy'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { qk } from '@/api/query-keys'
@@ -6,188 +7,255 @@ import { apiFetch } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { getApiErrorMessage } from '@/lib/api-error'
-import type { TaskAutonomyLimits, UpdateTaskAutonomyLimitsRequest } from '@/types/generated'
+import type {
+  TaskAutonomyLimits,
+  TaskAutonomyUsage,
+  UpdateTaskAutonomyLimitsRequest,
+} from '@/types/generated'
 
 const fields = [
-  ['max_turns', 'Coordinator turns'],
-  ['max_rework_rounds', 'Correction rounds'],
-  ['max_quality_requests', 'Quality requests in the Task'],
-  ['max_route_requests', 'Quality requests per chain'],
+  ['max_turns', 'coordinator', 'coordinator_turns_used'],
+  ['max_rework_rounds', 'correction', 'rework_rounds_used'],
+  ['max_quality_requests', 'quality', 'quality_requests_used'],
+  ['max_route_requests', 'route', 'most_used_route_requests'],
 ] as const
 
-export function TaskAutonomyLimitsPanel({
-  taskId,
-  canManage,
-  compact = false,
-  usedTurns,
-  authorityState = 'loaded',
-  onRetryAuthority,
-}: {
-  taskId: string
+type Resource = { taskId: string; projectId?: never } | { projectId: string; taskId?: never }
+type Props = Resource & {
   canManage: boolean
   compact?: boolean
   usedTurns?: number
   authorityState?: 'loading' | 'loaded' | 'error'
   onRetryAuthority?: () => void
-}) {
+}
+
+export function TaskAutonomyLimitsPanel({
+  taskId,
+  projectId,
+  canManage,
+  compact = false,
+  usedTurns,
+  authorityState = 'loaded',
+  onRetryAuthority,
+}: Props) {
+  const text = useOperabilityText()
   const client = useQueryClient()
-  const path = `/tasks/${taskId}/coordination/limits`
-  const query = useQuery({
-    queryKey: ['task-autonomy-limits', taskId],
-    queryFn: () => apiFetch<TaskAutonomyLimits>(path),
+  const projectDefaults = Boolean(projectId)
+  const path = projectDefaults
+    ? `/projects/${projectId}/autonomy-defaults`
+    : `/tasks/${taskId}/coordination/limits`
+  const queryKey = projectDefaults
+    ? ['project-autonomy-defaults', projectId]
+    : ['task-autonomy-limits', taskId]
+  const query = useQuery({ queryKey, queryFn: () => apiFetch<TaskAutonomyLimits>(path) })
+  const usage = useQuery({
+    queryKey: ['task-autonomy-usage', taskId],
+    queryFn: () => apiFetch<TaskAutonomyUsage>(`/tasks/${taskId}/coordination/usage`),
+    enabled: Boolean(taskId),
+    refetchInterval: 5_000,
   })
-  const [limits, setLimits] = useState<TaskAutonomyLimits | null>(null)
+  const [draft, setDraft] = useState<TaskAutonomyLimits | null>(null)
   const [reason, setReason] = useState('')
-  useEffect(() => {
-    if (query.data) setLimits(query.data)
-  }, [query.data])
+  const intent = useRef<{ signature: string; key: string } | null>(null)
   const update = useMutation({
     mutationFn: (next: TaskAutonomyLimits) => {
+      const explanation =
+        reason.trim() ||
+        (projectDefaults
+          ? 'Human changed defaults for future Tasks'
+          : 'Human authorized additional autonomy rounds')
+      const signature = JSON.stringify([path, next, explanation])
+      if (intent.current?.signature !== signature)
+        intent.current = { signature, key: crypto.randomUUID() }
       const request: UpdateTaskAutonomyLimitsRequest = {
-        expected_version: query.data!.version,
+        expected_version: next.version,
         limits: next,
-        reason: reason.trim() || 'Human authorized additional autonomy rounds',
-        idempotency_key: crypto.randomUUID(),
+        reason: explanation,
+        idempotency_key: intent.current.key,
       }
       return apiFetch<TaskAutonomyLimits>(path, { method: 'PUT', body: JSON.stringify(request) })
     },
     onSuccess: async (result) => {
-      client.setQueryData(['task-autonomy-limits', taskId], result)
-      await Promise.all([
-        client.invalidateQueries({ queryKey: qk.taskCoordination(taskId) }),
-        client.invalidateQueries({ queryKey: qk.taskQualityRequests(taskId) }),
-      ])
-      toast.success('Autonomy limits saved. Consumed rounds are preserved.')
+      intent.current = null
+      setDraft(null)
+      client.setQueryData(queryKey, result)
+      if (taskId)
+        await Promise.all([
+          client.invalidateQueries({ queryKey: qk.taskCoordination(taskId) }),
+          client.invalidateQueries({ queryKey: qk.taskQualityRequests(taskId) }),
+          client.invalidateQueries({ queryKey: ['task-autonomy-usage', taskId] }),
+        ])
+      toast.success(
+        projectDefaults
+          ? 'Project defaults saved. Existing Tasks are unchanged.'
+          : 'Autonomy limits saved. Consumed rounds are preserved.',
+      )
     },
     onError: async (error) => {
-      await client.invalidateQueries({ queryKey: ['task-autonomy-limits', taskId] })
+      await client.invalidateQueries({ queryKey })
       toast.error(getApiErrorMessage(error, 'Autonomy limits could not be saved'))
     },
   })
-  if (query.isLoading)
-    return <p className="text-sm text-muted-foreground">Loading autonomy limits…</p>
+  if (query.isLoading) return <p role="status">Loading autonomy limits…</p>
   if (!query.data || query.isError)
     return (
-      <p role="alert" className="text-sm text-destructive">
-        Autonomy limits are unavailable.
-      </p>
-    )
-  const formLimits = limits ?? query.data
-  const canChange = canManage && authorityState === 'loaded'
-  const editor = (
-    <details className="rounded-lg border p-4">
-      <summary className="cursor-pointer font-medium">Autonomy limits and extra rounds</summary>
-      <p className="my-3 text-sm text-muted-foreground">
-        A Project owner or administrator can adjust these separate limits. Increasing quality or
-        route limits can re-admit requests blocked only by those budgets; increasing rework rounds
-        can resume matching blocked rework intents. Increasing coordinator turns does not change
-        those other limits. When the exact blocker is preparation-turn exhaustion, a higher limit
-        lets the scheduler retry this Task in its running Project batch on the next tick. The
-        scheduler rechecks batch state, Task team, authority, and prerequisites; paused, revoked, or
-        completed batches and other blockers remain. This preserves the work history and does not
-        add permissions.
-      </p>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {fields.map(([key, label]) => (
-          <label key={key} className="space-y-1 text-sm">
-            <span>{label}</span>
-            <Input
-              disabled={!canChange}
-              type="number"
-              min={1}
-              max={1000}
-              value={formLimits[key]}
-              onChange={(event) => setLimits({ ...formLimits, [key]: Number(event.target.value) })}
-            />
-          </label>
-        ))}
+      <div role="alert" className="space-y-2 text-sm text-destructive">
+        <p>Autonomy limits are unavailable.</p>
+        <Button size="sm" variant="outline" onClick={() => void query.refetch()}>
+          Retry autonomy limits
+        </Button>
       </div>
-      <label className="mt-3 block space-y-1 text-sm">
-        <span>Reason</span>
-        <Input
-          disabled={!canChange}
-          value={reason}
-          onChange={(event) => setReason(event.target.value)}
-          placeholder="Why should Forge continue?"
-        />
-      </label>
-      <div className="mt-3 flex flex-wrap gap-2">
+    )
+  const current = query.data
+  const form = draft ?? current
+  const staleDraft = draft !== null && draft.version !== current.version
+  const canChange = canManage && authorityState === 'loaded'
+  const usageKnown = usage.data?.limits_version === current.version && !usage.isError
+  const consumed = (key: (typeof fields)[number][2]): number | null => {
+    if (usageKnown) return usage.data![key]
+    if (key === 'coordinator_turns_used' && usedTurns !== undefined) return usedTurns
+    return null
+  }
+  const add = (key: 'max_turns' | 'max_rework_rounds', count: number) => {
+    update.mutate({ ...current, [key]: Math.min(1000, current[key] + count) })
+  }
+  return (
+    <section
+      id={projectDefaults ? 'project-autonomy-defaults' : 'task-autonomy-limits'}
+      className="min-w-0 space-y-3 rounded-lg border p-4"
+      aria-label={projectDefaults ? 'Project autonomy defaults' : text('budget')}
+    >
+      <h3 className="font-semibold">
+        {projectDefaults ? text('projectDefaults') : text('budget')}
+      </h3>
+      <p className="text-sm text-muted-foreground">
+        {projectDefaults
+          ? 'New Tasks inherit these values. Existing Task limits, consumption and permissions are preserved.'
+          : 'Coordination, correction and quality have separate budgets. Extra rounds preserve consumed work and do not approve reviews, answer decisions or authorize external actions.'}
+      </p>
+      {!projectDefaults ? (
+        <div className="grid gap-2 sm:grid-cols-2">
+          {fields.map(([key, label, usageKey]) => {
+            const used = consumed(usageKey)
+            const ratio = used === null ? 0 : used / current[key]
+            return (
+              <div
+                key={key}
+                className={`rounded border p-2 text-sm ${ratio >= 0.95 ? 'border-amber-500 bg-amber-50 text-amber-950 dark:bg-amber-950/30 dark:text-amber-100' : ''}`}
+              >
+                <p>{text(label)}</p>
+                <p className="font-semibold">
+                  {used === null ? 'Usage unavailable' : `${used} / ${current[key]}`}
+                </p>
+                {ratio >= 1 ? (
+                  <p>Limit reached. Human authorization is required.</p>
+                ) : ratio >= 0.95 ? (
+                  <p>95% of the budget has been used.</p>
+                ) : ratio >= 0.8 ? (
+                  <p>80% of the budget has been used.</p>
+                ) : null}
+              </div>
+            )
+          })}
+        </div>
+      ) : null}
+      {!projectDefaults && usage.isError ? (
+        <p role="alert" className="text-sm text-destructive">
+          Consumed budgets could not be loaded.{' '}
+          <Button size="sm" variant="outline" onClick={() => void usage.refetch()}>
+            Retry consumption
+          </Button>
+        </p>
+      ) : null}
+      {authorityState === 'loading' ? (
+        <p role="status">Checking your permission to change limits…</p>
+      ) : authorityState === 'error' ? (
+        <p role="alert">
+          Your project permissions could not be loaded.{' '}
+          <Button size="sm" variant="outline" onClick={onRetryAuthority}>
+            Retry permission check
+          </Button>
+        </p>
+      ) : !canManage ? (
+        <p className="text-sm">A Project owner or administrator can change these limits.</p>
+      ) : null}
+      {!projectDefaults && canChange ? (
+        <div className="flex flex-wrap gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={update.isPending || current.max_turns >= 1000}
+            onClick={() => add('max_turns', 64)}
+          >
+            Authorize 64 extra coordinator turns
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={update.isPending || current.max_rework_rounds >= 1000}
+            onClick={() => add('max_rework_rounds', 16)}
+          >
+            Authorize 16 extra correction rounds
+          </Button>
+        </div>
+      ) : null}
+      <details open={projectDefaults || !compact} className="rounded border p-3">
+        <summary className="cursor-pointer font-medium">
+          {projectDefaults ? text('editDefaults') : text('editLimits')}
+        </summary>
+        {staleDraft ? (
+          <p role="alert" className="mt-3 text-sm">
+            Limits changed while you were editing.{' '}
+            <Button size="sm" variant="outline" onClick={() => setDraft(null)}>
+              Reload current limits
+            </Button>
+          </p>
+        ) : null}
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          {fields.map(([key, label]) => (
+            <label key={key} className="space-y-1 text-sm">
+              <span>{text(label)}</span>
+              <Input
+                type="number"
+                min={1}
+                max={1000}
+                value={form[key]}
+                disabled={!canChange}
+                onChange={(event) => setDraft({ ...form, [key]: Number(event.target.value) })}
+              />
+            </label>
+          ))}
+        </div>
+        <label className="mt-3 block space-y-1 text-sm">
+          <span>{text('reason')}</span>
+          <Input
+            value={reason}
+            disabled={!canChange}
+            onChange={(event) => setReason(event.target.value)}
+            placeholder="Why should Forge continue?"
+          />
+        </label>
         <Button
+          className="mt-3"
           type="button"
           disabled={
             !canChange ||
+            staleDraft ||
             update.isPending ||
             fields.some(
-              ([key]) =>
-                !Number.isInteger(formLimits[key]) || formLimits[key] < 1 || formLimits[key] > 1000,
+              ([key]) => !Number.isInteger(form[key]) || form[key] < 1 || form[key] > 1000,
             )
           }
-          onClick={() => update.mutate(formLimits)}
+          onClick={() => update.mutate(form)}
         >
-          Save limits
+          {update.isPending
+            ? 'Saving…'
+            : projectDefaults
+              ? text('saveDefaults')
+              : text('saveLimits')}
         </Button>
-        {!compact ? (
-          <Button
-            type="button"
-            variant="outline"
-            disabled={!canChange || update.isPending || formLimits.max_turns > 992}
-            onClick={() => update.mutate({ ...query.data!, max_turns: query.data!.max_turns + 8 })}
-          >
-            Authorize 8 extra coordinator turns
-          </Button>
-        ) : null}
-      </div>
-    </details>
-  )
-  if (!compact) return editor
-  const budgetAvailable = usedTurns !== undefined && usedTurns < query.data.max_turns
-  return (
-    <section className="min-w-0 space-y-3 rounded-lg border p-4" aria-label="Coordinator budget">
-      <div>
-        <h2 className="font-semibold">
-          {budgetAvailable ? 'Coordinator turns authorized' : 'Coordinator turn limit reached'}
-        </h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {usedTurns ?? query.data.max_turns} of {query.data.max_turns} turns used.{' '}
-          {budgetAvailable
-            ? 'The higher limit is saved.'
-            : 'Further coordinator turns require authorization.'}{' '}
-          The existing plan, results and running work are preserved.
-        </p>
-      </div>
-      <p className="text-sm text-muted-foreground">
-        Extra turns allow further coordination. They do not answer a pending decision, approve a
-        review or authorize external actions.
-      </p>
-      {authorityState === 'loading' ? (
-        <p role="status" className="text-sm">
-          Checking your permission to authorize more turns…
-        </p>
-      ) : authorityState === 'error' ? (
-        <div role="alert" className="space-y-2 text-sm text-destructive">
-          <p>Your project permissions could not be loaded.</p>
-          {onRetryAuthority ? (
-            <Button type="button" variant="outline" onClick={onRetryAuthority}>
-              Retry permission check
-            </Button>
-          ) : null}
-        </div>
-      ) : budgetAvailable ? null : canChange ? (
-        <Button
-          type="button"
-          disabled={update.isPending || query.data.max_turns > 992}
-          onClick={() => update.mutate({ ...query.data!, max_turns: query.data!.max_turns + 8 })}
-        >
-          {update.isPending ? 'Saving…' : 'Authorize 8 extra coordinator turns'}
-        </Button>
-      ) : (
-        <p className="text-sm">A Project owner or administrator can authorize more turns.</p>
-      )}
-      <details className="text-sm">
-        <summary className="w-fit cursor-pointer text-muted-foreground">
-          Other autonomy limits
-        </summary>
-        <div className="mt-3">{editor}</div>
       </details>
     </section>
   )

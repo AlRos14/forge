@@ -156,37 +156,13 @@ export function describeDecisionContinuation(
   }
 }
 
-const reviewFindingQuestionPrefix =
-  /^Choose how to handle the Human-routed findings in ReviewReport ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):/i
-
-export type ReviewFindingQuestion = {
-  reportId: string
-  findingIds: string[]
-}
-
-/**
- * Recognizes the exact review-finding request shape. Every other question keeps
- * its original wording.
- */
-export function parseReviewFindingQuestion(
-  decision: Pick<HumanDecisionResponse, 'question' | 'evidence_links'>,
-): ReviewFindingQuestion | null {
-  const match = decision.question.match(reviewFindingQuestionPrefix)
-  if (!match) return null
-  const reportId = match[1]
-  if (
-    !decision.evidence_links.some((link) => link.kind === 'review_report' && link.id === reportId)
-  ) {
-    return null
-  }
-  const findingIds = Array.from(
-    decision.question
-      .slice(match[0].length)
-      .matchAll(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi),
-    (finding) => finding[0],
-  )
-  return findingIds.length ? { reportId, findingIds: [...new Set(findingIds)] } : null
-}
+export { parseReviewFindingQuestion } from './human-decision-summary'
+import {
+  parseReviewFindingQuestion,
+  groupHumanDecisionRequests,
+  humanDecisionSummary,
+  type ReviewFindingQuestion,
+} from './human-decision-summary'
 
 function DecisionEvidenceList({ decision }: { decision: HumanDecisionResponse }) {
   if (!decision.evidence_links.length) return null
@@ -665,6 +641,8 @@ export function TaskHumanDecisionsPanel({
     (left, right) => Number(right.state === 'open') - Number(left.state === 'open'),
   )
   const openItems = items.filter((decision) => decision.state === 'open')
+  const summary = humanDecisionSummary(items)
+  const groups = groupHumanDecisionRequests(openItems)
   const closedItems = items.filter((decision) => decision.state !== 'open')
   const showHeading = openItems.length > 0 || query.isLoading || query.isError
   if (!query.isLoading && !query.isError && items.length === 0) return null
@@ -695,13 +673,41 @@ export function TaskHumanDecisionsPanel({
           </Button>
         </div>
       ) : null}
-      {openItems.map((decision) => (
-        <TaskHumanDecisionEntry
-          key={`${decision.id}:${decision.version}`}
-          task={task}
-          decision={decision}
-          canAuthority={canAuthority}
-        />
+      {openItems.length ? (
+        <p className="text-sm text-muted-foreground">
+          {summary.findings} hallazgos distintos · {summary.otherQuestions} otras preguntas ·{' '}
+          {summary.requests} solicitudes abiertas. Cada respuesta se aplica a la revisión indicada;
+          las fuentes antiguas conservan su propio historial.
+        </p>
+      ) : null}
+      {groups.map((group) => (
+        <div key={group[0].id} className="space-y-2">
+          <TaskHumanDecisionEntry
+            key={`${group[0].id}:${group[0].version}`}
+            task={task}
+            decision={group[0]}
+            canAuthority={canAuthority}
+          />
+          {group.length > 1 ? (
+            <details className="rounded border p-3 text-sm">
+              <summary className="cursor-pointer">
+                Otras solicitudes sobre estos mismos hallazgos ({group.length - 1})
+              </summary>
+              <p className="my-2 text-muted-foreground">
+                Pueden proceder de otra revisión. Se muestran juntas para facilitar la lectura; no
+                se ha respondido ni cerrado ninguna.
+              </p>
+              {group.slice(1).map((decision) => (
+                <TaskHumanDecisionEntry
+                  key={`${decision.id}:${decision.version}`}
+                  task={task}
+                  decision={decision}
+                  canAuthority={canAuthority}
+                />
+              ))}
+            </details>
+          ) : null}
+        </div>
       ))}
       {closedItems.length ? (
         <details className="min-w-0">

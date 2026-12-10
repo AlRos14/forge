@@ -2,7 +2,7 @@
 
 This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190), exact range-correction continuation and recovery (V191–V195), explicit unanswered review-question supersession (V196), widened range
 rework-round storage (V197), and same-repository range-correction integration
-barriers (V198). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
+barriers (V198), Project autonomy defaults (V199), explicit saved-triage effect recovery (V200), and immutable Human review-context pins (V201). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
 
 > The Orchestrator owns work boundaries. The harness owns cognition.
 
@@ -157,7 +157,7 @@ by the durable quality consumer also persist a concrete reason on the request.
 Replays do not consume another
 global or route round; `BEGIN IMMEDIATE` serializes concurrent admissions.
 The rework/reassessment round limit remains separate (eight for historical
-Tasks, sixteen by default for new Tasks, configurable to 1000). Persisted range
+Tasks, 64 by default for new Tasks since V199, configurable to 1000). Persisted range
 rework and correction-batch rounds use that same 1..1000 storage bound; the
 current per-Task maximum still authorizes each write. Migration V161
 backfills route accounting for existing quality requests without changing their
@@ -412,3 +412,16 @@ The [task operating model](concepts/task-operating-model.md) describes the curre
 Agent review independence is enforced through Task/role HarnessSession isolation; Human contributors cannot review their own result. Coordinators triage exact immutable findings through bounded typed outputs without becoming the approval authority. Validation checks, Human decisions, PR feedback, fallback, micro-fixes, and replans retain their own durable receipts and budgets. See [orchestration](concepts/orchestration.md), [review and validation](concepts/review-and-validation.md), [PR feedback](concepts/pr-feedback-loop.md), and [WorkUnits](concepts/work-units.md).
 
 Phase 1 and phase 2 full CI results and the phase 3 NOT RUN boundary are recorded in the linked implementation plans. Acceptance with a real GitHub provider is not inferred from implementation or fixture evidence. The authority invariants remain in [Architecture V2](migration/architecture-v2.md).
+
+
+## UI operation and recovery
+
+[Operating Tasks from the UI](concepts/task-operations.md) specifies versioned
+Project defaults and Task counters, the explicit same-request saved range-triage
+effect retry, immutable Human context pinned at range activation, and exact
+Proposal/Decision retry-exhaustion recovery. These preserve INV-016/INV-018
+(scope and independent review), INV-030 (deterministic admission) and INV-038
+(current authority). No migration launches work or changes existing Task limits.
+Human context is supporting input and has no Artifact producer or verdict
+identity. Its immutable revision is pinned by the range activation transaction
+and included by the existing WorkUnit consumption-context renderer.

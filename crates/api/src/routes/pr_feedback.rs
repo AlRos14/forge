@@ -585,3 +585,9 @@ fn map_action_error(error: ServiceError) -> ApiError {
         other => other.into(),
     }
 }
+
+pub async fn preview_task_action(State(state):State<AppState>,Path((task_id,action_id)):Path<(String,String)>,user:AuthenticatedUser)->ApiResult<Json<api_types::PrActionPreview>> {
+    tasks::require_task_visible(&state,&task_id,&user).await?;
+    let pr=PrService::new(state.db.clone(),state.event_bus.clone());
+    Ok(Json(PrExternalActionService::new(state.db.clone(),state.event_bus.clone(),pr).preview(&task_id,&action_id).await?))
+}

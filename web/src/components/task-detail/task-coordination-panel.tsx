@@ -1,3 +1,4 @@
+import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import { toast } from 'sonner'
@@ -834,8 +835,22 @@ export function TaskCoordinationPanel({
               (nextAction.kind === 'manual' ||
                 nextAction.kind === 'blocked' ||
                 nextAction.kind === 'authorize') ? (
-                <Button size="sm" variant="outline" onClick={onOpenAdvancedWork}>
-                  Open Advanced work
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    isCorrectionBudgetFailure(overview.latest_request)
+                      ? openTaskControl('task-saved-triage-recovery')
+                      : overview.turn_count >= overview.max_turns
+                        ? openTaskControl('task-autonomy-limits')
+                        : onOpenAdvancedWork()
+                  }
+                >
+                  {isCorrectionBudgetFailure(overview.latest_request)
+                    ? 'Continuar la decisión guardada'
+                    : overview.turn_count >= overview.max_turns
+                      ? 'Revisar presupuesto de coordinación'
+                      : 'Open Advanced work'}
                 </Button>
               ) : null}
               {(reviewFindingsProjection || typedRequestProjection) &&

@@ -17,7 +17,7 @@ const limits = {
 }
 function show(
   canManage: boolean,
-  extra: Partial<ComponentProps<typeof TaskAutonomyLimitsPanel>> = {},
+  extra: Partial<Omit<ComponentProps<typeof TaskAutonomyLimitsPanel>, 'projectId' | 'taskId'>> = {},
 ) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
@@ -37,13 +37,13 @@ afterEach(() => vi.clearAllMocks())
 describe('compact coordinator budget action', () => {
   it('only extends turns after an explicit click and preserves the other current limits', async () => {
     api.fetch.mockImplementation((_path: string, init?: RequestInit) =>
-      Promise.resolve(init?.method === 'PUT' ? { ...limits, version: 4, max_turns: 40 } : limits),
+      Promise.resolve(init?.method === 'PUT' ? { ...limits, version: 4, max_turns: 96 } : limits),
     )
     show(true)
     const button = await screen.findByRole('button', {
-      name: 'Authorize 8 extra coordinator turns',
+      name: 'Authorize 64 extra coordinator turns',
     })
-    expect(screen.getByText(/32 of 32 turns used/)).toBeTruthy()
+    expect(screen.getByText(/32 \/ 32/)).toBeTruthy()
     expect(api.fetch.mock.calls.every(([, options]) => options?.method !== 'PUT')).toBe(true)
     fireEvent.click(button)
     await waitFor(() =>
@@ -53,7 +53,7 @@ describe('compact coordinator budget action', () => {
     expect(call[0]).toBe('/tasks/task-1/coordination/limits')
     const body = JSON.parse(call[1].body as string)
     expect(body.expected_version).toBe(3)
-    expect(body.limits).toEqual({ ...limits, max_turns: 40 })
+    expect(body.limits).toEqual({ ...limits, max_turns: 96 })
     expect(body.reason).toBeTruthy()
     expect(body.idempotency_key).toBeTruthy()
     expect(api.fetch.mock.calls.filter(([, options]) => options?.method === 'PUT')).toHaveLength(1)
@@ -62,8 +62,10 @@ describe('compact coordinator budget action', () => {
   it('shows the restriction without an enabled extension action for a non-owner', async () => {
     api.fetch.mockResolvedValue(limits)
     show(false)
-    await screen.findByText('A Project owner or administrator can authorize more turns.')
-    expect(screen.queryByRole('button', { name: 'Authorize 8 extra coordinator turns' })).toBeNull()
+    await screen.findByText('A Project owner or administrator can change these limits.')
+    expect(
+      screen.queryByRole('button', { name: 'Authorize 64 extra coordinator turns' }),
+    ).toBeNull()
     expect(api.fetch.mock.calls.every(([, options]) => options?.method !== 'PUT')).toBe(true)
   })
   it.each(['loading', 'error'] as const)(
@@ -73,17 +75,17 @@ describe('compact coordinator budget action', () => {
       const retry = vi.fn()
       show(true, { authorityState, onRetryAuthority: retry })
       if (authorityState === 'loading')
-        await screen.findByText('Checking your permission to authorize more turns…')
+        await screen.findByText('Checking your permission to change limits…')
       else {
         await screen.findByText('Your project permissions could not be loaded.')
         fireEvent.click(screen.getByRole('button', { name: 'Retry permission check' }))
         expect(retry).toHaveBeenCalledTimes(1)
       }
       expect(
-        screen.queryByText('A Project owner or administrator can authorize more turns.'),
+        screen.queryByText('A Project owner or administrator can change these limits.'),
       ).toBeNull()
       expect(
-        screen.queryByRole('button', { name: 'Authorize 8 extra coordinator turns' }),
+        screen.queryByRole('button', { name: 'Authorize 64 extra coordinator turns' }),
       ).toBeNull()
       expect(api.fetch.mock.calls.every(([, options]) => options?.method !== 'PUT')).toBe(true)
     },
@@ -97,8 +99,8 @@ describe('compact coordinator budget action', () => {
         <TaskAutonomyLimitsPanel taskId="task-1" canManage compact usedTurns={32} />
       </QueryClientProvider>,
     )
-    expect(html).toContain('Coordinator turn limit reached')
-    expect(html).toContain('Authorize 8 extra coordinator turns')
+    expect(html).toContain('Limit reached. Human authorization is required.')
+    expect(html).toContain('Authorize 64 extra coordinator turns')
     expect(html).not.toContain('Autonomy limits are unavailable')
   })
 })

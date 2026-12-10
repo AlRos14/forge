@@ -298,7 +298,7 @@ describe('TaskJourneyPanel', () => {
     data.decisions.push(decision('open'))
     renderPanel()
 
-    const link = screen.getByRole('link', { name: 'Review the open Human decision' })
+    const link = screen.getByRole('link', { name: 'Revisar el asunto pendiente' })
     expect(link.getAttribute('href')).toBe('#task-human-decisions')
     expect(screen.queryByText('Should we continue?')).toBeNull()
   })

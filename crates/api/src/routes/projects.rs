@@ -285,6 +285,29 @@ pub async fn get_task_role_defaults(
     Ok(Json(project_task_role_defaults_response(defaults)?))
 }
 
+pub async fn get_autonomy_defaults(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<api_types::TaskAutonomyLimits>> {
+    require_project_visible(&state, &id, &user.user_id).await?;
+    Ok(Json(services::task_autonomy::TaskAutonomyService::new(
+        state.db.clone(), state.event_bus.clone(),
+    ).project_defaults(&id, &user.user_id).await?))
+}
+
+pub async fn update_autonomy_defaults(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(id): Path<String>,
+    Json(request): Json<api_types::UpdateTaskAutonomyLimitsRequest>,
+) -> ApiResult<Json<api_types::TaskAutonomyLimits>> {
+    require_project_admin(&state, &id, &user.user_id).await?;
+    Ok(Json(services::task_autonomy::TaskAutonomyService::new(
+        state.db.clone(), state.event_bus.clone(),
+    ).update_project_defaults(&id, &user.user_id, request).await?))
+}
+
 pub async fn update_task_role_defaults(
     State(state): State<AppState>,
     user: AuthenticatedUser,

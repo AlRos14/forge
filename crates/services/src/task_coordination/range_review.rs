@@ -1615,7 +1615,8 @@ impl TaskCoordinationService {
         .fetch_one(self.db.pool())
         .await?;
         if round_number > max_rounds {
-            return Err(ServiceError::conflict(
+            return Err(coordination_error(
+                "coordination.rework_budget_exhausted",
                 "range correction and recheck round budget is exhausted",
             ));
         }
