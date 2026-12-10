@@ -2194,7 +2194,8 @@ async fn complete_range_human_answer(
     paused: &db::TaskCoordinationRequest,
     answer_option: &str,
 ) -> db::HumanDecisionRequest {
-    complete_range_human_answer_with_note(fixture, service, paused, answer_option, None, false).await
+    complete_range_human_answer_with_note(fixture, service, paused, answer_option, None, false)
+        .await
 }
 
 async fn complete_range_human_answer_with_note(
@@ -2356,35 +2357,59 @@ async fn complete_range_human_answer_with_note(
         let failed = TaskCoordinationRepo::update_task_coordination_request(
             &*fixture.db,
             UpdateTaskCoordinationRequestState {
-                id: running.id.clone(), expected_version: running.version,
-                state: TaskCoordinationRequestState::Failed, wake_id: None, execution_id: None,
+                id: running.id.clone(),
+                expected_version: running.version,
+                state: TaskCoordinationRequestState::Failed,
+                wake_id: None,
+                execution_id: None,
                 plan_artifact_id: None,
                 failure_code: Some("review_correction_owner_active".to_owned()),
-                failure_message: Some("a pending range correction already owns this finding".to_owned()),
-                completed_at: Some(now_rfc3339()), updated_at: now_rfc3339(), event: None,
+                failure_message: Some(
+                    "a pending range correction already owns this finding".to_owned(),
+                ),
+                completed_at: Some(now_rfc3339()),
+                updated_at: now_rfc3339(),
+                event: None,
             },
-        ).await.expect("historical effect failure persists");
-        let recovery = service.saved_triage_recovery(
-            &fixture.task_id, &failed.id, owner.id(),
-        ).await.expect("saved Human continuation recovery reads");
-        assert!(recovery.can_retry, "an exact saved Human continuation can recover");
-        let result = service.retry_saved_triage(
-            &fixture.task_id, &failed.id, owner.id(),
-            api_types::RetrySavedTriageRequest {
-                expected_task_version: recovery.task_version,
-                expected_request_version: recovery.request_version,
-                expected_limits_version: recovery.limits_version,
-                reason: "Reuse existing corrections after the owner conflict fix".to_owned(),
-                idempotency_key: "human-resume-owner-recovery".to_owned(),
-            },
-        ).await.expect("saved Human effects apply without another model turn");
+        )
+        .await
+        .expect("historical effect failure persists");
+        let recovery = service
+            .saved_triage_recovery(&fixture.task_id, &failed.id, owner.id())
+            .await
+            .expect("saved Human continuation recovery reads");
+        assert!(
+            recovery.can_retry,
+            "an exact saved Human continuation can recover"
+        );
+        let result = service
+            .retry_saved_triage(
+                &fixture.task_id,
+                &failed.id,
+                owner.id(),
+                api_types::RetrySavedTriageRequest {
+                    expected_task_version: recovery.task_version,
+                    expected_request_version: recovery.request_version,
+                    expected_limits_version: recovery.limits_version,
+                    reason: "Reuse existing corrections after the owner conflict fix".to_owned(),
+                    idempotency_key: "human-resume-owner-recovery".to_owned(),
+                },
+            )
+            .await
+            .expect("saved Human effects apply without another model turn");
         assert_eq!(result.state, TaskCoordinationRequestState::Triaged);
         let preserved: String = sqlx::query_scalar(
-            "SELECT failure_code FROM task_coordination_effect_retry WHERE request_id=?"
-        ).bind(&failed.id).fetch_one(fixture.db.pool()).await.unwrap();
+            "SELECT failure_code FROM task_coordination_effect_retry WHERE request_id=?",
+        )
+        .bind(&failed.id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
         assert_eq!(preserved, "review_correction_owner_active");
     } else {
-        service.complete_turn(&running, &execution).await
+        service
+            .complete_turn(&running, &execution)
+            .await
             .expect("Human answer resume completes");
     }
     finish_coordinator_attempt(&fixture.db, &execution_id).await;
@@ -2804,17 +2829,31 @@ async fn human_correct_appends_only_the_human_finding_and_replays_once() {
         {"finding_id": fixture.finding_id, "disposition": "human", "rationale": "Explicit Human correction decision required", "instructions": ""},
         {"finding_id": p2, "disposition": "correct", "rationale": "Authorized local correction", "instructions": "Fix the attributed P2 line"}
     ])).await;
-    let note = "Reuse recorded evidence; prepare a plan before any AWS write. No permission expansion.";
+    let note =
+        "Reuse recorded evidence; prepare a plan before any AWS write. No permission expansion.";
     let decision = complete_range_human_answer_with_note(
-        &fixture, &service, &original, "correct", Some(note), true,
-    ).await;
+        &fixture,
+        &service,
+        &original,
+        "correct",
+        Some(note),
+        true,
+    )
+    .await;
     let correction_scope: String = sqlx::query_scalar(
         "SELECT unit.scope FROM work_unit unit JOIN review_correction_link link
          ON link.correction_work_unit_id=unit.id
-         WHERE link.task_id=? AND link.finding_id=?"
-    ).bind(&fixture.task_id).bind(&fixture.finding_id)
-        .fetch_one(fixture.db.pool()).await.unwrap();
-    assert!(correction_scope.contains(note), "Human constraints reach the new correction");
+         WHERE link.task_id=? AND link.finding_id=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.finding_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert!(
+        correction_scope.contains(note),
+        "Human constraints reach the new correction"
+    );
     let batch: (String, String, String) = sqlx::query_as(
         "SELECT source_kind, source_id, finding_ids_json FROM review_correction_batch WHERE task_id=?"
     ).bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();

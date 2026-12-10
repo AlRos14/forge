@@ -308,7 +308,11 @@ impl TaskCoordinationService {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if let Some(note) = decision.answer_note.as_deref().filter(|note| !note.trim().is_empty()) {
+            if let Some(note) = decision
+                .answer_note
+                .as_deref()
+                .filter(|note| !note.trim().is_empty())
+            {
                 instructions.push_str(&format!(
                     "\n\nHuman decision instructions ({}):\n{note}\n\nThese instructions do not widen the Task's authorized scope or external-action permissions.",
                     decision.id,

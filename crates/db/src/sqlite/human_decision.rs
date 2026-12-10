@@ -965,8 +965,10 @@ impl HumanDecisionRepo for SqliteDb {
                 Err(DbError::InvalidTransition | DbError::NotFound) => continue,
                 Err(error) => return Err(error),
             };
-            if !matches!(newer.decision.state, HumanDecisionState::Open | HumanDecisionState::Answered)
-                || newer.decision.authorization_version != Some(authorization_version)
+            if !matches!(
+                newer.decision.state,
+                HumanDecisionState::Open | HumanDecisionState::Answered
+            ) || newer.decision.authorization_version != Some(authorization_version)
                 || newer.request_kind != "review_findings"
                 || newer.request_state != "triaged"
                 || newer.request_authorization_version != authorization_version

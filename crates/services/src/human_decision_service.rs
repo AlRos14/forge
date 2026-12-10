@@ -660,7 +660,10 @@ impl HumanDecisionService {
             if let Some(decision) =
                 HumanDecisionRepo::get_human_decision_request(&*self.db, &decision_id).await?
             {
-                if matches!(decision.state, HumanDecisionState::Open | HumanDecisionState::Answered) {
+                if matches!(
+                    decision.state,
+                    HumanDecisionState::Open | HumanDecisionState::Answered
+                ) {
                     decisions.push(decision);
                 }
             }

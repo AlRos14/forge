@@ -37,7 +37,8 @@ fn saved_findings_output(request: &TaskCoordinationRequest, execution: &db::Exec
         }
         _ => false,
     };
-    subject_matches && value.get("request_id").and_then(Value::as_str) == Some(request.id.as_str())
+    subject_matches
+        && value.get("request_id").and_then(Value::as_str) == Some(request.id.as_str())
         && value.get("task_id").and_then(Value::as_str) == Some(request.task_id.as_str())
         && value.get("authorization_version").and_then(Value::as_i64)
             == Some(request.authorization_version)
@@ -105,8 +106,11 @@ impl TaskCoordinationService {
         .await?;
         let applied = request.state == TaskCoordinationRequestState::Triaged && has_prior;
         let applying = request.state == TaskCoordinationRequestState::Running && has_prior;
-        let eligible_kind = matches!(request.kind,
-            TaskCoordinationRequestKind::ReviewFindings | TaskCoordinationRequestKind::HumanDecisionResume);
+        let eligible_kind = matches!(
+            request.kind,
+            TaskCoordinationRequestKind::ReviewFindings
+                | TaskCoordinationRequestKind::HumanDecisionResume
+        );
         let owner_failure = request.kind == TaskCoordinationRequestKind::HumanDecisionResume
             && request.failure_code.as_deref() == Some("review_correction_owner_active");
         let recoverable = eligible_kind
@@ -272,7 +276,8 @@ impl TaskCoordinationService {
         let result = if current.kind == TaskCoordinationRequestKind::HumanDecisionResume {
             self.complete_turn(&current, &execution).await
         } else {
-            self.complete_range_review_findings_turn(&current, &execution, None).await
+            self.complete_range_review_findings_turn(&current, &execution, None)
+                .await
         };
         if let Err(error) = result {
             let code = match &error {
