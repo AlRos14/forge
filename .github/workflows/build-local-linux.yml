@@ -54,6 +54,10 @@ jobs:
         env:
           FORGE_SKIP_WEB_BUILD: '1'
         run: cargo build --locked -p forge-cli -p forge-client
+      - name: Coordinator availability regression tests
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: cargo test --locked -p services --lib coordinator_availability
       - name: Package
         run: |
           mkdir -p bundle/web
