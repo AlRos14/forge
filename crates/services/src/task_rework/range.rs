@@ -513,7 +513,7 @@ impl TaskReworkService {
                 .collect::<Vec<_>>()
                 .join("; ");
             let correction_scope = format!(
-                "{}\n\nCorrect exact range findings {finding_list} in repository {repo_id}. Start from the current integrated HEAD and leave the original WorkUnit unchanged.",
+                "Coordinator and Human context:\n{}\n\nYour correction is limited to these exact range findings: {finding_list}, in repository {repo_id}. Context may mention findings already assigned to other corrections; do not repeat or modify their work. Start from the current integrated HEAD and leave the original WorkUnit unchanged.",
                 input.correction_scope
             );
             let paths = findings
