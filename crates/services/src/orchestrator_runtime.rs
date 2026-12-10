@@ -428,6 +428,11 @@ impl OrchestratorRuntime {
     }
 
     async fn run_once_inner(&self, limit: i64) -> Result<OrchestratorRun> {
+        // A terminal Execution is durable even if an earlier event or a
+        // process interruption prevented its wake from being reconciled.
+        // Reuse the exact original terminal event; replay is idempotent and
+        // does not acknowledge or move the ordinary event cursor.
+        Box::pin(self.recover_terminal_wakes(limit)).await?;
         // Range review recovery is a bounded durable scan. Event-triggered
         // runs can be frequent, so throttle the fallback scan independently;
         // matching events still reconcile promptly below.
@@ -598,6 +603,34 @@ impl OrchestratorRuntime {
             }
         }
         Ok(run)
+    }
+
+    async fn recover_terminal_wakes(&self, limit: i64) -> Result<()> {
+        let event_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT event.id FROM orchestrator_wake wake
+             JOIN orchestrator_wake_execution attempt ON attempt.wake_id=wake.id
+               AND attempt.attempt_number=wake.current_attempt
+             JOIN execution execution ON execution.id=attempt.execution_id
+               AND execution.task_id=wake.task_id
+             JOIN domain_event event ON event.entity_id=execution.id
+               AND event.entity_type='execution' AND event.scope_type='task'
+               AND event.scope_id=wake.task_id
+               AND ((execution.status='failed' AND event.event_type='execution.failed')
+                 OR (execution.status='completed' AND event.event_type='execution.completed')
+                 OR (execution.status='cancelled' AND event.event_type='execution.cancelled'))
+             WHERE wake.state IN ('leased','start_requested','running','uncertain')
+               AND attempt.state IN ('reserved','start_requested','running','uncertain')
+             ORDER BY event.sequence LIMIT ?",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.db.pool())
+        .await?;
+        for id in event_ids {
+            if let Some(event) = DomainEventRepo::get_event(&*self.db, &id).await? {
+                Box::pin(self.reconcile_orchestrator_terminal(&event)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// A request event may be acknowledged while a Task or Project batch is
@@ -9967,3 +10000,7 @@ mod rt_policy_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "orchestrator_runtime/tests/coordinator_availability.rs"]
+mod coordinator_availability_tests;

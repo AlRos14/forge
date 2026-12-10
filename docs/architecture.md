@@ -425,3 +425,10 @@ Proposal/Decision retry-exhaustion recovery. These preserve INV-016/INV-018
 Human context is supporting input and has no Artifact producer or verdict
 identity. Its immutable revision is pinned by the range activation transaction
 and included by the existing WorkUnit consumption-context renderer.
+
+Coordinator availability recovery reuses exact durable wake/Execution bindings.
+The periodic terminal scan repairs missed terminal delivery without moving the
+event cursor. Review checkpoint budget exhaustion is local to that repository;
+it never disables the global event consumer. Manual coordinator probes are
+immutable Human intents for one next wake attempt, retaining INV-016, INV-017,
+INV-019 and INV-038 and all normal provider-Start fences.

@@ -50,6 +50,8 @@ mod range_review;
 mod replan;
 mod review_retry;
 mod saved_triage_retry;
+mod coordinator_availability;
+pub(crate) use coordinator_availability::coordinator_availability_probe_authorized;
 mod turn_outputs;
 mod validation_findings;
 
@@ -1155,6 +1157,21 @@ impl TaskCoordinationService {
                 &team_digest,
             )
             .await?;
+        let checkpoint_budgets: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT repository.name,COUNT(*),json_extract(policy.policy_json,'$.max_checkpoints_per_repo')
+             FROM review_checkpoint checkpoint JOIN repo repository ON repository.id=checkpoint.repo_id
+             JOIN task_review_policy_revision policy ON policy.task_id=checkpoint.task_id AND policy.state='current'
+             WHERE checkpoint.task_id=? GROUP BY checkpoint.repo_id
+             HAVING COUNT(*)>=json_extract(policy.policy_json,'$.max_checkpoints_per_repo')",
+        ).bind(&task.id).fetch_all(self.db.pool()).await?;
+        for (repository, used, limit) in checkpoint_budgets {
+            blockers.push(CoordinationBlocker {
+                code: "review.checkpoint.limit_reached".to_owned(),
+                message: format!("{repository}: review checkpoint budget exhausted ({used}/{limit}). Open the Task review policy to raise the limit. Existing reviews and counters are preserved."),
+                task_role_id: None,
+                actor_ref: None,
+            });
+        }
         if lifecycle.state == TaskLifecycleState::Cancelled {
             blockers.push(CoordinationBlocker {
                 code: "coordination.task_cancelled".to_owned(),

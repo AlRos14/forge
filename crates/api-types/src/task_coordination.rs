@@ -686,3 +686,42 @@ pub struct TaskInterventionResponse {
 pub struct TaskInterventionsResponse {
     pub items: Vec<TaskInterventionResponse>,
 }
+
+/// Exact workspace-free coordinator availability recovery, independent of
+/// worker WorkUnit retries. A preview never starts a provider.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct CoordinatorAvailabilityRetryResponse {
+    pub task_id: String,
+    pub execution_id: String,
+    pub wake_id: String,
+    #[ts(type = "number")]
+    pub task_version: i64,
+    #[ts(type = "number")]
+    pub lifecycle_version: i64,
+    #[ts(type = "number")]
+    pub wake_version: i64,
+    #[ts(type = "number")]
+    pub authorization_version: i64,
+    pub retry_at: Option<String>,
+    pub can_retry_now: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct RetryCoordinatorAvailabilityRequest {
+    pub execution_id: String,
+    pub wake_id: String,
+    #[ts(type = "number")]
+    pub expected_task_version: i64,
+    #[ts(type = "number")]
+    pub expected_lifecycle_version: i64,
+    #[ts(type = "number")]
+    pub expected_wake_version: i64,
+    #[ts(type = "number")]
+    pub expected_authorization_version: i64,
+    pub idempotency_key: String,
+}

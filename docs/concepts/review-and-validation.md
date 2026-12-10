@@ -421,3 +421,21 @@ response as finding-level decisions.
 Answered decisions are collapsed as history in Overview. Once their continuation
 is recorded, current WorkUnit readiness supplies the active-work banner; a saved
 answer alone never implies that an Agent has started.
+
+## Coordinator quota recovery
+
+A terminal coordinator Execution is reconciled from its exact durable terminal
+event even after an interrupted event delivery. Typed provider unavailability
+parks its own wake until the persisted deadline, then normal same-Agent admission
+continues without resetting consumed turns or attempts. A repository's exhausted
+review-checkpoint budget remains a visible Task blocker; it does not stop terminal
+reconciliation, event processing, or recovery of other Tasks.
+
+The Task journey shows coordinator availability separately from worker retries.
+An owner/admin who owns the Agent account may explicitly retry before a saved
+wait expires. An immutable Human intent binds exactly one next wake attempt and
+permits one cached-usage probe. Provider rejection restores waiting. Repeated
+HTTP requests with the same key do not start extra work. A different profile,
+revoked or paused authority, an active attempt, or an uncertain provider Start
+cannot be overridden by this control. Existing work and review decisions remain
+unchanged.

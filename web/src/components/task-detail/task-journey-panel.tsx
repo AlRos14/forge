@@ -1,3 +1,4 @@
+import { CoordinatorAvailabilityRecoveryPanel } from './coordinator-availability-recovery-panel'
 import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
 import { humanDecisionSummary } from './human-decision-summary'
 import { Link } from '@tanstack/react-router'
@@ -310,6 +311,8 @@ export function TaskJourneyPanel({
           </h2>
         </div>
       </div>
+
+      <CoordinatorAvailabilityRecoveryPanel taskId={task.id} />
 
       <div
         role="status"

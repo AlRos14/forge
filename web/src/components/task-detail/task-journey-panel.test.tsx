@@ -1,4 +1,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
+vi.mock('./coordinator-availability-recovery-panel', () => ({
+  CoordinatorAvailabilityRecoveryPanel: () => null,
+}))
 import type { ComponentProps, ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {

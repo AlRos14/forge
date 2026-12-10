@@ -106,7 +106,10 @@ impl ReviewScheduler {
         if event.scope_type != "task" || !self.is_review_trigger(event).await? {
             return Ok(0);
         }
-        self.reconcile_task(&event.scope_id).await
+        match self.reconcile_task(&event.scope_id).await {
+            Err(error) if error_code(&error) == Some(CHECKPOINT_LIMIT) => Ok(0),
+            result => result,
+        }
     }
 
     /// Bounded durable scan; call periodically as well as on EventBus wakeups.
@@ -130,7 +133,15 @@ impl ReviewScheduler {
                 break;
             }
             for task_id in &batch {
-                created = created.saturating_add(self.reconcile_task(task_id).await?);
+                match self.reconcile_task(task_id).await {
+                    Ok(count) => created = created.saturating_add(count),
+                    Err(error) if error_code(&error) == Some(CHECKPOINT_LIMIT) => {
+                        // This repository has no review budget. Preserve its
+                        // coverage blocker without starving unrelated events,
+                        // terminal reconciliation or other Tasks.
+                    }
+                    Err(error) => return Err(error),
+                }
                 scanned += 1;
                 after = Some(task_id.clone());
                 *recovery_after = after.clone();

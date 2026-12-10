@@ -282,6 +282,8 @@ fn export_typescript() {
     FollowUpRequest::export().expect("export FollowUpRequest");
     ExecutionAvailabilityRetryResponse::export()
         .expect("export ExecutionAvailabilityRetryResponse");
+    CoordinatorAvailabilityRetryResponse::export().expect("export CoordinatorAvailabilityRetryResponse");
+    RetryCoordinatorAvailabilityRequest::export().expect("export RetryCoordinatorAvailabilityRequest");
     RetryExecutionAvailabilityRequest::export().expect("export RetryExecutionAvailabilityRequest");
     RecoverWorkUnitExecutionRequest::export().expect("export RecoverWorkUnitExecutionRequest");
     ClaimOverrides::export().expect("export ClaimOverrides");

@@ -458,6 +458,9 @@ impl TaskService {
         &self,
         execution: &Execution,
     ) -> Result<bool> {
+        if execution.work_unit_id.is_none() {
+            return crate::task_coordination::coordinator_availability_probe_authorized(&self.db, execution).await;
+        }
         let row: Option<(String, String, String, String)> = sqlx::query_as(
             "SELECT event.payload_json,event.actor_id,receipt.parent_execution_id,receipt.idempotency_key
              FROM execution_follow_up_receipt receipt JOIN domain_event event

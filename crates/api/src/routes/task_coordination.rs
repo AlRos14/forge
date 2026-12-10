@@ -1018,3 +1018,23 @@ pub async fn apply_retry_override(
         serde_json::json!({"task_id":task_id,"exhaustion_receipt_id":receipt_id,"decision_id":input.decision_id}),
     ))
 }
+
+pub async fn get_coordinator_availability(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<Option<api_types::CoordinatorAvailabilityRetryResponse>>> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(service(&state).coordinator_availability_recovery(&task_id, &user.user_id).await?))
+}
+
+pub async fn retry_coordinator_availability(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
+    Json(body): Json<api_types::RetryCoordinatorAvailabilityRequest>,
+) -> ApiResult<axum::http::StatusCode> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    service(&state).retry_coordinator_availability(&task_id, &user.user_id, body).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}

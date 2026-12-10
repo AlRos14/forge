@@ -10,6 +10,15 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Recover terminal coordinator wakes after missed quota-failure delivery and
+  keep exhausted repository review-checkpoint budgets from starving the global
+  event consumer. Surface the exhausted checkpoint count in Task blockers.
+- Expose an owner-authorized coordinator quota retry directly in the Task
+  journey, with exact version/idempotency checks and one auditable same-account
+  availability probe. Ordinary worker retries and all authority checks remain.
+
+### Fixed
+
 - Retire equivalent stale range questions even after their current replacement
   has been answered (V202), preserving exact authority and finding evidence.
   Human corrections reuse existing correction owners across reports and carry

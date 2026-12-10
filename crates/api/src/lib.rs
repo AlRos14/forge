@@ -766,6 +766,11 @@ pub fn api_router(state: AppState) -> Router {
             get(routes::task_coordination::get_autonomy_usage),
         )
         .route(
+            "/api/v1/tasks/{id}/coordination/availability-retry",
+            get(routes::task_coordination::get_coordinator_availability)
+                .post(routes::task_coordination::retry_coordinator_availability),
+        )
+        .route(
             "/api/v1/tasks/{id}/coordination/requests/{request_id}/saved-effects",
             get(routes::task_coordination::get_saved_triage_recovery)
                 .post(routes::task_coordination::retry_saved_triage),
