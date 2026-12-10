@@ -1562,7 +1562,12 @@ mod tests {
         // Task PATCH before lifecycle replay. The old CAS plan conflicts;
         // replay must load the current Task version and apply once.
         service
-            .persist_retry_exhaustion_override(&task_id, &second_receipt_id, &second_decision.id)
+            .persist_retry_exhaustion_override(
+                &task_id,
+                &second_receipt_id,
+                &second_decision.id,
+                None,
+            )
             .await
             .expect("final override commits before its lifecycle effect");
         let lifecycle_before_replay = TaskLifecycleRepo::get_task_lifecycle(&*db, &task_id)
@@ -1992,6 +1997,7 @@ mod tests {
                 &stale_task_id,
                 &stale_receipt_id,
                 &stale_decision.id,
+                None,
             )
             .await
             .expect("durable override precedes the lifecycle effect");

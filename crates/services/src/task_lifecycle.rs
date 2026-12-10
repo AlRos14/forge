@@ -497,15 +497,14 @@ impl TaskLifecycleService {
                     None,
                 ),
                 WorkUnitStatus::Open if correction_barrier.is_some() => {
-                    let reason = correction_barrier
+                    let reason = if correction_barrier
                         .as_ref()
                         .is_some_and(|barrier| barrier.reason == "stale_integrated_base")
-                        .then_some(
-                            "the correction Workspace base is behind the exact current integrated head",
-                        )
-                        .unwrap_or(
-                            "an earlier same-repository correction is still pending integration",
-                        );
+                    {
+                        "the correction Workspace base is behind the exact current integrated head"
+                    } else {
+                        "an earlier same-repository correction is still pending integration"
+                    };
                     ("waiting_dependency", Some(reason), None)
                 }
                 WorkUnitStatus::Open if executor_wait.is_some() => (

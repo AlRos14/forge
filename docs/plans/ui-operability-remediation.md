@@ -76,3 +76,16 @@ or rendering the new query-owning create dialog without a QueryClient. Those
 fixtures now reflect the intended behavior. The affected regression run is
 47/47 PASS (regression-results-v3.json). Final exact-head GitHub Web and Rust
 validation, build and installation are still pending.
+
+
+Owner steering: deploy locally after frontend and known commit failures are
+fixed and the GitHub bundle is available; do not wait for all CI to finish.
+The owner will test while the remaining CI continues. No local Rust checks.
+
+On beb20e4e, GitHub Web, Security Audit and Documentation Contract PASS; the
+bundle build PASS. Rust found two unupdated private helper calls in tests,
+preexisting Clippy expression style, three preservation tests unaware of V192's
+intentional index replacement, and an API assertion expecting 15 remaining
+rounds instead of the new default's 63. Those concrete failures are corrected;
+Rust validation of the next commit remains pending GitHub. No failing runtime
+bundle is installed, and no existing Task budget/decision has been changed.
