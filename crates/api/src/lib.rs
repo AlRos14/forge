@@ -744,10 +744,23 @@ pub fn api_router(state: AppState) -> Router {
             get(routes::task_coordination::get_autonomy_limits)
                 .put(routes::task_coordination::update_autonomy_limits),
         )
-        .route("/api/v1/tasks/{id}/pr-actions/{action_id}/preview", get(routes::pr_feedback::preview_task_action))
-        .route("/api/v1/tasks/{id}/retry-exhaustions",get(routes::task_coordination::get_retry_exhaustions))
-        .route("/api/v1/tasks/{id}/retry-exhaustions/{receipt_id}/apply",post(routes::task_coordination::apply_retry_override))
-        .route("/api/v1/tasks/{id}/review-context", get(routes::task_coordination::get_review_context).put(routes::task_coordination::update_review_context))
+        .route(
+            "/api/v1/tasks/{id}/pr-actions/{action_id}/preview",
+            get(routes::pr_feedback::preview_task_action),
+        )
+        .route(
+            "/api/v1/tasks/{id}/retry-exhaustions",
+            get(routes::task_coordination::get_retry_exhaustions),
+        )
+        .route(
+            "/api/v1/tasks/{id}/retry-exhaustions/{receipt_id}/apply",
+            post(routes::task_coordination::apply_retry_override),
+        )
+        .route(
+            "/api/v1/tasks/{id}/review-context",
+            get(routes::task_coordination::get_review_context)
+                .put(routes::task_coordination::update_review_context),
+        )
         .route(
             "/api/v1/tasks/{id}/coordination/usage",
             get(routes::task_coordination::get_autonomy_usage),

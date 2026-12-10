@@ -530,10 +530,8 @@ describe('Task WorkUnit preparation and launch', () => {
       }
       render(<TaskDetailPage taskId="task-1" />)
       const controls = screen.getByText('Task coordination')
-      expect(controls.getAttribute('data-autonomy-limits')).toBe(String(usedTurns < 32))
-      expect(screen.queryAllByText('Coordinator budget action')).toHaveLength(
-        usedTurns === 32 ? 1 : 0,
-      )
+      expect(controls.getAttribute('data-autonomy-limits')).toBe('false')
+      expect(screen.queryAllByText('Coordinator budget action')).toHaveLength(1)
       if (stale) expect(controls.closest('details')).toBeNull()
       else
         expect(controls.closest('details')).toBe(

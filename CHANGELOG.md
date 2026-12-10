@@ -10,6 +10,8 @@ source version is 0.9.3.
 
 ### Added
 
+- Update the locked serde_json dependency to 1.0.157 after the GitHub Security Audit flagged the previous 1.0.149 lockfile.
+
 - Complete Task operation controls for Project/Task review policy, exact blocked
   checkpoint retry, Project media and immutable Human review context, precise PR
   comment/diff previews, and policy-bound retry-exhaustion recovery. Range

@@ -1840,15 +1840,32 @@ mod tests {
     async fn rejected_probe_does_not_retry_other_models_in_the_same_exhausted_account() {
         let dir = tempfile::tempdir().unwrap();
         let (executor, calls) = fallback_executor(&[
-            ("model-a", ScriptedBehavior::Exhausted { retry_after_ms: 60_000, usage_output_tokens: 0 }),
-            ("model-b", ScriptedBehavior::Complete { usage_output_tokens: 1 }),
+            (
+                "model-a",
+                ScriptedBehavior::Exhausted {
+                    retry_after_ms: 60_000,
+                    usage_output_tokens: 0,
+                },
+            ),
+            (
+                "model-b",
+                ScriptedBehavior::Complete {
+                    usage_output_tokens: 1,
+                },
+            ),
         ]);
         let mut probe = routed_ctx("one-account-probe", dir.path());
         probe.availability_probe = true;
         let result = executor.execute(probe).await.unwrap();
-        assert_eq!(result.failure_class, Some(crate::ExecutionFailureClass::ExecutorUnavailable));
+        assert_eq!(
+            result.failure_class,
+            Some(crate::ExecutionFailureClass::ExecutorUnavailable)
+        );
         assert_eq!(*calls.lock().unwrap(), vec!["model-a"]);
-        assert!(result.route_attempts.iter().any(|attempt| attempt.outcome == crate::config::RouteAttemptOutcome::SkippedCooldown));
+        assert!(result
+            .route_attempts
+            .iter()
+            .any(|attempt| attempt.outcome == crate::config::RouteAttemptOutcome::SkippedCooldown));
     }
 
     #[tokio::test]

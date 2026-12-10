@@ -5094,25 +5094,47 @@ async fn successive_equivalent_range_questions_keep_one_current_and_record_histo
 
 #[tokio::test]
 async fn review_range_human_context_is_pinned_at_activation_and_never_retrofitted() {
-    async fn context(w:&World,revision:i64) {
+    async fn context(w: &World, revision: i64) {
         sqlx::query("INSERT INTO task_review_context(task_id,revision,content_json,media_checksums_json,content_digest,created_by,created_at,idempotency_key,request_digest) VALUES(?,?,'[]','{}',?,?,?,?,?)")
             .bind(&w.task).bind(revision).bind(digest('c')).bind(&w.owner).bind(now_rfc3339()).bind(format!("context-{revision}")).bind(digest('d')).execute(w.db.pool()).await.expect("Human context revision");
     }
-    let historical=world().await;
-    let original=activated(&historical).await;
-    context(&historical,1).await;
-    let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM review_work_unit_context WHERE work_unit_id=?").bind(&original.review_unit).fetch_one(historical.db.pool()).await.unwrap();
-    assert_eq!(count,0,"new evidence cannot rewrite an existing reviewer");
+    let historical = world().await;
+    let original = activated(&historical).await;
+    context(&historical, 1).await;
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM review_work_unit_context WHERE work_unit_id=?")
+            .bind(&original.review_unit)
+            .fetch_one(historical.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(count, 0, "new evidence cannot rewrite an existing reviewer");
 
-    let current=world().await;
-    context(&current,1).await;
-    let review=activated(&current).await;
-    context(&current,2).await;
-    let pinned:i64=sqlx::query_scalar("SELECT revision FROM review_work_unit_context WHERE work_unit_id=?").bind(&review.review_unit).fetch_one(current.db.pool()).await.unwrap();
-    assert_eq!(pinned,1,"the activation transaction pins the exact prior revision");
-    let changed=sqlx::query("UPDATE review_work_unit_context SET revision=2 WHERE work_unit_id=?").bind(&review.review_unit).execute(current.db.pool()).await;
+    let current = world().await;
+    context(&current, 1).await;
+    let review = activated(&current).await;
+    context(&current, 2).await;
+    let pinned: i64 =
+        sqlx::query_scalar("SELECT revision FROM review_work_unit_context WHERE work_unit_id=?")
+            .bind(&review.review_unit)
+            .fetch_one(current.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        pinned, 1,
+        "the activation transaction pins the exact prior revision"
+    );
+    let changed =
+        sqlx::query("UPDATE review_work_unit_context SET revision=2 WHERE work_unit_id=?")
+            .bind(&review.review_unit)
+            .execute(current.db.pool())
+            .await;
     assert!(changed.is_err());
-    let changed=sqlx::query("DELETE FROM task_review_context WHERE task_id=?").bind(&current.task).execute(current.db.pool()).await;
+    let changed = sqlx::query("DELETE FROM task_review_context WHERE task_id=?")
+        .bind(&current.task)
+        .execute(current.db.pool())
+        .await;
     assert!(changed.is_err());
-    ProjectRepo::delete(&current.db,&current.project,None).await.expect("bounded Project teardown removes immutable leaves in dependency order");
+    ProjectRepo::delete(&current.db, &current.project, None)
+        .await
+        .expect("bounded Project teardown removes immutable leaves in dependency order");
 }

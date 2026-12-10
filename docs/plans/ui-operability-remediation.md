@@ -61,3 +61,18 @@ limits, consumption and authorization; foreign_key_check PASS. Exact saved
 retry positive and wrong-cap/version/Human/output/authorization negatives PASS.
 Evidence is under /tmp/forge-ui-remediation-20261210. These checks do not prove
 Rust integration or browser acceptance. GitHub is still required.
+
+
+GitHub preparation run 48545909500 completed successfully on
+7524b67f12e8f11fe8c6d264ad00c5c36a7eb921. Its source SHA and patch checksum were
+verified before applying the artifact. Rust formatting and TypeScript export
+ran there, not locally. The lockfile now contains serde_json 1.0.157 (the prior
+GitHub Security Audit identified advisories in 1.0.149). The format patch also
+corrects a preexisting formatting failure in the executor adapter test.
+
+The full local frontend suite produced 402/406 PASS. Its four failures were
+fixtures expecting duplicated conditional budget controls, raw repository IDs,
+or rendering the new query-owning create dialog without a QueryClient. Those
+fixtures now reflect the intended behavior. The affected regression run is
+47/47 PASS (regression-results-v3.json). Final exact-head GitHub Web and Rust
+validation, build and installation are still pending.

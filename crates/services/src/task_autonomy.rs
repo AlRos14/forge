@@ -15,17 +15,30 @@ mod project_defaults;
 
 fn validate_update(input: &UpdateTaskAutonomyLimitsRequest) -> Result<()> {
     if input.limits.version != input.expected_version {
-        return Err(ServiceError::conflict("Limits version must match expected_version"));
+        return Err(ServiceError::conflict(
+            "Limits version must match expected_version",
+        ));
     }
-    for value in [input.limits.max_turns, input.limits.max_quality_requests,
-        input.limits.max_rework_rounds, input.limits.max_route_requests] {
+    for value in [
+        input.limits.max_turns,
+        input.limits.max_quality_requests,
+        input.limits.max_rework_rounds,
+        input.limits.max_route_requests,
+    ] {
         if !(1..=1000).contains(&value) {
-            return Err(ServiceError::invalid_operation("Autonomy limits must be between 1 and 1000"));
+            return Err(ServiceError::invalid_operation(
+                "Autonomy limits must be between 1 and 1000",
+            ));
         }
     }
-    if input.idempotency_key.trim().is_empty() || input.idempotency_key.len() > 256
-        || input.reason.trim().is_empty() || input.reason.len() > 4096 {
-        return Err(ServiceError::invalid_operation("A bounded idempotency key and reason are required"));
+    if input.idempotency_key.trim().is_empty()
+        || input.idempotency_key.len() > 256
+        || input.reason.trim().is_empty()
+        || input.reason.len() > 4096
+    {
+        return Err(ServiceError::invalid_operation(
+            "A bounded idempotency key and reason are required",
+        ));
     }
     Ok(())
 }
