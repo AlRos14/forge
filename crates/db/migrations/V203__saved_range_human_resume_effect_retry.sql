@@ -1,7 +1,6 @@
 -- Reuse exact saved-effect recovery for a Human range continuation blocked by
 -- an existing correction owner. The answer, output and failure remain intact;
 -- no model turn or new authority is created by restoring effect application.
-BEGIN IMMEDIATE;
 DROP TRIGGER task_coordination_effect_retry_guard;
 CREATE TRIGGER task_coordination_effect_retry_guard
 BEFORE INSERT ON task_coordination_effect_retry
@@ -78,5 +77,3 @@ WHEN NOT EXISTS (
 BEGIN
     SELECT RAISE(ABORT, 'FORGE_COORDINATION_EFFECT_RETRY_STALE');
 END;
-
-COMMIT;
