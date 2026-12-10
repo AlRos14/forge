@@ -45,12 +45,12 @@ use crate::{
     Result, ServiceError,
 };
 
+mod coordinator_availability;
 mod external_feedback;
 mod range_review;
 mod replan;
 mod review_retry;
 mod saved_triage_retry;
-mod coordinator_availability;
 pub(crate) use coordinator_availability::coordinator_availability_probe_authorized;
 mod turn_outputs;
 mod validation_findings;

@@ -1025,7 +1025,11 @@ pub async fn get_coordinator_availability(
     user: AuthenticatedUser,
 ) -> ApiResult<Json<Option<api_types::CoordinatorAvailabilityRetryResponse>>> {
     tasks::require_task_visible(&state, &task_id, &user).await?;
-    Ok(Json(service(&state).coordinator_availability_recovery(&task_id, &user.user_id).await?))
+    Ok(Json(
+        service(&state)
+            .coordinator_availability_recovery(&task_id, &user.user_id)
+            .await?,
+    ))
 }
 
 pub async fn retry_coordinator_availability(
@@ -1035,6 +1039,8 @@ pub async fn retry_coordinator_availability(
     Json(body): Json<api_types::RetryCoordinatorAvailabilityRequest>,
 ) -> ApiResult<axum::http::StatusCode> {
     tasks::require_task_visible(&state, &task_id, &user).await?;
-    service(&state).retry_coordinator_availability(&task_id, &user.user_id, body).await?;
+    service(&state)
+        .retry_coordinator_availability(&task_id, &user.user_id, body)
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
