@@ -41,6 +41,9 @@ const SOURCE_SQL: &str = "SELECT EXISTS(
    AND (w.current_attempt IS NULL OR w.current_attempt=attempt.attempt_number)
    AND NOT EXISTS(SELECT 1 FROM execution active WHERE active.task_id=t.id
        AND active.role=e.role AND active.status='running')
+   AND NOT EXISTS(SELECT 1 FROM execution newer WHERE newer.task_id=e.task_id
+       AND newer.role=e.role AND newer.actor_kind=e.actor_kind AND newer.actor_id=e.actor_id
+       AND (newer.created_at>e.created_at OR (newer.created_at=e.created_at AND newer.id>e.id)))
    AND NOT EXISTS(SELECT 1 FROM domain_event uncertain WHERE uncertain.entity_id=e.id
        AND uncertain.event_type='execution.provider_start_uncertain')
 )";
@@ -76,9 +79,16 @@ impl TaskCoordinationService {
              JOIN orchestrator_wake_execution attempt ON attempt.wake_id=w.id
                AND attempt.attempt_number=w.attempt_count
              JOIN execution e ON e.id=attempt.execution_id AND e.task_id=w.task_id
+             JOIN task_coordination coordination ON coordination.task_id=w.task_id
+               AND coordination.coordinator_task_role_id=w.task_role_id
+               AND coordination.coordinator_actor_kind=e.actor_kind
+               AND coordination.coordinator_actor_id=e.actor_id
              WHERE w.task_id=? AND w.work_unit_id IS NULL AND e.work_unit_id IS NULL
                AND w.state IN ('running','pending') AND e.status='failed'
                AND json_extract(e.executor_config_snapshot_json,'$.routing.disposition.failure_class')='executor_unavailable'
+               AND NOT EXISTS(SELECT 1 FROM execution newer WHERE newer.task_id=e.task_id
+                 AND newer.role=e.role AND newer.actor_kind=e.actor_kind AND newer.actor_id=e.actor_id
+                 AND (newer.created_at>e.created_at OR (newer.created_at=e.created_at AND newer.id>e.id)))
              ORDER BY e.created_at DESC LIMIT 1",
         ).bind(task_id).fetch_optional(self.db.pool()).await?;
         let Some(source) = source else {

@@ -344,6 +344,14 @@ async fn coordinator_availability_probe_requires_the_exact_next_attempt_and_curr
         .unwrap();
     let authorized = crate::task_coordination::coordinator_availability_probe_authorized;
     assert!(
+        service
+            .coordinator_availability_recovery(&fixture.task_id, &owner)
+            .await
+            .unwrap()
+            .is_none(),
+        "a newer running attempt removes the stale recovery action"
+    );
+    assert!(
         authorized(&fixture.database, &execution).await.unwrap(),
         "only the persisted next attempt receives a probe"
     );

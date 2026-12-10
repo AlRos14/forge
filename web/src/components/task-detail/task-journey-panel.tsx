@@ -312,7 +312,7 @@ export function TaskJourneyPanel({
         </div>
       </div>
 
-      <CoordinatorAvailabilityRecoveryPanel taskId={task.id} />
+      <CoordinatorAvailabilityRecoveryPanel key={task.id} taskId={task.id} />
 
       <div
         role="status"
