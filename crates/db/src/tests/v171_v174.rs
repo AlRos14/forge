@@ -959,7 +959,6 @@ async fn schema_names(pool: &sqlx::SqlitePool) -> std::collections::BTreeSet<(St
     .collect()
 }
 
-
 fn assert_schema_preserved(
     before: &std::collections::BTreeSet<(String, String)>,
     after: &std::collections::BTreeSet<(String, String)>,
@@ -967,8 +966,14 @@ fn assert_schema_preserved(
     // These upgrades run through the current migration set. V192 deliberately
     // replaces the historical all-state unique index with its active-source
     // index so the bounded retry ledger can retain the original failed row.
-    let retired = ("index".to_owned(), "idx_task_coordination_exact_review_source".to_owned());
-    let replacement = ("index".to_owned(), "idx_task_coordination_exact_review_source_active".to_owned());
+    let retired = (
+        "index".to_owned(),
+        "idx_task_coordination_exact_review_source".to_owned(),
+    );
+    let replacement = (
+        "index".to_owned(),
+        "idx_task_coordination_exact_review_source_active".to_owned(),
+    );
     let lost = before.difference(after).collect::<Vec<_>>();
     assert!(
         lost.iter().all(|object| **object == retired) && after.contains(&replacement),
