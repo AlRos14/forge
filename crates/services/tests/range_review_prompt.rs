@@ -2363,10 +2363,10 @@ async fn complete_range_human_answer_with_note(
                 wake_id: None,
                 execution_id: None,
                 plan_artifact_id: None,
-                failure_code: Some("review_correction_owner_active".to_owned()),
-                failure_message: Some(
+                failure_code: Some(Some("review_correction_owner_active".to_owned())),
+                failure_message: Some(Some(
                     "a pending range correction already owns this finding".to_owned(),
-                ),
+                )),
                 completed_at: Some(now_rfc3339()),
                 updated_at: now_rfc3339(),
                 event: None,
