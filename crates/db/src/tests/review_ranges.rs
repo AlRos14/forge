@@ -5133,15 +5133,16 @@ async fn review_range_answered_current_question_retires_stale_equivalent_without
         "INSERT INTO task_coordination_request (
             id,task_id,authorization_version,mode,brief_json,objective_digest,
             request_digest,idempotency_key,state,version,created_at,updated_at,
-            kind,source_subject_kind,source_subject_id,resumes_request_id
+            kind,source_subject_kind,source_subject_id,source_subject_digest,resumes_request_id
          ) SELECT ?,task_id,authorization_version,mode,brief_json,objective_digest,
                   request_digest,?,'requested',1,created_at,updated_at,
-                  'human_decision_resume','human_decision',?,id
+                  'human_decision_resume','human_decision',?,?,id
            FROM task_coordination_request WHERE id=?",
     )
     .bind(&resume_id)
     .bind(&resume_id)
     .bind(&old_decision)
+    .bind(digest('h'))
     .bind(&current_request)
     .execute(w.db.pool())
     .await

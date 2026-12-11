@@ -7,6 +7,10 @@ on:
         description: Build only the web UI for an existing compatible local backend
         type: boolean
         default: false
+      run_recovery_checks:
+        description: Run exact answered-decision and range-correction regressions
+        type: boolean
+        default: false
       prepare_source:
         description: Prepare formatting, TypeScript bindings and patched serde_json lockfile on GitHub
         type: boolean
@@ -113,6 +117,22 @@ jobs:
             forge-web.tar.gz
             forge-web.tar.gz.sha256
           retention-days: 7
+
+  recovery-checks:
+    if: inputs.run_recovery_checks
+    runs-on: ubuntu-latest
+    env:
+      FORGE_SKIP_WEB_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Answered decision supersession
+        run: cargo test --locked -p db --lib review_range_answered_current_question_retires_stale_equivalent_without_copying_answer
+      - name: Exact correction and integration cycle
+        run: cargo test --locked -p services --test review_range_correction_cycle
 
   rust-checks:
     if: inputs.run_checks

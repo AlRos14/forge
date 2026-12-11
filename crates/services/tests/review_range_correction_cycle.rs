@@ -2149,6 +2149,19 @@ async fn insert_range_triage_request(
     )
     .await
     .expect("coordinator inserts");
+    let coordinator_role = match TaskRoleRepo::get_by_task_and_role(&*fixture.db, &fixture.task_id, "coordinator").await.expect("coordinator role lookup") {
+        Some(role) => role,
+        None => TaskRoleRepo::create_with_configuration(&*fixture.db, CreateTaskRole {
+            id: new_uuid_v4(), task_id: fixture.task_id.clone(), role: "coordinator".to_owned(),
+            coordination_mode: Some(CoordinationMode::Independent), policy_json: "{}".to_owned(),
+            created_at: now.clone(), updated_at: now.clone(),
+        }, r#"{"schema_version":1,"display_label":null,"capabilities":["orchestration"],"rework":null}"#).await.expect("coordinator role inserts"),
+    };
+    RoleMembershipRepo::add(&*fixture.db, CreateRoleMembership {
+        id: new_uuid_v4(), task_role_id: coordinator_role.id.clone(), actor_kind: ActorKind::Agent,
+        actor_id: coordinator_id.clone(), status: RoleMembershipStatus::Active,
+        created_at: now.clone(), updated_at: now.clone(),
+    }).await.expect("exact coordinator membership inserts");
     let envelope = serde_json::json!({
         "schema_version": 1,
         "max_work_units": 8,
@@ -2172,13 +2185,7 @@ async fn insert_range_triage_request(
              requested_by = ?, team_stale = 0, updated_at = ?
          WHERE task_id = ?",
     )
-    .bind(
-        db::TaskRoleRepo::get_by_task_and_role(&*fixture.db, &fixture.task_id, "reviewer")
-            .await
-            .expect("reviewer role lookup")
-            .expect("reviewer role")
-            .id,
-    )
+    .bind(&coordinator_role.id)
     .bind(&coordinator_id)
     .bind(digest('5'))
     .bind(envelope.to_string())
@@ -2228,6 +2235,13 @@ async fn insert_range_triage_request(
     .await
     .expect("report producer");
     let request_id = new_uuid_v4();
+    let task_version: i64 = sqlx::query_scalar("SELECT version FROM task WHERE id=?")
+        .bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.expect("Task version reads");
+    let brief = serde_json::json!({"context": {
+        "authorization_version": 1, "task_version": task_version,
+        "team_digest": digest('5'), "envelope_digest": digest('6'),
+        "review_report_artifact_id": report_id, "review_report_digest": report_digest,
+    }}).to_string();
     sqlx::query(
         "INSERT INTO task_coordination_request (
              id, task_id, authorization_version, mode, brief_json, objective_digest,
@@ -2236,12 +2250,13 @@ async fn insert_range_triage_request(
              updated_at, completed_at, kind, review_report_artifact_id,
              review_report_digest, review_producer_execution_id, source_subject_kind,
              source_subject_id, source_subject_digest, resumes_request_id
-         ) VALUES (?, ?, 1, 'prepare_and_execute', '{}', ?, ?, ?, 'requested', NULL, ?,
+         ) VALUES (?, ?, 1, 'prepare_and_execute', ?, ?, ?, ?, 'requested', NULL, ?,
                    NULL, NULL, NULL, 1, ?, ?, NULL, 'review_findings', ?, ?, ?,
                    NULL, NULL, NULL, NULL)",
     )
     .bind(&request_id)
     .bind(&fixture.task_id)
+    .bind(&brief)
     .bind(digest('7'))
     .bind(digest('8'))
     .bind(format!("review-findings-cycle:{report_id}"))
@@ -2262,6 +2277,9 @@ async fn insert_range_triage_request(
     .execute(fixture.db.pool())
     .await
     .expect("coordination request starts");
+    let current: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_range_correction_request_current WHERE request_id=?")
+        .bind(&request_id).fetch_one(fixture.db.pool()).await.expect("current correction authority reads");
+    assert_eq!(current, 1, "the fixture requires real current coordinator authority and a pinned brief");
     (request_id, coordinator_execution_id)
 }
 
