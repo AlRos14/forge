@@ -2205,6 +2205,10 @@ async fn insert_range_triage_request(
     .execute(fixture.db.pool())
     .await
     .expect("coordination updates");
+    let coordinator_role = TaskRoleRepo::get_by_id(&*fixture.db, &coordinator_role.id)
+        .await
+        .expect("current coordinator role reads")
+        .expect("current coordinator role exists");
     let source_event = db::DomainEventRepo::append_event(
         &*fixture.db,
         event(
