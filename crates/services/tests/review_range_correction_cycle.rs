@@ -2205,29 +2205,73 @@ async fn insert_range_triage_request(
     .execute(fixture.db.pool())
     .await
     .expect("coordination updates");
-    let source_event = db::DomainEventRepo::append_event(&*fixture.db, event(
-        "task.updated", "task", &fixture.task_id, &fixture.task_id, &ActorRef::Human(fixture.owner_id.clone()),
-    )).await.expect("coordinator source event appends");
+    let source_event = db::DomainEventRepo::append_event(
+        &*fixture.db,
+        event(
+            "task.updated",
+            "task",
+            &fixture.task_id,
+            &fixture.task_id,
+            &ActorRef::Human(fixture.owner_id.clone()),
+        ),
+    )
+    .await
+    .expect("coordinator source event appends");
     let wake_id = new_uuid_v4();
-    db::OrchestratorWakeRepo::admit_orchestrator_wake(&*fixture.db, db::CreateOrchestratorWake {
-        id: wake_id.clone(), event_id: source_event.id.clone(), event_sequence: source_event.sequence,
-        task_id: fixture.task_id.clone(), task_role_id: coordinator_role.id.clone(),
-        coordination_mode: coordinator_role.coordination_mode, actor_kind: ActorKind::Agent,
-        actor_id: coordinator_id.clone(), work_unit_id: None, correlation_id: source_event.correlation_id.clone(),
-        causation_id: None, causation_depth: 0, policy_ref: "forge.orchestrator.wake-policy".to_owned(), policy_version: 2,
-        policy_digest: "808c5823a10b01365d979b93bf455b79b95fd8a3fe7802403d7de9e61fe404d5".to_owned(),
-        task_role_version: coordinator_role.version, task_role_policy_json: coordinator_role.policy_json.clone(),
-        coordination_request_id: None, available_at: now.clone(), created_at: now.clone(), updated_at: now.clone(),
-    }).await.expect("exact coordinator wake admits");
+    db::OrchestratorWakeRepo::admit_orchestrator_wake(
+        &*fixture.db,
+        db::CreateOrchestratorWake {
+            id: wake_id.clone(),
+            event_id: source_event.id.clone(),
+            event_sequence: source_event.sequence,
+            task_id: fixture.task_id.clone(),
+            task_role_id: coordinator_role.id.clone(),
+            coordination_mode: coordinator_role.coordination_mode,
+            actor_kind: ActorKind::Agent,
+            actor_id: coordinator_id.clone(),
+            work_unit_id: None,
+            correlation_id: source_event.correlation_id.clone(),
+            causation_id: None,
+            causation_depth: 0,
+            policy_ref: "forge.orchestrator.wake-policy".to_owned(),
+            policy_version: 2,
+            policy_digest: "808c5823a10b01365d979b93bf455b79b95fd8a3fe7802403d7de9e61fe404d5"
+                .to_owned(),
+            task_role_version: coordinator_role.version,
+            task_role_policy_json: coordinator_role.policy_json.clone(),
+            coordination_request_id: None,
+            available_at: now.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("exact coordinator wake admits");
     let lease_owner = "range-correction-cycle";
-    let claimed = db::OrchestratorWakeRepo::claim_orchestrator_wake(&*fixture.db, db::ClaimOrchestratorWake {
-        lease_owner: lease_owner.to_owned(), now: now.clone(), leased_until: "2099-01-01T00:00:00Z".to_owned(),
-    }).await.expect("coordinator wake claims").expect("coordinator wake exists");
+    let claimed = db::OrchestratorWakeRepo::claim_orchestrator_wake(
+        &*fixture.db,
+        db::ClaimOrchestratorWake {
+            lease_owner: lease_owner.to_owned(),
+            now: now.clone(),
+            leased_until: "2099-01-01T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("coordinator wake claims")
+    .expect("coordinator wake exists");
     assert_eq!(claimed.id, wake_id);
     let coordinator_execution_id = new_uuid_v4();
-    let attempt = db::OrchestratorWakeRepo::reserve_orchestrator_wake_execution(&*fixture.db, db::ReserveOrchestratorWakeExecution {
-        wake_id: wake_id.clone(), lease_owner: lease_owner.to_owned(), execution_id: coordinator_execution_id.clone(), now: now.clone(),
-    }).await.expect("coordinator attempt reserves");
+    let attempt = db::OrchestratorWakeRepo::reserve_orchestrator_wake_execution(
+        &*fixture.db,
+        db::ReserveOrchestratorWakeExecution {
+            wake_id: wake_id.clone(),
+            lease_owner: lease_owner.to_owned(),
+            execution_id: coordinator_execution_id.clone(),
+            now: now.clone(),
+        },
+    )
+    .await
+    .expect("coordinator attempt reserves");
     ExecutionRepo::create_orchestrator_execution(
         &*fixture.db,
         CreateExecution {
@@ -2254,21 +2298,50 @@ async fn insert_range_triage_request(
             workspace_id: None,
             created_at: now.clone(),
             updated_at: now.clone(),
-        }, &wake_id, attempt.attempt_number, lease_owner,
-        event("execution.started", "execution", &coordinator_execution_id, &fixture.task_id, &ActorRef::Agent(coordinator_id.clone())),
+        },
+        &wake_id,
+        attempt.attempt_number,
+        lease_owner,
+        event(
+            "execution.started",
+            "execution",
+            &coordinator_execution_id,
+            &fixture.task_id,
+            &ActorRef::Agent(coordinator_id.clone()),
+        ),
     )
     .await
     .expect("coordinator execution inserts");
-    db::OrchestratorWakeRepo::transition_orchestrator_wake_execution(&*fixture.db, db::TransitionOrchestratorWakeExecution {
-        wake_id: wake_id.clone(), attempt_number: attempt.attempt_number, execution_id: coordinator_execution_id.clone(),
-        lease_owner: Some(lease_owner.to_owned()), expected_state: Some("reserved".to_owned()), state: "completed".to_owned(),
-        last_error: None, updated_at: now.clone(),
-    }).await.expect("completed fixture attempt records");
-    db::OrchestratorWakeRepo::transition_orchestrator_wake(&*fixture.db, db::TransitionOrchestratorWake {
-        id: wake_id, expected_state: Some(db::OrchestratorWakeState::Leased), lease_owner: Some(lease_owner.to_owned()),
-        state: db::OrchestratorWakeState::Completed, available_at: None, current_attempt: Some(None), last_error: None,
-        updated_at: now.clone(),
-    }).await.expect("completed fixture wake records");
+    db::OrchestratorWakeRepo::transition_orchestrator_wake_execution(
+        &*fixture.db,
+        db::TransitionOrchestratorWakeExecution {
+            wake_id: wake_id.clone(),
+            attempt_number: attempt.attempt_number,
+            execution_id: coordinator_execution_id.clone(),
+            lease_owner: Some(lease_owner.to_owned()),
+            expected_state: Some("reserved".to_owned()),
+            state: "completed".to_owned(),
+            last_error: None,
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("completed fixture attempt records");
+    db::OrchestratorWakeRepo::transition_orchestrator_wake(
+        &*fixture.db,
+        db::TransitionOrchestratorWake {
+            id: wake_id,
+            expected_state: Some(db::OrchestratorWakeState::Leased),
+            lease_owner: Some(lease_owner.to_owned()),
+            state: db::OrchestratorWakeState::Completed,
+            available_at: None,
+            current_attempt: Some(None),
+            last_error: None,
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .expect("completed fixture wake records");
     let review_producer_execution_id: String = sqlx::query_scalar(
         "SELECT execution_id FROM review_range_report WHERE report_artifact_id = ?",
     )
