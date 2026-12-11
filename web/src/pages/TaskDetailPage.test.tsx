@@ -90,7 +90,11 @@ vi.mock('@/api/hooks', async () => {
     useMembersQuery: () => ({ data: [], isLoading: false, isError: false }),
     useAgentsInfiniteQuery: () => ({ data: { pages: [] }, isLoading: false, isError: false }),
     useDaemonsQuery: () => ({ data: { items: [] }, isLoading: false, isError: false }),
-    useTaskCoordinationQuery: () => ({ data: pageMocks.coordination, isError: false }),
+    useTaskCoordinationQuery: () => ({
+      data: pageMocks.coordination,
+      isError: false,
+      refetch: vi.fn().mockResolvedValue(undefined),
+    }),
     useTaskQualityRequestsQuery: () => ({ data: { items: [] }, isError: false }),
     useTaskInterventionsQuery: () => ({ data: { items: [] }, isError: false }),
     useTaskReworkAutomationQuery: () => ({ data: { items: [] }, isError: false }),
@@ -470,6 +474,22 @@ describe('Task WorkUnit preparation and launch', () => {
     expect(screen.queryByText(/valid empty Task/)).toBeNull()
     expect(screen.queryByText('No completed work item is recorded yet.')).toBeNull()
   })
+
+  it.each(['loading', 'error'] as const)(
+    'does not open a fresh setup form while existing WorkUnits are %s',
+    (state) => {
+      pageMocks.workUnitsState = state
+      render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+      expect(screen.queryByRole('button', { name: 'Create prepared WorkUnit' })).toBeNull()
+      expect(
+        screen.getAllByText(
+          state === 'loading' ? 'Loading work items…' : 'Work items could not be loaded',
+        ).length,
+      ).toBeGreaterThan(0)
+      if (state === 'error')
+        expect(screen.getByRole('button', { name: 'Retry WorkUnits' })).toBeTruthy()
+    },
+  )
 
   it('keeps WorkUnit error and retry distinct from an empty Task', () => {
     pageMocks.workUnitsState = 'error'

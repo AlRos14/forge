@@ -102,7 +102,7 @@ jobs:
           pnpm build
       - name: Verify work navigation
         working-directory: web
-        run: pnpm exec vitest run src/components/task-detail/work-unit-navigator.test.tsx src/components/task-detail/task-work-management.test.tsx --maxWorkers=1
+        run: pnpm exec vitest run src/components/task-detail/work-unit-navigator.test.tsx src/components/task-detail/task-work-management.test.tsx src/pages/TaskDetailPage.test.tsx --maxWorkers=1
       - name: Package exact frontend
         run: |
           mkdir -p web-bundle/web

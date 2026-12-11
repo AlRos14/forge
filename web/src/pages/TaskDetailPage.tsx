@@ -1333,29 +1333,45 @@ export function TaskDetailPage({
       ) : null}
 
       {activeTab === 'work' ? (
-        <TaskWorkManagement
-          key={`${task.id}:${focusedWorkUnitId ?? ''}`}
-          task={task}
-          initialWorkUnitId={focusedWorkUnitId}
-          dispatch={dispatch}
-          teamStale={coordinationQuery.data?.blockers.some(
-            (blocker) => blocker.code === 'coordination.authorization_stale',
-          )}
-          onOpenCoordination={() => {
-            setActiveTab('overview')
-            requestAnimationFrame(() => openTaskControl('coordination-coordinator'))
-          }}
-          workUnits={workUnits}
-          executions={executions}
-          onChanged={async () => {
-            await Promise.all([
-              taskQuery.refetch(),
-              workUnitsQuery.refetch(),
-              dispatchQuery.refetch(),
-              coordinationQuery.refetch(),
-            ])
-          }}
-        />
+        workUnitsState !== 'loaded' ? (
+          <section className="space-y-3 rounded-lg border p-4">
+            <h2 className="font-semibold">Work and dependencies</h2>
+            {workUnitsState === 'loading' ? (
+              <p role="status">Loading work items…</p>
+            ) : (
+              <>
+                <p role="alert">Work items could not be loaded</p>
+                <Button size="sm" variant="outline" onClick={() => void workUnitsQuery.refetch()}>
+                  Retry WorkUnits
+                </Button>
+              </>
+            )}
+          </section>
+        ) : (
+          <TaskWorkManagement
+            key={`${task.id}:${focusedWorkUnitId ?? ''}`}
+            task={task}
+            initialWorkUnitId={focusedWorkUnitId}
+            dispatch={dispatch}
+            teamStale={coordinationQuery.data?.blockers.some(
+              (blocker) => blocker.code === 'coordination.authorization_stale',
+            )}
+            onOpenCoordination={() => {
+              setActiveTab('overview')
+              requestAnimationFrame(() => openTaskControl('coordination-coordinator'))
+            }}
+            workUnits={workUnits}
+            executions={executions}
+            onChanged={async () => {
+              await Promise.all([
+                taskQuery.refetch(),
+                workUnitsQuery.refetch(),
+                dispatchQuery.refetch(),
+                coordinationQuery.refetch(),
+              ])
+            }}
+          />
+        )
       ) : null}
 
       {activeTab === 'executions' ? (
