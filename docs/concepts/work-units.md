@@ -63,6 +63,12 @@ does not infer a narrower scope from the title, parent or prose instructions.
 Team changes require coordination reauthorization before its automatic
 preparation/integration continues; they do not silently reassign existing work.
 
+A range reviewer shows its frozen repository/base/head and checkpoint rather
+than a result-review subject. An explicit Actor allocation reuses that range
+and its input findings; normal membership, independence and current-version
+checks remain on the server. Completed or running work offers no allocation
+save action.
+
 Team, creation, allocation and detail editors remain available through
 disclosures. Creating or editing work remains an explicit Human action.
 

@@ -10,7 +10,10 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
 }))
 
-const { createTaskMutation } = vi.hoisted(() => ({ createTaskMutation: vi.fn() }))
+const { createTaskMutation, eligibleAgents } = vi.hoisted(() => ({
+  createTaskMutation: vi.fn(),
+  eligibleAgents: [] as Array<{ id: string; name: string; owner_id: string }>,
+}))
 
 vi.mock('@/components/ui/markdown-editor', () => ({
   MarkdownEditor: ({
@@ -33,7 +36,7 @@ vi.mock('@/components/ui/markdown-editor', () => ({
 
 vi.mock('@/api/hooks', () => ({
   useAgentsInfiniteQuery: () => ({
-    data: { pages: [{ items: [] }] },
+    data: { pages: [{ items: eligibleAgents }] },
     isError: false,
     isLoading: false,
   }),
@@ -135,6 +138,7 @@ describe('TaskWorkManagement reviewer setup', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     createTaskMutation.mockReset()
+    eligibleAgents.length = 0
   })
 
   it('creates a reviewer WorkUnit pinned to the selected implementation WorkUnit', async () => {
@@ -603,6 +607,85 @@ describe('TaskWorkManagement reviewer setup', () => {
     expect(screen.getByText(/Task team changed/)).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: 'Review team authorization' }))
     expect(open).toHaveBeenCalledTimes(1)
+    client.clear()
+  })
+  it('changes the Actor of an existing range reviewer without requiring a result-review subject or changing its frozen range', async () => {
+    eligibleAgents.push({ id: 'sonnet', name: 'Sonnet', owner_id: 'owner-1' })
+    const reviewer = {
+      ...role('reviewer-role', 'reviewer'),
+      members: [
+        {
+          id: 'membership-sonnet',
+          actor_ref: { kind: 'agent', id: 'sonnet' },
+          status: 'active',
+          version: 1,
+        },
+      ],
+    }
+    const unit = {
+      ...sourceUnit(),
+      id: 'range-review',
+      role: 'reviewer',
+      title: 'Review frozen range',
+      review_subject: null,
+      review_range: {
+        review_work_unit_id: 'range-review',
+        checkpoint_id: 'checkpoint-1',
+        input_finding_ids: [],
+        range: {
+          id: 'range-1',
+          task_id: 'task-1',
+          repo_id: 'repo-ui',
+          repository_set_revision: 1,
+          base_commit: 'a'.repeat(40),
+          head_commit: 'b'.repeat(40),
+          base_tree: 'a',
+          head_tree: 'b',
+          range_digest: 'c'.repeat(64),
+        },
+      },
+    }
+    const fetchMock = vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      const path = new URL(input.toString()).pathname
+      if (path === '/api/v1/task-role-capabilities')
+        return new Response(JSON.stringify({ schema_version: 1, capabilities: [], templates: [] }))
+      if (path.endsWith('/allocation') && init?.method === 'POST')
+        return new Response(
+          JSON.stringify({ ...unit, version: 3, assigned_actor: { kind: 'agent', id: 'sonnet' } }),
+        )
+      return new Response('[]')
+    })
+    const task = {
+      id: 'task-1',
+      project_id: 'project-1',
+      repositories: [],
+      task_roles: [role('implementer-role', 'implementer'), reviewer],
+    } as unknown as Task
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const changed = vi.fn().mockResolvedValue(undefined)
+    render(
+      <QueryClientProvider client={client}>
+        <TaskWorkManagement task={task} workUnits={[unit]} executions={[]} onChanged={changed} />
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText('Exact range review subject:')).toBeTruthy()
+    expect(screen.queryByText(/No exact subject is attached/)).toBeNull()
+    fireEvent.click(screen.getByText('Change Actor assignment'))
+    fireEvent.change(screen.getByLabelText('Allocated Actor'), {
+      target: { value: 'agent:sonnet' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save allocation' }))
+    await waitFor(() => expect(changed).toHaveBeenCalledTimes(1))
+    const mutations = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(mutations).toHaveLength(1)
+    expect(new URL(mutations[0][0].toString()).pathname).toBe(
+      '/api/v1/work-units/range-review/allocation',
+    )
+    expect(JSON.parse(String(mutations[0][1]?.body))).toEqual({
+      expected_version: 2,
+      role: 'reviewer',
+      assigned_actor: { kind: 'agent', id: 'sonnet' },
+    })
     client.clear()
   })
 })

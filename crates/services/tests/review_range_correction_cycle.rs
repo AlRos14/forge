@@ -2741,6 +2741,14 @@ async fn newer_failing_review_after_integration_requests_the_next_correction() {
 
     // The prior correction is integrated, so ownership is released. A genuinely
     // newer failing review at that integrated head may create the next correction.
+    let scheduler = ReviewScheduler::new(
+        Arc::clone(&fixture.db),
+        fixture.workspace_root.path().to_path_buf(),
+    );
+    scheduler
+        .reconcile_task(&fixture.task_id)
+        .await
+        .expect("new integrated range freezes its unresolved findings");
     let (second_report_id, second_report_digest, _) = publish_range_review(
         &fixture,
         &fixture.base_commit,

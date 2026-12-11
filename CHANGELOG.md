@@ -16,6 +16,9 @@ source version is 0.9.3.
   their exact WorkUnit and show the actual repository scope and workspace action.
 - Explain stale team authorization beside work and refresh it after membership
   changes; adding another reviewer does not silently configure a quota fallback.
+- Display the frozen range subject of range-review WorkUnits and allow an
+  explicit reviewer Actor change through normal allocation checks, without
+  requiring a separate result-review subject or recreating the checkpoint.
 
 - Recover terminal coordinator wakes after missed quota-failure delivery and
   keep exhausted repository review-checkpoint budgets from starving the global

@@ -490,14 +490,15 @@ export function TaskWorkManagement({
     const allocation = allocations[unit.id]
     if (!allocation?.role) return
     const reviewSubject = unit.review_subject
+    const hasReviewSubject = Boolean(reviewSubject || unit.review_range)
     const formalReviewRole = hasFormalReview(
       task.task_roles.find((item) => item.role === allocation.role),
     )
-    if (formalReviewRole && !reviewSubject) {
+    if (formalReviewRole && !hasReviewSubject) {
       toast.error('Create a new reviewer WorkUnit with an exact subject instead')
       return
     }
-    if (reviewSubject && !formalReviewRole) {
+    if (hasReviewSubject && !formalReviewRole) {
       toast.error('The role cannot change after an exact reviewer subject is assigned')
       return
     }
@@ -1475,7 +1476,7 @@ function WorkUnitCard(props: WorkUnitCardProps) {
             Si ese alcance es incorrecto, prepara una sustitución y conserva la original cancelada
             como historial.
           </p>
-          {!executions.length ? (
+          {!executions.length && !unit.review_range ? (
             <Button size="sm" variant="outline" onClick={props.onReplacementDraft}>
               Preparar borrador de sustitución
             </Button>
@@ -1484,7 +1485,17 @@ function WorkUnitCard(props: WorkUnitCardProps) {
       ) : null}
       {isFormalReviewUnit ? (
         <div className="rounded bg-amber-50/60 p-2 text-xs" aria-label="Reviewer subject">
-          {reviewSubject ? (
+          {unit.review_range ? (
+            <>
+              <strong>Exact range review subject:</strong> repository{' '}
+              {unit.review_range.range.repo_id} · {unit.review_range.range.base_commit.slice(0, 12)}{' '}
+              → {unit.review_range.range.head_commit.slice(0, 12)}
+              <span className="mt-1 block text-muted-foreground">
+                Checkpoint {unit.review_range.checkpoint_id}. The range and input findings stay
+                fixed when the reviewer Actor changes.
+              </span>
+            </>
+          ) : reviewSubject ? (
             <>
               <strong>Exact review subject:</strong>{' '}
               {reviewedUnit?.title ?? reviewSubject.reviewed_work_unit_id}
@@ -1591,7 +1602,11 @@ function WorkUnitCard(props: WorkUnitCardProps) {
                 <option
                   key={role.id}
                   value={role.role}
-                  disabled={reviewSubject ? !hasFormalReview(role) : hasFormalReview(role)}
+                  disabled={
+                    reviewSubject || unit.review_range
+                      ? !hasFormalReview(role)
+                      : hasFormalReview(role)
+                  }
                 >
                   {taskRoleLabel(role)}
                 </option>
@@ -1616,7 +1631,12 @@ function WorkUnitCard(props: WorkUnitCardProps) {
             </select>
           </label>
           <div className="flex items-end">
-            <Button size="sm" variant="outline" onClick={props.onAllocate}>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={props.onAllocate}
+              disabled={unit.status !== 'open' || Boolean(readiness.active_execution_ids.length)}
+            >
               Save allocation
             </Button>
           </div>
