@@ -10,6 +10,13 @@ source version is 0.9.3.
 
 ### Fixed
 
+- Make the Task Work view browse existing WorkUnits first, with search, current
+  Actor/readiness, selectable dependency graph and separate history. Keep team,
+  creation and editing forms in explicit disclosures. Open launch blockers on
+  their exact WorkUnit and show the actual repository scope and workspace action.
+- Explain stale team authorization beside work and refresh it after membership
+  changes; adding another reviewer does not silently configure a quota fallback.
+
 - Recover terminal coordinator wakes after missed quota-failure delivery and
   keep exhausted repository review-checkpoint budgets from starving the global
   event consumer. Surface the exhausted checkpoint count in Task blockers.

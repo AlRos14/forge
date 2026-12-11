@@ -44,6 +44,28 @@ cannot be written by new requests.
 
 ## Repository scope
 
+The Task **Work** tab browses existing WorkUnits before offering creation or
+team configuration. Search filters by title, ID, role and Actor; completed and
+cancelled work is available through the history switch. The dependency graph
+draws only declared `depends_on_work_unit_id` edges, from prerequisite to
+dependent, and includes completed prerequisites of visible work. Parent/child
+grouping is not an executable dependency. Graph positions are display geometry,
+never a scheduling or readiness authority. Failed dependency reads keep the
+graph unavailable with an explicit retry.
+
+Selecting a list entry or graph node opens that exact WorkUnit. A launch-blocker
+link opens the same detail, including its current Actor and repository names.
+Allocation and workspace preparation are separate operations: saving an Actor
+does not prepare a repository workspace. The explicit preparation button uses
+the existing WorkUnit workspace endpoint and normal server authority checks.
+Empty repository selection is shown as all Task writable repositories. The UI
+does not infer a narrower scope from the title, parent or prose instructions.
+Team changes require coordination reauthorization before its automatic
+preparation/integration continues; they do not silently reassign existing work.
+
+Team, creation, allocation and detail editors remain available through
+disclosures. Creating or editing work remains an explicit Human action.
+
 A Task may associate repositories as `primary`, `affected`, or `context`. The
 primary repository is mirrored by `Task.repo_id`; primary and affected
 repositories are writable, while context repositories are read-only. A

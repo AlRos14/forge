@@ -3,6 +3,10 @@ name: Build local Linux bundle
 on:
   workflow_dispatch:
     inputs:
+      web_only:
+        description: Build only the web UI for an existing compatible local backend
+        type: boolean
+        default: false
       prepare_source:
         description: Prepare formatting, TypeScript bindings and patched serde_json lockfile on GitHub
         type: boolean
@@ -17,7 +21,7 @@ permissions:
 
 jobs:
   build:
-    if: ${{ !inputs.prepare_source }}
+    if: ${{ !inputs.prepare_source && !inputs.web_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -72,6 +76,42 @@ jobs:
           path: |
             forge-linux-x86_64.tar.gz
             forge-linux-x86_64.tar.gz.sha256
+          retention-days: 7
+
+  web-only:
+    if: ${{ inputs.web_only && !inputs.prepare_source }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build web
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Verify work navigation
+        working-directory: web
+        run: pnpm exec vitest run src/components/task-detail/work-unit-navigator.test.tsx src/components/task-detail/task-work-management.test.tsx --maxWorkers=1
+      - name: Package exact frontend
+        run: |
+          mkdir -p web-bundle/web
+          cp -R web/dist web-bundle/web/dist
+          git rev-parse HEAD > web-bundle/SOURCE_REVISION
+          tar -czf forge-web.tar.gz -C web-bundle .
+          sha256sum forge-web.tar.gz > forge-web.tar.gz.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: forge-web
+          path: |
+            forge-web.tar.gz
+            forge-web.tar.gz.sha256
           retention-days: 7
 
   rust-checks:

@@ -159,6 +159,7 @@ export function TaskDetailPage({
   initialTab?: TaskDetailTab
 }) {
   const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
+  const [focusedWorkUnitId, setFocusedWorkUnitId] = useState<string | null>(null)
   const text = useOperabilityText()
   const taskQuery = useTaskQuery(taskId)
   const transitionsQuery = useTaskLifecycleTransitionsQuery(taskId)
@@ -599,6 +600,7 @@ export function TaskDetailPage({
                       variant="outline"
                       className="ml-2"
                       onClick={() => {
+                        setFocusedWorkUnitId(blocker.work_unit_id)
                         setActiveTab('work')
                         requestAnimationFrame(() =>
                           openTaskControl(`work-unit-${blocker.work_unit_id}`),
@@ -1332,7 +1334,17 @@ export function TaskDetailPage({
 
       {activeTab === 'work' ? (
         <TaskWorkManagement
+          key={`${task.id}:${focusedWorkUnitId ?? ''}`}
           task={task}
+          initialWorkUnitId={focusedWorkUnitId}
+          dispatch={dispatch}
+          teamStale={coordinationQuery.data?.blockers.some(
+            (blocker) => blocker.code === 'coordination.authorization_stale',
+          )}
+          onOpenCoordination={() => {
+            setActiveTab('overview')
+            requestAnimationFrame(() => openTaskControl('coordination-coordinator'))
+          }}
           workUnits={workUnits}
           executions={executions}
           onChanged={async () => {
@@ -1340,6 +1352,7 @@ export function TaskDetailPage({
               taskQuery.refetch(),
               workUnitsQuery.refetch(),
               dispatchQuery.refetch(),
+              coordinationQuery.refetch(),
             ])
           }}
         />

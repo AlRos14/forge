@@ -201,6 +201,7 @@ describe('TaskWorkManagement reviewer setup', () => {
       </QueryClientProvider>,
     )
 
+    fireEvent.click(screen.getByText('Create a new WorkUnit'))
     const createButton = screen.getByRole('button', { name: 'Create WorkUnit' })
     const form = createButton.closest('form')
     if (!form) throw new Error('WorkUnit create form is missing')
@@ -427,6 +428,7 @@ describe('TaskWorkManagement reviewer setup', () => {
     } as unknown as Task
     const execution = {
       id: 'execution-1',
+      work_unit_id: unit.id,
       status: 'completed',
       role: 'implementer',
       actor_ref: null,
@@ -438,12 +440,20 @@ describe('TaskWorkManagement reviewer setup', () => {
         <TaskWorkManagement
           task={task}
           workUnits={[unit]}
-          executions={[execution]}
+          executions={[
+            execution,
+            { ...execution, id: 'unrelated-result', work_unit_id: 'another-unit' },
+          ]}
           onChanged={vi.fn().mockResolvedValue(undefined)}
         />
       </QueryClientProvider>,
     )
 
+    expect(
+      within(
+        screen.getByRole('combobox', { name: `Execution to integrate ${unit.title}` }),
+      ).queryByRole('option', { name: /unrelated-result/ }),
+    ).toBeNull()
     expect(screen.getByText(/repo-primary · conflict/)).toBeTruthy()
     expect(screen.getByText(/repo-affected · success/)).toBeTruthy()
     const retry = screen.getByRole('button', {
@@ -482,5 +492,117 @@ describe('TaskWorkManagement reviewer setup', () => {
       },
     ])
     queryClient.clear()
+  })
+  it('opens the exact blocked work, shows its full repository scope, and only prepares after an explicit click', async () => {
+    const target = {
+      ...sourceUnit(),
+      id: 'blocked-unit',
+      title: 'Infrastructure correction',
+      requires_integration: true,
+    }
+    const fetchMock = vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      const path = new URL(input.toString()).pathname
+      if (path === '/api/v1/task-role-capabilities')
+        return new Response(JSON.stringify({ schema_version: 1, capabilities: [], templates: [] }))
+      if (path.endsWith('/workspace') && init?.method === 'POST') return new Response('{}')
+      return new Response('[]')
+    })
+    const task = {
+      id: 'task-1',
+      project_id: 'project-1',
+      repositories: [
+        { repo_id: 'repo-ui', role: 'primary' },
+        { repo_id: 'repo-api', role: 'affected' },
+      ],
+      task_roles: [role('role-1', 'implementer')],
+    } as unknown as Task
+    const onChanged = vi.fn().mockResolvedValue(undefined)
+    const dispatch = {
+      blockers: [
+        {
+          code: 'workspace_not_prepared',
+          message: 'repository WorkUnit Workspace must be prepared before launch',
+          work_unit_id: target.id,
+        },
+      ],
+      work_units: [],
+    } as unknown as import('@/types/generated').TaskLaunchPreflightResponse
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <TaskWorkManagement
+          task={task}
+          workUnits={[sourceUnit(), target]}
+          executions={[]}
+          initialWorkUnitId={target.id}
+          dispatch={dispatch}
+          onChanged={onChanged}
+        />
+      </QueryClientProvider>,
+    )
+    expect(document.getElementById('work-unit-blocked-unit')).toBeTruthy()
+    expect(document.getElementById('work-unit-unit-implementation')).toBeNull()
+    expect(screen.getByText('Web UI, API.')).toBeTruthy()
+    expect(screen.getByText(/scope includes every writable repository/)).toBeTruthy()
+    expect(document.getElementById('work-unit-blocked-unit')?.querySelector('details')?.open).toBe(
+      false,
+    )
+    expect((document.getElementById('work-unit-creation') as HTMLDetailsElement).open).toBe(false)
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Prepare workspace' }))
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+    const mutations = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(mutations).toHaveLength(1)
+    expect(new URL(mutations[0][0].toString()).pathname).toBe(
+      '/api/v1/work-units/blocked-unit/workspace',
+    )
+    expect(JSON.parse(String(mutations[0][1]?.body))).toEqual({})
+    client.clear()
+  })
+
+  it('explains stale automatic authority while preserving the explicit Human workspace action', async () => {
+    vi.spyOn(window, 'fetch').mockImplementation(
+      async (input) =>
+        new Response(
+          new URL(input.toString()).pathname === '/api/v1/task-role-capabilities'
+            ? JSON.stringify({ schema_version: 1, capabilities: [], templates: [] })
+            : '[]',
+        ),
+    )
+    const task = {
+      id: 'task-1',
+      project_id: 'project-1',
+      repositories: [],
+      task_roles: [role('role-1', 'implementer')],
+    } as unknown as Task
+    const unit = { ...sourceUnit(), requires_integration: true }
+    const dispatch = {
+      blockers: [
+        { code: 'workspace_not_prepared', message: 'workspace missing', work_unit_id: unit.id },
+      ],
+      work_units: [],
+    } as unknown as import('@/types/generated').TaskLaunchPreflightResponse
+    const open = vi.fn()
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <TaskWorkManagement
+          task={task}
+          workUnits={[unit]}
+          executions={[]}
+          dispatch={dispatch}
+          teamStale
+          onOpenCoordination={open}
+          onChanged={vi.fn()}
+        />
+      </QueryClientProvider>,
+    )
+    expect(
+      (screen.getByRole('button', { name: 'Prepare workspace' }) as HTMLButtonElement).disabled,
+    ).toBe(false)
+    expect(screen.getByText(/Task team changed/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Review team authorization' }))
+    expect(open).toHaveBeenCalledTimes(1)
+    client.clear()
   })
 })
