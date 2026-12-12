@@ -8,6 +8,15 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Work now displays running Actors and their WorkUnits in a larger, expandable
+  dependency graph with state colours and active-work focus. Stale team warnings
+  open the authorization controls directly and saving refreshes the displayed state.
+- Reauthorizing coordination no longer admits historical range reports as fresh
+  triage sources. Obsolete unanswered range questions are retired only with
+  transactionally checked current review resolutions and retained Human questions;
+  previous answers and external-action authority remain unchanged (V204).
+
+
 ### Fixed
 
 - Make the Task Work view browse existing WorkUnits first, with search, current

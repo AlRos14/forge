@@ -519,6 +519,36 @@ impl HumanDecisionRepo for SqliteDb {
         })
     }
 
+    async fn supersede_obsolete_range_decision(
+        &self,
+        id: &str,
+        expected_version: i64,
+        updated_at: &str,
+        event: Option<CreateDomainEvent>,
+    ) -> Result<HumanDecisionWrite> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE human_decision_request SET state = 'superseded', version = version + 1, updated_at = ?
+             WHERE id = ? AND version = ? AND state = 'open'
+               AND EXISTS (SELECT 1 FROM obsolete_range_human_question proof
+                           WHERE proof.decision_id = human_decision_request.id
+                             AND proof.task_id = human_decision_request.task_id)",
+        )
+        .bind(updated_at)
+        .bind(id)
+        .bind(expected_version)
+        .execute(&mut *tx)
+        .await
+        .map_err(check_error)?;
+        if updated.rows_affected() != 1 {
+            return Err(stale_or_missing(&mut tx, id).await?);
+        }
+        let decision = get_decision_in_tx(&mut tx, id).await?.ok_or(DbError::NotFound)?;
+        let event = append_optional_event(self, &mut tx, event.as_ref()).await?;
+        tx.commit().await?;
+        Ok(HumanDecisionWrite { decision, created: false, event })
+    }
+
     async fn supersede_held_range_decision(
         &self,
         id: &str,

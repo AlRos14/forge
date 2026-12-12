@@ -843,14 +843,22 @@ export function TaskCoordinationPanel({
                       ? openTaskControl('task-saved-triage-recovery')
                       : overview.turn_count >= overview.max_turns
                         ? openTaskControl('task-autonomy-limits')
-                        : onOpenAdvancedWork()
+                        : overview.blockers.some(
+                              (blocker) => blocker.code === 'coordination.authorization_stale',
+                            )
+                          ? openTaskControl('coordination-coordinator')
+                          : onOpenAdvancedWork()
                   }
                 >
                   {isCorrectionBudgetFailure(overview.latest_request)
                     ? 'Continuar la decisión guardada'
                     : overview.turn_count >= overview.max_turns
                       ? 'Revisar presupuesto de coordinación'
-                      : 'Open Advanced work'}
+                      : overview.blockers.some(
+                            (blocker) => blocker.code === 'coordination.authorization_stale',
+                          )
+                        ? 'Review and save authorization'
+                        : 'Open Advanced work'}
                 </Button>
               ) : null}
               {(reviewFindingsProjection || typedRequestProjection) &&

@@ -131,6 +131,10 @@ jobs:
           cache-on-failure: true
       - name: Answered decision supersession
         run: cargo test --locked -p db --lib review_range_answered_current_question_retires_stale_equivalent_without_copying_answer
+      - name: Historical review questions and source authority
+        run: |
+          cargo test --locked -p db --lib current_range_triage_excludes_historical_heads_after_reauthorization
+          cargo test --locked -p db --lib obsolete_range_question_retains_unresolved_question_and_never_copies_answer
       - name: Exact correction and integration cycle
         run: cargo test --locked -p services --test review_range_correction_cycle
 

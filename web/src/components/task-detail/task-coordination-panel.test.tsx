@@ -720,4 +720,14 @@ describe('Task coordination plan execution', () => {
     expect(mocks.execute).not.toHaveBeenCalled()
     expect(screen.getByText(/The Project batch owns this plan/)).toBeTruthy()
   })
+  it('takes a stale team warning directly to the authorization controls', () => {
+    mocks.state.overview = overview({ blockers: [{ code: 'coordination.authorization_stale', message: 'the Task team changed', task_role_id: null, actor_ref: null }] })
+    renderPanel()
+    const coordinator = document.getElementById('coordination-coordinator')!
+    const focus = vi.spyOn(coordinator, 'focus')
+    fireEvent.click(screen.getByRole('button', { name: 'Review and save authorization' }))
+    expect(focus).toHaveBeenCalled()
+    expect(coordinator.closest('details')?.open).toBe(true)
+  })
+
 })

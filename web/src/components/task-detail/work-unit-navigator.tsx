@@ -1,8 +1,9 @@
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { useQueries } from '@tanstack/react-query'
 import { apiFetch } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Dialog } from '@/components/ui/dialog'
 import {
   edgePath,
   layoutProjectGraph,
@@ -10,6 +11,7 @@ import {
   NODE_WIDTH,
 } from '@/features/project-plan/graph-layout'
 import type {
+  ExecutionResponse,
   WorkUnitDependencyResponse,
   WorkUnitDispatchResponse,
   WorkUnitResponse,
@@ -53,12 +55,24 @@ export function workUnitState(unit: WorkUnitResponse, dispatch?: WorkUnitDispatc
   return unit.readiness.runnable ? 'Ready for admission checks' : 'Needs attention'
 }
 
+function workTone(unit: WorkUnitResponse) {
+  if (unit.readiness.active_execution_ids.length)
+    return 'border-emerald-500 bg-emerald-50 text-emerald-950 dark:bg-emerald-950 dark:text-emerald-100'
+  if (unit.status === 'completed')
+    return 'border-slate-300 bg-slate-100 text-slate-700 dark:bg-slate-900 dark:text-slate-300'
+  if (unit.status === 'cancelled') return 'border-slate-300 bg-background text-muted-foreground'
+  if (unit.readiness.runnable)
+    return 'border-sky-400 bg-sky-50 text-sky-950 dark:bg-sky-950 dark:text-sky-100'
+  return 'border-amber-400 bg-amber-50 text-amber-950 dark:bg-amber-950 dark:text-amber-100'
+}
+
 type Props = {
   units: WorkUnitResponse[]
   selectedId: string | null
   onSelect: (id: string) => void
   actorLabel: (unit: WorkUnitResponse) => string
   dispatchUnits?: WorkUnitDispatchResponse[]
+  executions?: ExecutionResponse[]
 }
 
 export function WorkUnitNavigator({
@@ -67,11 +81,16 @@ export function WorkUnitNavigator({
   onSelect,
   actorLabel,
   dispatchUnits = [],
+  executions = [],
 }: Props) {
   const marker = useId().replaceAll(':', '')
   const [search, setSearch] = useState('')
   const [history, setHistory] = useState(false)
-  const [zoom, setZoom] = useState(0.8)
+  const [zoom, setZoom] = useState(1)
+  const [expanded, setExpanded] = useState(false)
+  const viewport = useRef<HTMLDivElement>(null)
+  const running = units.filter((unit) => unit.readiness.active_execution_ids.length > 0)
+  const [activityOnly, setActivityOnly] = useState(false)
   const queries = useQueries({
     queries: units.map((unit) => ({
       queryKey: ['work-unit-dependencies', unit.id, unit.version],
@@ -86,6 +105,7 @@ export function WorkUnitNavigator({
   const visible = units.filter(
     (unit) =>
       (history || unit.status === 'open' || unit.id === selectedId) &&
+      (!activityOnly || unit.readiness.active_execution_ids.length > 0) &&
       `${unit.title} ${unit.id} ${unit.role} ${actorLabel(unit)}`
         .toLocaleLowerCase()
         .includes(needle),
@@ -113,66 +133,51 @@ export function WorkUnitNavigator({
     (edge) =>
       layout.positions.has(edge.work_unit_id) && layout.positions.has(edge.depends_on_work_unit_id),
   )
-  return (
-    <section id="work-unit-navigation" aria-label="Existing WorkUnits" className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="font-semibold">
-          Existing work · {units.filter((unit) => unit.status === 'open').length} open ·{' '}
-          {units.length} total
-        </h3>
-        <label className="flex items-center gap-2 text-sm">
-          <input
-            type="checkbox"
-            checked={history}
-            onChange={(event) => setHistory(event.target.checked)}
-          />
-          Include completed and cancelled work
-        </label>
-      </div>
-      <Input
-        aria-label="Find a WorkUnit"
-        placeholder="Find work by title, actor, role or ID"
-        value={search}
-        onChange={(event) => setSearch(event.target.value)}
-      />
-      <div
-        role="list"
-        aria-label="WorkUnit list"
-        className="grid max-h-72 gap-2 overflow-auto sm:grid-cols-2"
-      >
-        {visible.map((unit) => (
-          <button
-            key={unit.id}
-            type="button"
-            aria-pressed={selectedId === unit.id}
-            onClick={() => onSelect(unit.id)}
-            className={`rounded border p-3 text-left text-sm ${selectedId === unit.id ? 'border-primary bg-primary/5' : 'border-border-subtle'}`}
-          >
-            <strong className="block">{unit.title}</strong>
-            <span className="block text-xs">
-              {workUnitState(
-                unit,
-                dispatchUnits.find((item) => item.work_unit_id === unit.id),
-              )}
-            </span>
-            <span className="block text-xs text-muted-foreground">
-              {unit.role} · {actorLabel(unit)}
-            </span>
-          </button>
-        ))}
-        {!visible.length ? (
-          <p className="text-sm text-muted-foreground">
-            No matching open work. Include completed and cancelled work to browse history.
-          </p>
-        ) : null}
-      </div>
+  const graphContent = (
+    <div className="space-y-3">
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="mr-auto font-medium">WorkUnit dependency graph</h3>
         <Button
           size="sm"
           variant="outline"
+          onClick={() => {
+            const box = viewport.current
+            if (box)
+              setZoom(
+                Math.max(
+                  0.2,
+                  Math.min(1, box.clientWidth / layout.width, box.clientHeight / layout.height),
+                ),
+              )
+          }}
+        >
+          Fit graph
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={!running.length}
+          onClick={() => {
+            setSearch('')
+            setActivityOnly(true)
+            viewport.current?.scrollTo?.({ top: 0, left: 0 })
+          }}
+        >
+          Focus active work
+        </Button>
+        {activityOnly ? (
+          <Button size="sm" variant="outline" onClick={() => setActivityOnly(false)}>
+            Show all open work
+          </Button>
+        ) : null}
+        <Button size="sm" variant="outline" onClick={() => setExpanded(!expanded)}>
+          {expanded ? 'Close expanded graph' : 'Expand graph'}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
           aria-label="Zoom out WorkUnit graph"
-          onClick={() => setZoom((value) => Math.max(0.4, value - 0.1))}
+          onClick={() => setZoom((value) => Math.max(0.2, value - 0.1))}
         >
           −
         </Button>
@@ -188,9 +193,15 @@ export function WorkUnitNavigator({
       </div>
       <p className="text-xs text-muted-foreground">
         Arrows connect a prerequisite to the work that depends on it. Select a node to inspect that
-        WorkUnit. Dashed arrows mark unmet prerequisites. Parent/child grouping does not create
-        dependencies.
+        WorkUnit. Dashed arrows mark unmet prerequisites. Colours show work state; arrows show
+        declared dependencies.
       </p>
+      <div aria-label="Work state legend" className="flex flex-wrap gap-3 text-xs">
+        <span className="text-emerald-700 dark:text-emerald-300">● Running</span>
+        <span className="text-sky-700 dark:text-sky-300">● Ready for admission checks</span>
+        <span className="text-amber-700 dark:text-amber-300">● Waiting / needs attention</span>
+        <span className="text-muted-foreground">● Completed / cancelled</span>
+      </div>
       {loading ? (
         <p role="status">Loading declared dependencies…</p>
       ) : failed ? (
@@ -214,9 +225,10 @@ export function WorkUnitNavigator({
         </p>
       ) : (
         <div
+          ref={viewport}
           role="region"
           aria-label="WorkUnit dependency graph"
-          className="max-h-[32rem] overflow-auto rounded border bg-muted/10"
+          className={`${expanded ? 'h-[65vh]' : 'h-[34rem]'} overflow-auto rounded border bg-muted/10`}
         >
           <div style={{ width: layout.width * zoom, height: layout.height * zoom }}>
             <div
@@ -274,9 +286,13 @@ export function WorkUnitNavigator({
                   <button
                     key={unit.id}
                     type="button"
-                    onClick={() => onSelect(unit.id)}
+                    onClick={() => {
+                      setExpanded(false)
+                      onSelect(unit.id)
+                    }}
                     aria-pressed={selectedId === unit.id}
-                    className={`absolute overflow-auto rounded-lg border bg-background p-3 text-left shadow-sm ${selectedId === unit.id ? 'border-primary ring-2 ring-primary' : 'border-border-subtle'}`}
+                    data-work-state={workUnitState(unit)}
+                    className={`absolute overflow-auto rounded-xl border-2 p-4 text-left shadow-sm ${workTone(unit)} ${selectedId === unit.id ? 'ring-2 ring-primary ring-offset-2' : ''}`}
                     style={{
                       left: position.x,
                       top: position.y,
@@ -284,18 +300,34 @@ export function WorkUnitNavigator({
                       height: NODE_HEIGHT,
                     }}
                   >
-                    <strong className="block text-sm">{unit.title}</strong>
-                    <span className="mt-2 block text-xs">
+                    <span className="mb-2 flex items-center gap-2 text-xs font-semibold">
+                      <span
+                        aria-hidden="true"
+                        className={`h-2.5 w-2.5 rounded-full ${unit.readiness.active_execution_ids.length ? 'animate-pulse bg-emerald-600' : 'bg-current opacity-60'}`}
+                      />
                       {workUnitState(
                         unit,
                         dispatchUnits.find((item) => item.work_unit_id === unit.id),
                       )}
                     </span>
-                    <span className="mt-2 block text-xs text-muted-foreground">
-                      {unit.role} · {actorLabel(unit)}
+                    <strong className="block text-sm leading-snug">{unit.title}</strong>
+                    <span className="mt-3 flex items-center gap-2 text-sm font-medium">
+                      <span
+                        aria-hidden="true"
+                        className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border bg-background/70 text-xs"
+                      >
+                        {actorLabel(unit).slice(0, 2).toUpperCase()}
+                      </span>
+                      {actorLabel(unit)}
                     </span>
-                    <span className="mt-2 block break-all text-xs text-muted-foreground">
-                      {unit.id}
+                    <span className="mt-1 block text-xs">{unit.role}</span>
+                    {unit.readiness.unsatisfied_dependency_ids.length ? (
+                      <span className="mt-2 block text-xs">
+                        Waiting for {unit.readiness.unsatisfied_dependency_ids.length} prerequisites
+                      </span>
+                    ) : null}
+                    <span className="mt-2 block text-xs opacity-70">
+                      Open work details · {unit.id.slice(0, 8)}
                     </span>
                   </button>
                 )
@@ -303,6 +335,115 @@ export function WorkUnitNavigator({
             </div>
           </div>
         </div>
+      )}
+    </div>
+  )
+  return (
+    <section id="work-unit-navigation" aria-label="Existing WorkUnits" className="space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-semibold">
+          Existing work · {units.filter((unit) => unit.status === 'open').length} open ·{' '}
+          {units.length} total
+        </h3>
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            checked={history}
+            onChange={(event) => setHistory(event.target.checked)}
+          />
+          Include completed and cancelled work
+        </label>
+      </div>
+      <div aria-label="Team activity" className="space-y-3 rounded-xl border bg-muted/20 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="font-semibold">Team activity · {running.length} running WorkUnits</h3>
+          <Button size="sm" variant="outline" onClick={() => setExpanded(true)}>
+            Open team graph
+          </Button>
+        </div>
+        {running.length ? (
+          <div className="grid gap-3 sm:grid-cols-2">
+            {running.map((unit) => {
+              const execution = executions.find((item) =>
+                unit.readiness.active_execution_ids.includes(item.id),
+              )
+              return (
+                <button
+                  key={unit.id}
+                  type="button"
+                  className={`rounded-lg border-l-4 p-3 text-left ${workTone(unit)}`}
+                  onClick={() => onSelect(unit.id)}
+                >
+                  <span className="block text-xs font-semibold">● Running · {unit.role}</span>
+                  <strong className="mt-1 block">{actorLabel(unit)}</strong>
+                  <span className="mt-1 block text-sm">{unit.title}</span>
+                  {execution ? (
+                    <span className="mt-2 block text-xs">
+                      Execution updated{' '}
+                      <time dateTime={execution.updated_at}>
+                        {new Date(execution.updated_at).toLocaleTimeString()}
+                      </time>
+                    </span>
+                  ) : null}
+                </button>
+              )
+            })}
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            No WorkUnit has an active Execution. Inspect the waiting work below; coordinator turns
+            are shown in Overview.
+          </p>
+        )}
+      </div>
+      <Input
+        aria-label="Find a WorkUnit"
+        placeholder="Find work by title, actor, role or ID"
+        value={search}
+        onChange={(event) => setSearch(event.target.value)}
+      />
+      <div
+        role="list"
+        aria-label="WorkUnit list"
+        className="grid max-h-72 gap-2 overflow-auto sm:grid-cols-2"
+      >
+        {visible.map((unit) => (
+          <button
+            key={unit.id}
+            type="button"
+            aria-pressed={selectedId === unit.id}
+            onClick={() => onSelect(unit.id)}
+            className={`rounded border p-3 text-left text-sm ${selectedId === unit.id ? 'border-primary bg-primary/5' : 'border-border-subtle'}`}
+          >
+            <strong className="block">{unit.title}</strong>
+            <span className="block text-xs">
+              {workUnitState(
+                unit,
+                dispatchUnits.find((item) => item.work_unit_id === unit.id),
+              )}
+            </span>
+            <span className="block text-xs text-muted-foreground">
+              {unit.role} · {actorLabel(unit)}
+            </span>
+          </button>
+        ))}
+        {!visible.length ? (
+          <p className="text-sm text-muted-foreground">
+            No matching open work. Include completed and cancelled work to browse history.
+          </p>
+        ) : null}
+      </div>
+      {expanded ? (
+        <Dialog
+          open
+          onOpenChange={setExpanded}
+          ariaLabel="Team work graph"
+          className="max-h-[96vh] max-w-[96vw] p-5"
+        >
+          {graphContent}
+        </Dialog>
+      ) : (
+        graphContent
       )}
     </section>
   )

@@ -657,6 +657,7 @@ export function TaskWorkManagement({
             : 'Unassigned'
         }
         dispatchUnits={dispatch?.work_units}
+        executions={executions}
       />
       {teamStale ? (
         <div role="alert" className="space-y-2 rounded border border-amber-400/60 p-3 text-sm">

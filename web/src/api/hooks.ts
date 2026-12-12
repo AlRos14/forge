@@ -532,7 +532,14 @@ export function useAuthorizeTaskCoordination() {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    onSuccess: (result) => invalidateTaskCoordinationQueries(queryClient, result.task_id),
+    onSuccess: async (result) => {
+      await queryClient.cancelQueries({
+        queryKey: qk.taskCoordination(result.task_id),
+        exact: true,
+      })
+      queryClient.setQueryData(qk.taskCoordination(result.task_id), result)
+      invalidateTaskCoordinationQueries(queryClient, result.task_id)
+    },
   })
 }
 

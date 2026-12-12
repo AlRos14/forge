@@ -3407,6 +3407,15 @@ pub trait HumanDecisionRepo: Send + Sync {
         updated_at: &str,
         event: Option<CreateDomainEvent>,
     ) -> Result<HumanDecisionWrite>;
+    /// Retire a historical range question only with current reviewed-head proof
+    /// for every finding. Recheck proof and commit the event in one transaction.
+    async fn supersede_obsolete_range_decision(
+        &self,
+        id: &str,
+        expected_version: i64,
+        updated_at: &str,
+        event: Option<CreateDomainEvent>,
+    ) -> Result<HumanDecisionWrite>;
     /// Supersede an unanswered range question only while every exact bound
     /// Human finding has a recorded hold use that remains currently valid.
     /// Proof and the state transition are revalidated in one write transaction.

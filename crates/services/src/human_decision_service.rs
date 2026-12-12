@@ -639,6 +639,38 @@ impl HumanDecisionService {
         task_id: &str,
         limit: i64,
     ) -> Result<usize> {
+        let obsolete: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT decision.id, decision.version FROM obsolete_range_human_question proof
+             JOIN human_decision_request decision ON decision.id = proof.decision_id
+             WHERE proof.task_id = ? ORDER BY decision.id LIMIT ?",
+        )
+        .bind(task_id)
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut retired = 0;
+        for (decision_id, version) in obsolete {
+            let now = now_rfc3339();
+            let event = self.event(
+                EVENT_HUMAN_DECISION_CLOSED, &decision_id, "system", None, task_id,
+                json!({
+                    "task_id": task_id, "decision_id": decision_id, "state": "superseded",
+                    "reason": "historical report replaced by current reviewed-head resolutions and retained Human questions; no answer copied",
+                }), &now,
+            );
+            match HumanDecisionRepo::supersede_obsolete_range_decision(
+                &*self.db, &decision_id, version, &now, Some(event),
+            ).await {
+                Ok(write) => {
+                    if let Some(event) = write.event.as_ref() {
+                        self.domain_events.publish_committed(event);
+                    }
+                    retired += 1;
+                }
+                Err(db::DbError::VersionConflict | db::DbError::InvalidTransition | db::DbError::NotFound) => {},
+                Err(error) => return Err(error.into()),
+            }
+        }
         let decision_ids: Vec<String> = sqlx::query_scalar(
             "SELECT decision.id
              FROM human_decision_request decision
@@ -669,7 +701,7 @@ impl HumanDecisionService {
             }
         }
 
-        let mut superseded = 0;
+        let mut superseded = retired;
         for index in 0..decisions.len() {
             let old = &decisions[index];
             if old.state != HumanDecisionState::Open {
