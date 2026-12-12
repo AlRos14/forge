@@ -5268,7 +5268,10 @@ async fn current_range_triage_excludes_historical_heads_after_reauthorization() 
         .fetch_one(w.db.pool())
         .await
         .unwrap();
-        assert_eq!(count, expected, "only the current reviewed integration can be triaged");
+        assert_eq!(
+            count, expected,
+            "only the current reviewed integration can be triaged"
+        );
     }
 }
 
@@ -5276,7 +5279,11 @@ async fn current_range_triage_excludes_historical_heads_after_reauthorization() 
 async fn obsolete_range_question_retains_unresolved_question_and_never_copies_answer() {
     let w = world().await;
     let (_, first, _, current) = supersession_reports(&w).await;
-    for table in ["task_coordination_request", "human_decision_request", "review_finding_resolution"] {
+    for table in [
+        "task_coordination_request",
+        "human_decision_request",
+        "review_finding_resolution",
+    ] {
         drop_triggers(w.db.pool(), table, &[]).await;
     }
     let old_request = new_uuid_v4();
@@ -5284,14 +5291,40 @@ async fn obsolete_range_question_retains_unresolved_question_and_never_copies_an
     let old_decision = new_uuid_v4();
     let current_decision = new_uuid_v4();
     // The historical question was created AFTER the current question.
-    insert_open_range_question(&w, &current, &current_request, &current_decision,
-        &[&first.p1.id], &[], "2026-01-01T00:00:00Z").await;
-    insert_open_range_question(&w, &first, &old_request, &old_decision,
-        &[&first.p0.id, &first.p1.id], &[], "2026-01-02T00:00:00Z").await;
-    assert!(matches!(
-        HumanDecisionRepo::supersede_obsolete_range_decision(&w.db, &old_decision, 1, &now_rfc3339(), None).await,
-        Err(DbError::VersionConflict)
-    ), "an unresolved finding with no retained question prevents retirement");
+    insert_open_range_question(
+        &w,
+        &current,
+        &current_request,
+        &current_decision,
+        &[&first.p1.id],
+        &[],
+        "2026-01-01T00:00:00Z",
+    )
+    .await;
+    insert_open_range_question(
+        &w,
+        &first,
+        &old_request,
+        &old_decision,
+        &[&first.p0.id, &first.p1.id],
+        &[],
+        "2026-01-02T00:00:00Z",
+    )
+    .await;
+    assert!(
+        matches!(
+            HumanDecisionRepo::supersede_obsolete_range_decision(
+                &w.db,
+                &old_decision,
+                1,
+                &now_rfc3339(),
+                None
+            )
+            .await,
+            Err(DbError::VersionConflict)
+        ),
+        "an unresolved finding with no retained question prevents retirement"
+    );
     sqlx::query(
         "INSERT INTO review_finding_resolution
          (id,finding_id,task_id,repo_id,outcome,anchor_commit,report_artifact_id,evidence,actor_kind,actor_id,created_at)
@@ -5301,19 +5334,46 @@ async fn obsolete_range_question_retains_unresolved_question_and_never_copies_an
     .bind(&current.report_artifact).bind(&w.reviewer).bind(now_rfc3339())
     .execute(w.db.pool()).await.unwrap();
     let write = HumanDecisionRepo::supersede_obsolete_range_decision(
-        &w.db, &old_decision, 1, &now_rfc3339(), Some(event(&w.task, &w.owner, &old_decision)),
-    ).await.unwrap();
+        &w.db,
+        &old_decision,
+        1,
+        &now_rfc3339(),
+        Some(event(&w.task, &w.owner, &old_decision)),
+    )
+    .await
+    .unwrap();
     assert_eq!(write.decision.state, crate::HumanDecisionState::Superseded);
     assert!(write.decision.answered_at.is_none());
     assert!(write.event.is_some());
-    let retained = HumanDecisionRepo::get_human_decision_request(&w.db, &current_decision).await.unwrap().unwrap();
+    let retained = HumanDecisionRepo::get_human_decision_request(&w.db, &current_decision)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(retained.state, crate::HumanDecisionState::Open);
     assert!(retained.answer_note.is_none());
     assert!(retained.resume_request_id.is_none());
-    assert!(HumanDecisionRepo::supersede_obsolete_range_decision(
-        &w.db, &current_decision, 1, &now_rfc3339(), None,
-    ).await.is_err(), "the current unanswered question is never retired");
-    assert!(HumanDecisionRepo::supersede_obsolete_range_decision(
-        &w.db, &old_decision, 1, &now_rfc3339(), None,
-    ).await.is_err(), "replay cannot close or answer another question");
+    assert!(
+        HumanDecisionRepo::supersede_obsolete_range_decision(
+            &w.db,
+            &current_decision,
+            1,
+            &now_rfc3339(),
+            None,
+        )
+        .await
+        .is_err(),
+        "the current unanswered question is never retired"
+    );
+    assert!(
+        HumanDecisionRepo::supersede_obsolete_range_decision(
+            &w.db,
+            &old_decision,
+            1,
+            &now_rfc3339(),
+            None,
+        )
+        .await
+        .is_err(),
+        "replay cannot close or answer another question"
+    );
 }

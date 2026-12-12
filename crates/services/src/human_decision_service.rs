@@ -659,15 +659,25 @@ impl HumanDecisionService {
                 }), &now,
             );
             match HumanDecisionRepo::supersede_obsolete_range_decision(
-                &*self.db, &decision_id, version, &now, Some(event),
-            ).await {
+                &*self.db,
+                &decision_id,
+                version,
+                &now,
+                Some(event),
+            )
+            .await
+            {
                 Ok(write) => {
                     if let Some(event) = write.event.as_ref() {
                         self.domain_events.publish_committed(event);
                     }
                     retired += 1;
                 }
-                Err(db::DbError::VersionConflict | db::DbError::InvalidTransition | db::DbError::NotFound) => {},
+                Err(
+                    db::DbError::VersionConflict
+                    | db::DbError::InvalidTransition
+                    | db::DbError::NotFound,
+                ) => {}
                 Err(error) => return Err(error.into()),
             }
         }

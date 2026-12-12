@@ -846,7 +846,7 @@ export function TaskCoordinationPanel({
                         : overview.blockers.some(
                               (blocker) => blocker.code === 'coordination.authorization_stale',
                             )
-                          ? openTaskControl('coordination-coordinator')
+                          ? openTaskControl('task-coordination-authorization')
                           : onOpenAdvancedWork()
                   }
                 >
@@ -1067,7 +1067,11 @@ export function TaskCoordinationPanel({
           advanced={advancedFlowExists && !authorizationNeedsAttention}
           title="Advanced authorization controls"
         >
-          <div className="space-y-4 rounded-md border p-3">
+          <div
+            id="task-coordination-authorization"
+            tabIndex={-1}
+            className="space-y-4 rounded-md border p-3"
+          >
             <div>
               <h3 className="font-medium">
                 {overview.mode === 'manual' || overview.revoked_at

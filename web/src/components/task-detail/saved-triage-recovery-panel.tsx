@@ -34,7 +34,7 @@ export function openTaskControl(id: string) {
   control.scrollIntoView({ block: 'center', behavior: 'smooth' })
   control
     .querySelector<HTMLElement>(
-      'button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
+      'select:not([disabled]), button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
     )
     ?.focus({ preventScroll: true })
 }

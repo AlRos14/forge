@@ -1358,7 +1358,7 @@ export function TaskDetailPage({
             )}
             onOpenCoordination={() => {
               setActiveTab('overview')
-              requestAnimationFrame(() => openTaskControl('coordination-coordinator'))
+              requestAnimationFrame(() => openTaskControl('task-coordination-authorization'))
             }}
             workUnits={workUnits}
             executions={executions}

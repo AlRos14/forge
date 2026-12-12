@@ -543,10 +543,16 @@ impl HumanDecisionRepo for SqliteDb {
         if updated.rows_affected() != 1 {
             return Err(stale_or_missing(&mut tx, id).await?);
         }
-        let decision = get_decision_in_tx(&mut tx, id).await?.ok_or(DbError::NotFound)?;
+        let decision = get_decision_in_tx(&mut tx, id)
+            .await?
+            .ok_or(DbError::NotFound)?;
         let event = append_optional_event(self, &mut tx, event.as_ref()).await?;
         tx.commit().await?;
-        Ok(HumanDecisionWrite { decision, created: false, event })
+        Ok(HumanDecisionWrite {
+            decision,
+            created: false,
+            event,
+        })
     }
 
     async fn supersede_held_range_decision(

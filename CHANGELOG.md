@@ -8,6 +8,8 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Interactive CLI login hides terminal input before displaying its password prompt,
+  preventing fast-input echo and the Ctrl-C readiness race.
 - Work now displays running Actors and their WorkUnits in a larger, expandable
   dependency graph with state colours and active-work focus. Stale team warnings
   open the authorization controls directly and saving refreshes the displayed state.

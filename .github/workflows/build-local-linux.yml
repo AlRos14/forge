@@ -135,6 +135,8 @@ jobs:
         run: |
           cargo test --locked -p db --lib current_range_triage_excludes_historical_heads_after_reauthorization
           cargo test --locked -p db --lib obsolete_range_question_retains_unresolved_question_and_never_copies_answer
+      - name: Terminal password prompt readiness
+        run: cargo test --locked -p forge-client --test login_password
       - name: Exact correction and integration cycle
         run: cargo test --locked -p services --test review_range_correction_cycle
 

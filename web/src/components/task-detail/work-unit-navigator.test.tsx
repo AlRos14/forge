@@ -104,15 +104,26 @@ describe('WorkUnit navigation and declared dependencies', () => {
     expect(screen.queryByRole('region', { name: 'WorkUnit dependency graph' })).toBeNull()
   })
   it('shows the running Actor and scope, expands accessibly and focuses active work with prerequisites', async () => {
-    api.fetch.mockImplementation((path: string) => Promise.resolve(path.includes('/live/') ? [edge('done', 'live')] : []))
-    const live = unit('live', { title: 'Repair identity evidence', assigned_actor: { kind: 'agent', id: 'agent-1' } })
+    api.fetch.mockImplementation((path: string) =>
+      Promise.resolve(path.includes('/live/') ? [edge('done', 'live')] : []),
+    )
+    const live = unit('live', {
+      title: 'Repair identity evidence',
+      assigned_actor: { kind: 'agent', id: 'agent-1' },
+    })
     live.readiness = { ...live.readiness, active_execution_ids: ['execution-live'] }
     const select = vi.fn()
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-    render(<QueryClientProvider client={client}>
-      <WorkUnitNavigator units={[unit('done', { status: 'completed' }), live, unit('waiting')]}
-        selectedId="live" onSelect={select} actorLabel={(item) => item.assigned_actor ? 'DeepSeek' : 'Unassigned'} />
-    </QueryClientProvider>)
+    render(
+      <QueryClientProvider client={client}>
+        <WorkUnitNavigator
+          units={[unit('done', { status: 'completed' }), live, unit('waiting')]}
+          selectedId="live"
+          onSelect={select}
+          actorLabel={(item) => (item.assigned_actor ? 'DeepSeek' : 'Unassigned')}
+        />
+      </QueryClientProvider>,
+    )
     const activity = screen.getByLabelText('Team activity')
     expect(within(activity).getByText('DeepSeek')).toBeTruthy()
     expect(within(activity).getByText('Repair identity evidence')).toBeTruthy()
@@ -129,5 +140,4 @@ describe('WorkUnit navigation and declared dependencies', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(api.fetch.mock.calls.every(([, options]) => !options?.method)).toBe(true)
   })
-
 })

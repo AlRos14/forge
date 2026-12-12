@@ -300,7 +300,7 @@ export function WorkUnitNavigator({
                       height: NODE_HEIGHT,
                     }}
                   >
-                    <span className="mb-2 flex items-center gap-2 text-xs font-semibold">
+                    <span className="mb-2 flex items-center gap-2 truncate text-xs font-semibold">
                       <span
                         aria-hidden="true"
                         className={`h-2.5 w-2.5 rounded-full ${unit.readiness.active_execution_ids.length ? 'animate-pulse bg-emerald-600' : 'bg-current opacity-60'}`}
@@ -310,7 +310,12 @@ export function WorkUnitNavigator({
                         dispatchUnits.find((item) => item.work_unit_id === unit.id),
                       )}
                     </span>
-                    <strong className="block text-sm leading-snug">{unit.title}</strong>
+                    <strong
+                      className="line-clamp-2 min-h-10 text-sm leading-snug"
+                      title={unit.title}
+                    >
+                      {unit.title}
+                    </strong>
                     <span className="mt-3 flex items-center gap-2 text-sm font-medium">
                       <span
                         aria-hidden="true"
@@ -318,17 +323,17 @@ export function WorkUnitNavigator({
                       >
                         {actorLabel(unit).slice(0, 2).toUpperCase()}
                       </span>
-                      {actorLabel(unit)}
+                      <span className="min-w-0">
+                        <span className="block truncate">{actorLabel(unit)}</span>
+                        <span className="block text-xs font-normal">{unit.role}</span>
+                      </span>
                     </span>
-                    <span className="mt-1 block text-xs">{unit.role}</span>
                     {unit.readiness.unsatisfied_dependency_ids.length ? (
                       <span className="mt-2 block text-xs">
                         Waiting for {unit.readiness.unsatisfied_dependency_ids.length} prerequisites
                       </span>
                     ) : null}
-                    <span className="mt-2 block text-xs opacity-70">
-                      Open work details · {unit.id.slice(0, 8)}
-                    </span>
+                    <span className="mt-2 block text-xs opacity-70">Open work details</span>
                   </button>
                 )
               })}
