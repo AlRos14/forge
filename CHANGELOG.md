@@ -8,6 +8,259 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Interactive CLI login hides terminal input before displaying its password prompt,
+  preventing fast-input echo and the Ctrl-C readiness race.
+- Work now displays running Actors and their WorkUnits in a larger, expandable
+  dependency graph with state colours and active-work focus. Stale team warnings
+  open the authorization controls directly and saving refreshes the displayed state.
+- Reauthorizing coordination no longer admits historical range reports as fresh
+  triage sources. Obsolete unanswered range questions are retired only with
+  transactionally checked current review resolutions and retained Human questions;
+  previous answers and external-action authority remain unchanged (V204).
+
+
+### Fixed
+
+- Make the Task Work view browse existing WorkUnits first, with search, current
+  Actor/readiness, selectable dependency graph and separate history. Keep team,
+  creation and editing forms in explicit disclosures. Open launch blockers on
+  their exact WorkUnit and show the actual repository scope and workspace action.
+- Explain stale team authorization beside work and refresh it after membership
+  changes; adding another reviewer does not silently configure a quota fallback.
+- Display the frozen range subject of range-review WorkUnits and allow an
+  explicit reviewer Actor change through normal allocation checks, without
+  requiring a separate result-review subject or recreating the checkpoint.
+
+- Recover terminal coordinator wakes after missed quota-failure delivery and
+  keep exhausted repository review-checkpoint budgets from starving the global
+  event consumer. Surface the exhausted checkpoint count in Task blockers.
+- Expose an owner-authorized coordinator quota retry directly in the Task
+  journey, with exact version/idempotency checks and one auditable same-account
+  availability probe. Ordinary worker retries and all authority checks remain.
+
+### Fixed
+
+- Retire equivalent stale range questions even after their current replacement
+  has been answered (V202), preserving exact authority and finding evidence.
+  Human corrections reuse existing correction owners across reports and carry
+  the saved Human instructions. Recover a completed Human continuation blocked
+  by an existing owner through the Task's saved-effect action (V203), without
+  another model turn, repeated answer, or duplicate correction.
+
+### Added
+
+- Update the locked serde_json dependency to 1.0.157 after the GitHub Security Audit flagged the previous 1.0.149 lockfile.
+
+- Complete Task operation controls for Project/Task review policy, exact blocked
+  checkpoint retry, Project media and immutable Human review context, precise PR
+  comment/diff previews, and policy-bound retry-exhaustion recovery. Range
+  reviewers pin their Human context at activation (V201); prior reviewers and
+  reports remain unchanged. Context is untrusted supporting input, never a
+  ReviewReport or approval.
+- Versioned Project autonomy defaults (V199): 256 coordinator turns, 64
+  correction/recheck rounds, 64 quality requests and 16 requests per chain for
+  new Tasks. Existing Task limits, authorizations and consumption remain intact.
+  Overview shows separate counters, 80/95 percent notices and direct bounded
+  Human extensions.
+- Explicit `GET/POST .../coordination/requests/{request_id}/saved-effects`
+  recovery for a completed exact schema-3 range triage blocked by correction
+  budget. V200 preserves its old failure/output before resuming the same
+  request's effects. This deliberately adds a Human-authorized failed-to-running
+  transition with an immutable retry receipt; it does not create another model
+  turn or rewrite the original response. New exhaustion uses the typed
+  `coordination.rework_budget_exhausted` error. Historical eligibility recognizes
+  only the one exact recorded old code/message, not arbitrary invalid plans.
+- Human finding counts distinguish unique findings from source-specific
+  requests, retain grouped duplicate cards/history, and rely on the existing
+  exact V196 supersession contract. Incomplete WorkUnits link to setup and can
+  seed a bounded, provenance-preserving replacement draft after cancellation.
+- Full server-backed Task search, complete Actor discovery, honest unknown
+  catalogue states, readable repository names, valid Operations execution links,
+  explicit integration after result selection, and localized primary Task and
+  autonomy controls.
+
+- Add `POST /api/v1/tasks/{id}/coordination/plans/{artifact_id}/execute` for an
+  explicit current Human approval-and-execution action. It approves a proposed
+  plan or reuses an already approved one, materializes and requests normal
+  dispatch with an exact idempotent receipt, and never reruns a harness planner.
+  An already approved plan remains reusable after a compatible authorization
+  change, including `proposal` to `prepare_and_execute`, when the Task version, team,
+  envelope, coordinator identity (proved from the request's coordinator
+  Execution authority), and review policy are unchanged. The immutable plan
+  Artifact, original authorization version, request identity, instructions, and
+  digest stay original; a new V188 ledger records the explicit Human binding to
+  the current authorization in the same `BEGIN IMMEDIATE` transaction as
+  materialization. Revoked, stale, manual, or otherwise incompatible
+  changes and authorization races fail closed. The existing approve and
+  materialize routes remain separate operations; approval does not rebind or
+  execute a plan, and materialization still requires its original authorization.
+- A running Task dispatcher now deterministically continues one exact completed
+  plan, quality-request, or automatic-rework repository result into the existing
+  local WorkUnit integration operation when the current
+  `prepare_and_execute` authorization, team, envelope, caller, running dispatch,
+  normal lifecycle, and one exact completed WorkUnit version still match. A
+  delivery correction linked by both its exact quality request and automatic
+  rework intent selects the rework intent while pinning their coherent report;
+  unrelated or ambiguous origins fail closed. A new V189 receipt and the parent
+  integration row commit in one `BEGIN IMMEDIATE` transaction under a
+  source-and-result-derived idempotency key; restart replay reuses it, and
+  terminal conflicts or failures are not retried under a fresh key. Success
+  enters the existing review-range scheduler; review approval, Task merge,
+  publication, and Agent assignment are unchanged.
+
+### Changed
+
+- Declared plan checkpoints now hold dependent WorkUnits until their exact
+  integrated prerequisite range has current passing review coverage. The
+  boundary is checked during workspace preparation, Execution admission, and
+  provider Start. Members producing their own checkpoint and independent review
+  WorkUnits remain eligible; explicit critical checkpoints also schedule under
+  R1. Scope is per plan key and actual repository writes, including corrected
+  ranges after request-changes reviews. This replaces the earlier non-blocking
+  interpretation of plan checkpoints; final Task merge still requires its Gate.
+- Guided Task status distinguishes active Executions, local integration, and
+  pending checkpoint review. Failed coordinator wakes and integration outcomes
+  include their exact durable cause instead of implying progress from a running
+  dispatch intent.
+
+- **Breaking:** new repository Tasks use commit-range reviews by default. When
+  no Project review policy is configured, Task creation pins a
+  standard R1 automatic policy with required coverage without changing Project
+  configuration. Explicit Project policies
+  take precedence; clearing a default restores the standard fallback for future
+  repository Tasks. Existing Tasks and their evidence are preserved. The fallback
+  resolves reviewer roles from the current team defaults; coordination reports
+  missing reviewer configuration before starting a planning turn.
+
+### Fixed
+
+- Serialize overlapping same-repository range corrections with a durable V198
+  ownership and prerequisite barrier. Pending corrections (including completed
+  results awaiting integration) defer preparation, Execution admission, and
+  provider Start for that repository only; stale preprepared Workspaces are
+  fenced instead of rebased. Successful or unchanged integration releases the
+  fence, while conflict/failed/rejected stays explicit for authorized recovery.
+  Across reports, a pending owner defers an overlapping correct finding through
+  its exact triage row, preserving instructions and report provenance without a
+  duplicate correction, extra provider turn, or extra rework round. Automatic
+  triage from an older reviewed HEAD no longer reapplies stale corrections.
+
+- Close a completed range-triage request with
+  `review.correction_source_rejected` when exact correction-source guards reject
+  its obsolete range or dispositions. The rejection no longer loops as a
+  transient database failure and prevents the latest report from being triaged.
+  The original response and authority fences remain intact; no extra provider
+  attempt is started to replay the rejected output.
+
+- Preserve the exact rendered WorkUnit prompt during quota recovery, including
+  formal-review ranges, read-only boundaries and the required result schema.
+  A fresh native session no longer receives only a generic retry instruction.
+
+- Recover typed executor-unavailable WorkUnits whose failed native Start left a
+  pending HarnessSession without an external ID. The exact continuation starts
+  a fresh child session or reuses proven compatible native continuity; ordinary
+  follow-up remains strict and uncertain or mismatched bindings stay blocked.
+- Add owner/admin **Retry now** for the current failed Agent WorkUnit Execution,
+  with exact version/idempotency checks and an immutable Human intent. Its
+  server-only one-shot availability probe may bypass a stale account cooldown
+  before the recorded deadline, while a fresh quota rejection parks again.
+  Existing failure/session history, budgets, roles, scope and review evidence
+  remain intact. Server and daemon require the matching probe transport support.
+
+- Enforce persisted worker availability deadlines per exact WorkUnit, Actor and
+  profile even when the aggregate Task is active, including formal range reviews.
+  Due waits use the existing idempotent same-Agent continuation; missing or
+  invalid deadlines withhold fresh admission. The common harness router uses
+  its bounded cooldown for zero quota retry hints instead of immediately
+  respawning the provider.
+
+- Keep typed worker executor-availability failures out of generic cognitive
+  coordination. Quota/cooldown failures use their exact retry/fallback circuit
+  across harnesses; previously queued availability wakes are reclassified
+  before reserving attempts or spending further coordination turns. Existing
+  failure history, consumed budgets and explicit fallback authority remain intact.
+
+- Admit authorized review rework and correction-batch rounds above eight. V197
+  rebuilds only the two current range ledgers with the same 1..1000 storage
+  bound as `task_autonomy_limits`, preserving every row, dependent foreign key,
+  trigger, view, index, immutability guard and teardown guard. The current
+  per-Task `max_rework_rounds` still authorizes each write; budgets are not
+  raised, reset or refunded, and replay does not consume another round.
+
+- Show review-finding evidence, requirements and file locations beside Human
+  choices and in the Task Review section. Preserve exact report provenance for
+  carried-forward findings. Reconcile equivalent unanswered questions from
+  successive reports with durable supersession history and current-authority
+  checks, without fabricating answers or duplicating corrections.
+
+- Allow exact Human-approved corrections after a local integration advances the
+  reviewed HEAD, while retaining current scope, authority, finding identity and
+  budget checks in additive V195. Automatic triage recovery keeps its stricter
+  HEAD check. Bind appended batches to their exact source request. Known batch
+  guard rejections now fail the request and wake durably instead of indefinitely
+  retrying their completion event and blocking later deliveries. Saved decisions, review
+  barriers, budgets and transient database retry behavior are preserved.
+
+- Focus Task Overview on the current situation and explicit Human actions. Keep
+  full plans, closed decisions, cancelled work and diagnostics behind disclosures;
+  show readable review-finding questions and direct, owner-authorized turn-budget
+  extension without changing persisted decisions or execution authority.
+
+- Treat Codex native quota errors as typed executor unavailability, preserving
+  partial token usage and bounded retry deadlines without classifying assistant
+  prose as a quota signal. Availability waits no longer consume ordinary
+  cognitive-failure retries; same-Agent work can wait and retry without a
+  cross-Agent fallback grant, and orchestrator wakes park until availability.
+  Existing authority checks, historical attempt counts and coordination limits
+  remain in force; no budget is reset, refunded or automatically enlarged.
+- Expose current server-validated hold uses through
+  `review_triage[].retained_hold_finding_ids`; clients no longer infer current
+  hold applicability from historical Human answers.
+- Continue authorized local range corrections independently of Human-routed
+  findings. Retain applicable `keep_open` decisions with explicit provenance,
+  recover exact pending mixed triages and avoid duplicate correction work.
+  Unresolved P0/P1 findings still block coverage; no external-action, repository,
+  team, budget or merge authority is expanded.
+
+- Route answered Human decisions to the exact coordination-request event entity.
+  Recover already-pending continuations with one canonical event, preserving
+  the original event, answer, authorization, request and charged turn.
+- Collapse answered decisions as history and show actual active WorkUnit
+  execution as the current team progress after a Human continuation completes.
+- Keep Task Overview focused on the current decision and continuation; distinguish
+  queued resumes from running Agents and new planning. Hide unrelated setup and
+  intervention forms behind advanced controls, and keep loading/error states
+  distinct from empty work.
+
+- Commit-range ReviewFindings prompts now select schema 3 from the persisted
+  report subject and read the exact nested runtime context. A coordinator that
+  follows the prompt can complete finding-level triage and create linked,
+  allocated corrections. Result-review prompts retain their own schema.
+- Running authorized Tasks prepare and locally integrate exact range-correction
+  results through the same admission and recovery fences as other authorized
+  work. V191 pins immutable correction provenance and preserves existing receipts.
+- The known historical range-prompt/schema failure can create one fresh,
+  source-bound coordinator request under the current authorization and normal
+  turn budget. V192 records the retry relationship and preserves the failed
+  request, wake, Execution, and response. Paused, revoked, stale, superseded,
+  batch-bound, or already repaired sources remain ineligible.
+- Formal review WorkUnit completion stays in its typed triage circuit. Generic
+  coordinator actions cannot race that circuit to create unlinked corrections;
+  V193 also checks the WorkUnit insertion transaction. A later pass releases a
+  checkpoint consumer only after blocking findings have explicit resolutions
+  valid for the integrated head.
+
+- Generic Task execution no longer consumes Project-batch grants or approves
+  scope-changing replans awaiting their exact Human decision. Ready-to-merge
+  Tasks reject new plan materialization. Receipt replay remains scoped to its
+  exact Task, and Project teardown removes coordination receipts under its
+  deletion guard.
+- Guided Task flow no longer treats cancelled WorkUnit history as completed
+  execution or a pending review of the current plan. Cancelled records remain
+  available in history, and current correction reviews remain visible.
+- Coordination plans accept free-text brief context instead of rejecting it as
+  malformed internal replan JSON. Structured replan bindings remain validated.
+
 ## [0.9.3] - 2026-12-01
 
 Commit-range reviews, per-repository review coverage and Gate v4 for opted-in

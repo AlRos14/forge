@@ -105,6 +105,7 @@ import type {
   TaskReviewPolicyResponse,
   TaskReviewCoverageResponse,
   ListReviewCheckpointsResponse,
+  ListReviewFindingsResponse,
   UpdateAgentRequest,
   UpdateProjectRequest,
   UpdateProjectTaskRoleDefaultsRequest,
@@ -421,17 +422,18 @@ export function useTransitionTaskLifecycle() {
       reasonKind?: string | null
       reasonRef?: string | null
       idempotencyKey: string
-    }) => apiFetch<TaskLifecycleTransitionResponse>(`/tasks/${taskId}/lifecycle`, {
-      method: 'POST',
-      body: JSON.stringify({
-        to_state: toState,
-        expected_lifecycle_version: expectedLifecycleVersion,
-        gate_evaluation_id: gateEvaluationId ?? null,
-        reason_kind: reasonKind ?? null,
-        reason_ref: reasonRef ?? null,
-        idempotency_key: idempotencyKey,
-      } satisfies TransitionTaskLifecycleRequest),
-    }),
+    }) =>
+      apiFetch<TaskLifecycleTransitionResponse>(`/tasks/${taskId}/lifecycle`, {
+        method: 'POST',
+        body: JSON.stringify({
+          to_state: toState,
+          expected_lifecycle_version: expectedLifecycleVersion,
+          gate_evaluation_id: gateEvaluationId ?? null,
+          reason_kind: reasonKind ?? null,
+          reason_ref: reasonRef ?? null,
+          idempotency_key: idempotencyKey,
+        } satisfies TransitionTaskLifecycleRequest),
+      }),
     onMutate: ({ taskId }) => {
       recordUserInitiatedTransition(taskId)
     },
@@ -450,7 +452,8 @@ export function useTransitionTaskLifecycle() {
 export function useTaskLifecycleTransitionsQuery(taskId: string) {
   return useQuery({
     queryKey: qk.lifecycleTransitions(taskId),
-    queryFn: () => apiFetch<TaskLifecycleTransitionFactResponse[]>(`/tasks/${taskId}/lifecycle/transitions`),
+    queryFn: () =>
+      apiFetch<TaskLifecycleTransitionFactResponse[]>(`/tasks/${taskId}/lifecycle/transitions`),
     enabled: Boolean(taskId),
   })
 }
@@ -481,6 +484,7 @@ function invalidateTaskCoordinationQueries(
   void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
+  void queryClient.invalidateQueries({ queryKey: qk.executions(taskId) })
   void queryClient.invalidateQueries({ queryKey: qk.lifecycleTransitions(taskId) })
 }
 
@@ -528,7 +532,14 @@ export function useAuthorizeTaskCoordination() {
         method: 'POST',
         body: JSON.stringify(body),
       }),
-    onSuccess: (result) => invalidateTaskCoordinationQueries(queryClient, result.task_id),
+    onSuccess: async (result) => {
+      await queryClient.cancelQueries({
+        queryKey: qk.taskCoordination(result.task_id),
+        exact: true,
+      })
+      queryClient.setQueryData(qk.taskCoordination(result.task_id), result)
+      invalidateTaskCoordinationQueries(queryClient, result.task_id)
+    },
   })
 }
 
@@ -573,6 +584,36 @@ export function useMaterializeTaskCoordinationPlan() {
         { method: 'POST', body: JSON.stringify(body) },
       ),
     onSuccess: (result) => invalidateTaskCoordinationQueries(queryClient, result.plan.task_id),
+  })
+}
+
+export function useExecuteTaskCoordinationPlan() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      taskId,
+      artifactId,
+      body,
+    }: {
+      taskId: string
+      artifactId: string
+      body: MaterializeTaskCoordinationPlanRequest
+    }) =>
+      apiFetch<MaterializeTaskCoordinationPlanResponse>(
+        `/tasks/${taskId}/coordination/plans/${artifactId}/execute`,
+        { method: 'POST', body: JSON.stringify(body) },
+      ),
+    onSuccess: (result) => {
+      queryClient.setQueryData(
+        qk.taskCoordinationPlan(result.plan.task_id, result.plan.artifact_id),
+        result.plan,
+      )
+      queryClient.setQueryData(
+        qk.taskCoordinationRequest(result.request.task_id, result.request.id),
+        result.request,
+      )
+      invalidateTaskCoordinationQueries(queryClient, result.plan.task_id)
+    },
   })
 }
 
@@ -674,13 +715,46 @@ export function useTaskReviewCheckpointsQuery(taskId: string) {
   })
 }
 
+async function fetchAllTaskReviewFindings(taskId: string): Promise<ListReviewFindingsResponse> {
+  const items: ListReviewFindingsResponse['items'] = []
+  const seenCursors = new Set<string>()
+  let cursor: string | null = null
+
+  do {
+    const params = new URLSearchParams({ limit: '100' })
+    if (cursor) params.set('cursor', cursor)
+    const page = await apiFetch<ListReviewFindingsResponse>(
+      `/tasks/${taskId}/review-findings?${params.toString()}`,
+    )
+    items.push(...page.items)
+    cursor = page.next_cursor
+    if (cursor) {
+      if (seenCursors.has(cursor)) {
+        throw new Error('Review finding pagination cursor repeated before the last page')
+      }
+      seenCursors.add(cursor)
+    }
+  } while (cursor)
+
+  return { items, next_cursor: null }
+}
+
+export function useTaskReviewFindingsQuery(taskId: string) {
+  return useQuery({
+    queryKey: qk.reviewFindings(taskId),
+    // Follow the server's keyset cursor so an older or carried-forward finding
+    // beyond the first page is never silently omitted from decision details.
+    queryFn: () => fetchAllTaskReviewFindings(taskId),
+    enabled: Boolean(taskId),
+    refetchInterval: 5_000,
+  })
+}
+
 export function useWorkUnitArtifactPackageQuery(workUnitId: string) {
   return useQuery({
     queryKey: qk.workUnitArtifactPackage(workUnitId),
     queryFn: () =>
-      apiFetch<WorkUnitArtifactPackageResponse>(
-        `/work-units/${workUnitId}/artifact-package`,
-      ),
+      apiFetch<WorkUnitArtifactPackageResponse>(`/work-units/${workUnitId}/artifact-package`),
     enabled: Boolean(workUnitId),
   })
 }
@@ -707,7 +781,9 @@ export function useTriggerReview() {
       }),
     onSuccess: (result) => {
       void queryClient.invalidateQueries({ queryKey: qk.task(result.execution.task_id) })
-      void queryClient.invalidateQueries({ queryKey: qk.reviewExecutions(result.execution.task_id) })
+      void queryClient.invalidateQueries({
+        queryKey: qk.reviewExecutions(result.execution.task_id),
+      })
       void queryClient.invalidateQueries({ queryKey: qk.executions(result.execution.task_id) })
     },
   })
@@ -741,16 +817,11 @@ export function useSubmitReviewReport() {
 export function useSubmitWorkUnitReviewReport() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({
-      workUnitId,
-      body,
-    }: {
-      workUnitId: string
-      body: SubmitWorkUnitReviewRequest
-    }) => apiFetch<SubmitReviewReportResponse>(`/work-units/${workUnitId}/review-report`, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
+    mutationFn: ({ workUnitId, body }: { workUnitId: string; body: SubmitWorkUnitReviewRequest }) =>
+      apiFetch<SubmitReviewReportResponse>(`/work-units/${workUnitId}/review-report`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
     onSuccess: (result) => {
       const taskId = result.review_execution.execution.task_id
       void queryClient.invalidateQueries({ queryKey: qk.reviewExecutions(taskId) })
@@ -833,7 +904,21 @@ export function useTaskValidationComparisonsQuery(taskId: string) {
 export function useTaskHumanDecisionsQuery(taskId: string) {
   return useQuery({
     queryKey: qk.taskHumanDecisions(taskId),
-    queryFn: () => apiFetch<HumanDecisionListResponse>(`/tasks/${taskId}/human-decisions`),
+    queryFn: async () => {
+      const items: HumanDecisionListResponse['items'] = []
+      const seen = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const page = await apiFetch<HumanDecisionListResponse>(`/tasks/${taskId}/human-decisions`, {
+          search: { limit: 100, cursor },
+        })
+        items.push(...page.items)
+        cursor = page.next_cursor ?? undefined
+        if (cursor && seen.has(cursor)) throw new Error('Human decision pagination repeated')
+        if (cursor) seen.add(cursor)
+      } while (cursor)
+      return { items, next_cursor: null }
+    },
     enabled: Boolean(taskId),
     refetchInterval: 5_000,
   })
@@ -935,10 +1020,10 @@ export function useDecidePrExternalAction() {
       decision: 'approve' | 'reject'
       body: DecidePrExternalActionRequest
     }) =>
-      apiFetch<PrExternalActionResponse>(
-        `/tasks/${taskId}/pr-actions/${actionId}/${decision}`,
-        { method: 'POST', body: JSON.stringify(body) },
-      ),
+      apiFetch<PrExternalActionResponse>(`/tasks/${taskId}/pr-actions/${actionId}/${decision}`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
     onSettled: (_result, _error, variables) => {
       void queryClient.invalidateQueries({ queryKey: qk.taskPrActions(variables.taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.task(variables.taskId) })
@@ -958,13 +1043,7 @@ export function useRepoPrFeedbackPolicyQuery(repoId: string, enabled = true) {
 export function useUpdateRepoPrFeedbackPolicy() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({
-      repoId,
-      body,
-    }: {
-      repoId: string
-      body: UpdatePrFeedbackPolicyRequest
-    }) =>
+    mutationFn: ({ repoId, body }: { repoId: string; body: UpdatePrFeedbackPolicyRequest }) =>
       apiFetch<PrFeedbackPolicyResponse>(`/repos/${repoId}/pr-feedback-policy`, {
         method: 'PUT',
         body: JSON.stringify(body),
@@ -1496,9 +1575,7 @@ export function useTaskReworkAutomationQuery(taskId: string) {
   return useQuery({
     queryKey: qk.taskReworkAutomation(taskId),
     queryFn: () =>
-      apiFetch<TaskReworkAutomationIntentsResponse>(
-        `/tasks/${taskId}/rework/automation`,
-      ),
+      apiFetch<TaskReworkAutomationIntentsResponse>(`/tasks/${taskId}/rework/automation`),
     enabled: Boolean(taskId),
     refetchInterval: 5_000,
   })

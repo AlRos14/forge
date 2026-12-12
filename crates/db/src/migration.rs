@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// V199 adds Project autonomy defaults; V200 preserves exact saved-triage retries.
 // Embed every migration .sql file into the binary at compile time so a released
 // binary has no filesystem dependency on the source tree.
 // Keep this module's source revisioned when adding a migration: include_dir's
@@ -98,6 +99,23 @@ use std::{
 // V187 admits a WorkUnit integration parent row from the exact persisted
 // repository result when the completed Execution has no scalar Workspace/SHA,
 // while preserving the historical scalar binding.
+// V188 records immutable Human authorization bindings when an existing plan
+// is explicitly executed after a compatible coordination authorization change.
+// V189 records the exact current authorization, source, and terminal outcome
+// of deterministic automatic local WorkUnit integration continuations, with
+// successful receipts constrained to their exact successful parent.
+// V190 enforces declared plan review checkpoints before dependent consumption,
+// including successful unchanged results and current reviewed coverage.
+// V191 adds immutable provenance for range-review corrections and admits their
+// exact results through the existing automatic local-integration receipt.
+// V192 records the one bounded repair for the historical range ReviewFindings
+// prompt/schema mismatch. V193 closes the generic WorkUnit race with pending
+// coordinator review triage. V194 adds mixed range triage holds, correction
+// batches and their transactional authority/budget guards. V195 preserves the
+// historical reviewed HEAD for exact Human correction batches. V196 records
+// redundant range Human decision supersession. V197 widens only the range
+// rework-round and correction-batch storage bound to the existing 1..1000
+// per-Task budget range while preserving every row and current guard.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

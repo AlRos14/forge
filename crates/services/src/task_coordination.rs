@@ -15,9 +15,18 @@ use db::{
     TaskCoordinationWrite, TaskIntervention, TaskInterventionKind, TaskInterventionState,
     TaskLifecycleRepo, TaskLifecycleState, TaskQualityCategory, TaskQualityRequest,
     TaskQualityState, TaskQualityTargetKind, TaskRepo, TaskRepositorySetRepo, TaskRepositoryWrite,
-    TaskRoleRepo, UserRepo, MAX_MICRO_FIX_CHANGED_LINES, MAX_MICRO_FIX_FILES,
+    TaskRoleRepo, UserRepo, WorkUnit, WorkUnitIntegration, WorkUnitIntegrationOutcome,
+    WorkUnitRepo, WorkUnitStatus, MAX_MICRO_FIX_CHANGED_LINES, MAX_MICRO_FIX_FILES,
     MAX_MICRO_FIX_PER_TASK,
 };
+
+#[derive(Debug, Clone)]
+struct AutoIntegrationFailure {
+    state: String,
+    failure_code: Option<String>,
+    failure_message: Option<String>,
+    failed_at: String,
+}
 use events::EventBus;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -30,14 +39,19 @@ use crate::{
         CreateMessageInput, CreateProposalInput,
     },
     domain_event_service::DomainEventService,
+    human_decision_service::HumanDecisionService,
     replan_classifier::ReplanClassification,
     task_lifecycle::TaskLifecycleService,
     Result, ServiceError,
 };
 
+mod coordinator_availability;
 mod external_feedback;
 mod range_review;
 mod replan;
+mod review_retry;
+mod saved_triage_retry;
+pub(crate) use coordinator_availability::coordinator_availability_probe_authorized;
 mod turn_outputs;
 mod validation_findings;
 
@@ -842,6 +856,95 @@ pub struct CoordinationBlocker {
     pub actor_ref: Option<ActorRef>,
 }
 
+/// A completed integration WorkUnit has exactly one current integration
+/// projection: waiting for a first attempt, running, or a terminal attempt
+/// that needs attention. Successful integration is never reported as a
+/// blocker, and cancelled WorkUnits remain history outside this projection.
+fn integration_blocker_for(
+    unit: &WorkUnit,
+    integrations: &[WorkUnitIntegration],
+    auto_failure: Option<&AutoIntegrationFailure>,
+) -> Option<CoordinationBlocker> {
+    if unit.status != WorkUnitStatus::Completed
+        || !unit.requires_integration
+        || integrations
+            .iter()
+            .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success)
+    {
+        return None;
+    }
+
+    // A terminal receipt can precede the parent integration row. Project it
+    // only while no newer manual/parent integration attempt has superseded it.
+    let latest_integration = integrations.first();
+    let auto_failure_is_current = match (auto_failure, latest_integration) {
+        (Some(failure), Some(integration)) => {
+            failure.failed_at.as_str() > integration.updated_at.as_str()
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if let Some(failure) = auto_failure.filter(|_| auto_failure_is_current) {
+        let code = if failure.state == "conflict" {
+            "integration.conflict"
+        } else {
+            "integration.failed"
+        };
+        let failure_code = failure
+            .failure_code
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("automatic_integration_failed");
+        let failure_message = failure
+            .failure_message
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("no failure detail was recorded");
+        let failure_message = failure_message.chars().take(600).collect::<String>();
+        return Some(CoordinationBlocker {
+            code: code.to_owned(),
+            message: format!(
+                "WorkUnit {} ({}) is complete and requires integration, but its automatic integration receipt ended as {} ({}): {}. This is integration work, not an active cognitive Agent Execution.",
+                unit.id, unit.title, failure.state, failure_code, failure_message
+            ),
+            task_role_id: None,
+            actor_ref: None,
+        });
+    }
+
+    let (code, detail) = match latest_integration.map(|integration| integration.outcome) {
+        None => (
+            "integration.pending",
+            "waiting for its first integration attempt",
+        ),
+        Some(WorkUnitIntegrationOutcome::Running) => {
+            ("integration.running", "its integration attempt is running")
+        }
+        Some(WorkUnitIntegrationOutcome::Conflict) => (
+            "integration.conflict",
+            "its latest integration attempt conflicted and must be resolved before retrying",
+        ),
+        Some(WorkUnitIntegrationOutcome::Failed) => (
+            "integration.failed",
+            "its latest integration attempt failed and needs an exact retry",
+        ),
+        Some(WorkUnitIntegrationOutcome::Rejected) => (
+            "integration.rejected",
+            "its latest integration attempt was rejected and needs review",
+        ),
+        Some(WorkUnitIntegrationOutcome::Success) => return None,
+    };
+    Some(CoordinationBlocker {
+        code: code.to_owned(),
+        message: format!(
+            "WorkUnit {} ({}) is complete and requires integration, but {detail}. This is integration work, not an active cognitive Agent Execution.",
+            unit.id, unit.title
+        ),
+        task_role_id: None,
+        actor_ref: None,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct PlanView {
     pub plan: TaskCoordinationPlan,
@@ -891,6 +994,15 @@ pub struct PlanDecisionInput {
     pub approve: bool,
     pub rationale: Option<String>,
     pub idempotency_key: String,
+}
+
+/// Internal proof for the exact Human coordinator-replan decision path. It is
+/// deliberately not part of any public DTO and is only constructed by the
+/// private resume operation from a durable answered Human decision.
+#[derive(Debug, Clone)]
+struct ReplanHumanDecisionProof {
+    decision_id: String,
+    replan_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1045,6 +1157,21 @@ impl TaskCoordinationService {
                 &team_digest,
             )
             .await?;
+        let checkpoint_budgets: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT repository.name,COUNT(*),json_extract(policy.policy_json,'$.max_checkpoints_per_repo')
+             FROM review_checkpoint checkpoint JOIN repo repository ON repository.id=checkpoint.repo_id
+             JOIN task_review_policy_revision policy ON policy.task_id=checkpoint.task_id AND policy.state='current'
+             WHERE checkpoint.task_id=? GROUP BY checkpoint.repo_id
+             HAVING COUNT(*)>=json_extract(policy.policy_json,'$.max_checkpoints_per_repo')",
+        ).bind(&task.id).fetch_all(self.db.pool()).await?;
+        for (repository, used, limit) in checkpoint_budgets {
+            blockers.push(CoordinationBlocker {
+                code: "review.checkpoint.limit_reached".to_owned(),
+                message: format!("{repository}: review checkpoint budget exhausted ({used}/{limit}). Open the Task review policy to raise the limit. Existing reviews and counters are preserved."),
+                task_role_id: None,
+                actor_ref: None,
+            });
+        }
         if lifecycle.state == TaskLifecycleState::Cancelled {
             blockers.push(CoordinationBlocker {
                 code: "coordination.task_cancelled".to_owned(),
@@ -1089,10 +1216,36 @@ impl TaskCoordinationService {
                         | "coordination.coordinator_not_member"
                         | "coordination.coordinator_capability_missing"
                         | "coordination.authorization_revoked"
+                        | "review.checkpoint.reviewer_unavailable"
                 )
             })
             && coordination.turn_count < coordination.max_turns;
         let can_request = can_request && project_plan_batch_scope.is_none();
+        // These are current operational facts, not TaskLifecycle authority.
+        // They stay visible while the exact durable cause exists and disappear
+        // only after later durable progress (or an integration success).
+        if lifecycle.state != TaskLifecycleState::Cancelled
+            && lifecycle.state != TaskLifecycleState::Done
+            && dispatch.state != db::TaskDispatchState::Cancelled
+        {
+            if let Some(blocker) = self
+                .unresolved_orchestrator_failure(&task, &coordination)
+                .await?
+            {
+                blockers.push(blocker);
+            }
+            blockers.extend(self.pending_integration_blockers(&task.id).await?);
+            for (work_unit_id, message) in
+                crate::review_range::barrier::pending_blocker_messages(&self.db, &task.id).await?
+            {
+                blockers.push(CoordinationBlocker {
+                    code: "review.checkpoint.pending".to_owned(),
+                    message: format!("WorkUnit {work_unit_id} waits: {message}. Forge schedules the independent review over the exact integrated range."),
+                    task_role_id: None,
+                    actor_ref: None,
+                });
+            }
+        }
         Ok(Overview {
             task,
             coordination,
@@ -1556,6 +1709,15 @@ impl TaskCoordinationService {
                 "a Human coordinator edits the plan manually; an automatic turn requires an Agent",
             ));
         }
+        if let Some(blocker) = self
+            .range_review_configuration_blocker(&task, &team)
+            .await?
+        {
+            return Err(coordination_error(
+                "review.checkpoint.reviewer_unavailable",
+                blocker.message,
+            ));
+        }
         let lifecycle = TaskLifecycleRepo::get_task_lifecycle(&*self.db, &task.id)
             .await?
             .ok_or_else(|| ServiceError::not_found("task lifecycle", task.id.clone()))?;
@@ -1662,6 +1824,16 @@ impl TaskCoordinationService {
         task_id: &str,
         review_report_artifact_id: &str,
     ) -> Result<Option<(TaskCoordinationRequest, bool)>> {
+        self.request_review_findings_for_report_inner(task_id, review_report_artifact_id, None)
+            .await
+    }
+
+    pub(super) async fn request_review_findings_for_report_inner(
+        &self,
+        task_id: &str,
+        review_report_artifact_id: &str,
+        retry: Option<db::ReviewFindingsRetryBinding>,
+    ) -> Result<Option<(TaskCoordinationRequest, bool)>> {
         if task_id.trim().is_empty() || review_report_artifact_id.trim().is_empty() {
             return Err(invalid_plan(
                 "review findings source identifiers must be nonempty",
@@ -1688,10 +1860,13 @@ impl TaskCoordinationService {
         else {
             return Ok(None);
         };
-        let idempotency_key = format!(
-            "review-findings:{}:{review_report_artifact_id}",
-            coordination.authorization_version
-        );
+        let idempotency_key = match retry.as_ref() {
+            Some(binding) => format!("review-findings-retry:{}", binding.failed_request_id),
+            None => format!(
+                "review-findings:{}:{review_report_artifact_id}",
+                coordination.authorization_version
+            ),
+        };
 
         // A request remains the receipt for this source after triage,
         // revocation, or a later review-line revision. Replay it before
@@ -1703,6 +1878,35 @@ impl TaskCoordinationService {
         )
         .await?
         {
+            if let Some(binding) = retry.as_ref() {
+                let ledger_match =
+                    TaskCoordinationRepo::get_review_findings_retry_by_failed_request(
+                        &*self.db,
+                        &binding.failed_request_id,
+                    )
+                    .await?
+                    .is_some_and(|retry_request| retry_request.id.as_str() == existing.id.as_str());
+                if !ledger_match {
+                    return Err(db::DbError::IdempotencyConflict.into());
+                }
+            } else if existing.state == TaskCoordinationRequestState::Failed {
+                if let Some(retry_request) =
+                    TaskCoordinationRepo::get_review_findings_retry_by_source(
+                        &*self.db,
+                        task_id,
+                        existing.authorization_version,
+                        review_report_artifact_id,
+                    )
+                    .await?
+                    .filter(|request| {
+                        request.review_report_digest.as_deref() == Some(report_digest.as_str())
+                            && request.review_producer_execution_id.as_deref()
+                                == Some(review_producer_execution_id.as_str())
+                    })
+                {
+                    return Ok(Some((retry_request, false)));
+                }
+            }
             if existing.kind != TaskCoordinationRequestKind::ReviewFindings
                 || existing.review_report_artifact_id.as_deref() != Some(review_report_artifact_id)
                 || existing.review_report_digest.as_deref() != Some(report_digest.as_str())
@@ -1768,6 +1972,11 @@ impl TaskCoordinationService {
                 &*self.db, task_id,
             )
             .await?;
+        if retry.is_some() && has_batch_authority {
+            // This bounded repair does not mint an unbound Project-batch
+            // successor. The failed request remains history.
+            return Ok(None);
+        }
         let batch_binding = if has_batch_authority {
             self.project_batch_binding_for_review_triage(
                 task_id,
@@ -1816,21 +2025,22 @@ impl TaskCoordinationService {
         brief.validate()?;
         let brief_json = canonical_json(&brief)?;
         let objective_digest = sha256_hex(brief_json.as_bytes());
-        let request_digest = sha256_hex(
-            canonical_json(&json!({
-                "kind": "review_findings",
-                "task_id": task.id,
-                "task_version": task.version,
-                "authorization_version": coordination.authorization_version,
-                "team_generation": coordination.team_generation,
-                "team_digest": coordination.team_digest,
-                "envelope_digest": coordination.envelope_digest,
-                "review_report_artifact_id": review_report_artifact_id,
-                "review_report_digest": report_digest,
-                "review_producer_execution_id": review_producer_execution_id,
-            }))?
-            .as_bytes(),
-        );
+        let mut request_digest_input = json!({
+            "kind": "review_findings",
+            "task_id": task.id,
+            "task_version": task.version,
+            "authorization_version": coordination.authorization_version,
+            "team_generation": coordination.team_generation,
+            "team_digest": coordination.team_digest,
+            "envelope_digest": coordination.envelope_digest,
+            "review_report_artifact_id": review_report_artifact_id,
+            "review_report_digest": report_digest,
+            "review_producer_execution_id": review_producer_execution_id,
+        });
+        if let Some(binding) = retry.as_ref() {
+            request_digest_input["retry_of_request_id"] = json!(binding.failed_request_id);
+        }
+        let request_digest = sha256_hex(canonical_json(&request_digest_input)?.as_bytes());
         let request_id = new_uuid_v4();
         let now = now_rfc3339();
         let mut event = self.event(
@@ -1852,10 +2062,16 @@ impl TaskCoordinationService {
             }),
             &now,
         );
-        event.dedupe_key = Some(format!(
-            "review-findings-request:{}:{review_report_artifact_id}",
-            coordination.authorization_version
-        ));
+        event.dedupe_key = Some(match retry.as_ref() {
+            Some(binding) => format!(
+                "review-findings-retry-request:{}",
+                binding.failed_request_id
+            ),
+            None => format!(
+                "review-findings-request:{}:{review_report_artifact_id}",
+                coordination.authorization_version
+            ),
+        });
         let create_input = db::CreateTaskCoordinationRequestInput {
             id: request_id,
             task_id: task.id.clone(),
@@ -1878,7 +2094,14 @@ impl TaskCoordinationService {
             created_at: now,
             event,
         };
-        let write = if let Some(binding) = batch_binding {
+        let write = if let Some(binding) = retry {
+            TaskCoordinationRepo::create_review_findings_retry_request(
+                &*self.db,
+                create_input,
+                binding,
+            )
+            .await?
+        } else if let Some(binding) = batch_binding {
             TaskCoordinationRepo::create_project_plan_batch_coordination_request(
                 &*self.db,
                 create_input,
@@ -1963,11 +2186,57 @@ impl TaskCoordinationService {
         Ok(())
     }
 
+    /// Deterministic duplicate-question reconciliation. It reads only durable
+    /// open decisions and revalidates every replacement in the DB writer, so it
+    /// runs even when the preparation-turn budget is exhausted and never starts
+    /// a harness or consumes a coordination turn.
+    async fn reconcile_open_range_human_decisions(&self, limit: i64) -> Result<usize> {
+        let task_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT decision.task_id
+             FROM human_decision_request decision
+             JOIN task_coordination_request request
+               ON request.id = decision.source_id
+              AND request.task_id = decision.task_id
+             WHERE decision.state = 'open'
+               AND decision.source_kind = 'coordination_request'
+               AND request.kind = 'review_findings'
+             ORDER BY decision.task_id
+             LIMIT ?",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.db.pool())
+        .await?;
+        let human_decisions =
+            HumanDecisionService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
+        let mut superseded = 0;
+        for task_id in task_ids {
+            match human_decisions
+                .reconcile_redundant_range_human_decisions(&task_id, limit)
+                .await
+            {
+                Ok(count) => superseded += count,
+                Err(error) => {
+                    tracing::warn!(
+                        task_id,
+                        %error,
+                        "redundant range Human question reconciliation remains pending"
+                    );
+                }
+            }
+        }
+        Ok(superseded)
+    }
+
     /// Reconcile current pending sources after startup/resume. Requests use
     /// the exact report and authorization version as their idempotency key, so
     /// retries do not charge another coordination turn and reauthorization can
     /// admit a new request only while the report remains the current source.
     pub async fn process_pending_review_findings_requests(&self, limit: i64) -> Result<usize> {
+        self.reconcile_open_range_human_decisions(limit).await?;
+        let retried = self
+            .process_failed_range_review_findings_retries(limit)
+            .await?;
+        let recovered = self.recover_triaged_range_reports(limit).await?;
         let rows = sqlx::query(
             "SELECT source.report_id,source.task_id
              FROM task_review_coordination_source_current source
@@ -2036,7 +2305,7 @@ impl TaskCoordinationService {
                 }
             }
         }
-        Ok(created)
+        Ok(created + retried + recovered)
     }
 
     /// Resolves the exact producer Execution for a quality source Artifact into
@@ -2334,6 +2603,38 @@ impl TaskCoordinationService {
         user_id: &str,
         input: PlanDecisionInput,
     ) -> Result<PlanView> {
+        self.decide_plan(task_id, artifact_id, user_id, input, None)
+            .await
+    }
+
+    /// Exact Human resume path for a coordinator scope/authority replan. The
+    /// caller supplies the canonical answered decision only as a lookup key;
+    /// decide_plan reloads and validates the durable decision, replan, request,
+    /// plan Artifact, digest, authorization, Human, and option before writing.
+    async fn decide_plan_from_replan_human_decision(
+        &self,
+        task_id: &str,
+        artifact_id: &str,
+        user_id: &str,
+        input: PlanDecisionInput,
+        decision: &db::HumanDecisionRequest,
+    ) -> Result<PlanView> {
+        let proof = ReplanHumanDecisionProof {
+            decision_id: decision.id.clone(),
+            replan_id: decision.source_id.clone(),
+        };
+        self.decide_plan(task_id, artifact_id, user_id, input, Some(proof))
+            .await
+    }
+
+    async fn decide_plan(
+        &self,
+        task_id: &str,
+        artifact_id: &str,
+        user_id: &str,
+        input: PlanDecisionInput,
+        replan_human_decision: Option<ReplanHumanDecisionProof>,
+    ) -> Result<PlanView> {
         let source = CollaborationActorSource::Human(user_id.to_owned());
         let (task, _) = self
             .collaboration
@@ -2362,6 +2663,63 @@ impl TaskCoordinationService {
             return Err(coordination_error(
                 "coordination.plan_digest_mismatch",
                 "the plan digest does not match the inspected plan",
+            ));
+        }
+        let request =
+            TaskCoordinationRepo::get_task_coordination_request(&*self.db, &plan.request_id)
+                .await?
+                .ok_or_else(|| {
+                    ServiceError::not_found("task_coordination_request", plan.request_id.clone())
+                })?;
+        if let Some((replan_id, _)) = self.replan_context_for_request(&request)? {
+            let replan =
+                db::TaskCoordinatorReplanRepo::get_coordinator_replan(&*self.db, &replan_id)
+                    .await?
+                    .filter(|row| {
+                        row.task_id == task.id
+                            && row.plan_request_id.as_deref() == Some(request.id.as_str())
+                    })
+                    .ok_or_else(|| {
+                        ServiceError::not_found("coordinator replan", replan_id.clone())
+                    })?;
+            if replan.classification
+                == Some(db::CoordinatorReplanClassification::ScopeOrAuthorityChange)
+            {
+                let proof = replan_human_decision.as_ref().ok_or_else(|| {
+                    coordination_error(
+                        "coordination.replan_human_decision_required",
+                        "this replan changes scope or authority; answer its exact Human decision instead of the generic plan action",
+                    )
+                })?;
+                if proof.replan_id != replan_id {
+                    return Err(invalid_plan(
+                        "replan Human decision proof does not bind this exact replan",
+                    ));
+                }
+                let expected_option = if input.approve {
+                    "approve_replan"
+                } else {
+                    "reject"
+                };
+                self.validate_exact_replan_plan_decision(
+                    &task.id,
+                    &replan_id,
+                    &proof.decision_id,
+                    &request,
+                    artifact_id,
+                    &plan.plan_digest,
+                    user_id,
+                    expected_option,
+                )
+                .await?;
+            } else if replan_human_decision.is_some() {
+                return Err(invalid_plan(
+                    "replan Human decision proof requires a scope or authority change",
+                ));
+            }
+        } else if replan_human_decision.is_some() {
+            return Err(invalid_plan(
+                "replan Human decision proof has no exact plan-request context",
             ));
         }
         if plan.state == TaskCoordinationPlanState::Materialized {
@@ -2504,6 +2862,246 @@ impl TaskCoordinationService {
         user_id: &str,
         input: MaterializeInput,
     ) -> Result<MaterializeOutcome> {
+        self.materialize_inner(task_id, artifact_id, user_id, input, None, false)
+            .await
+    }
+
+    /// Explicit Human approval-and-execution of one exact plan. Unlike the
+    /// legacy materialize action, this may bind an already approved plan to a
+    /// current compatible authorization change without rewriting the plan
+    /// Artifact or its original authorization/request provenance.
+    pub async fn execute_plan(
+        &self,
+        task_id: &str,
+        artifact_id: &str,
+        user_id: &str,
+        input: MaterializeInput,
+    ) -> Result<MaterializeOutcome> {
+        if input.idempotency_key.trim().is_empty() || input.idempotency_key.len() > 256 {
+            return Err(invalid_plan("idempotency key must contain 1 to 256 bytes"));
+        }
+        let source = CollaborationActorSource::Human(user_id.to_owned());
+        let (task, _) = self
+            .collaboration
+            .authorize_mutation_source(task_id, &source)
+            .await?;
+        if TaskCoordinationRepo::has_current_project_plan_batch_coordination_authorization(
+            &*self.db, task_id,
+        )
+        .await?
+        {
+            return Err(coordination_error(
+                "coordination.batch_execution_not_permitted",
+                "this authorization belongs to a Project batch; continue from its Project batch controls",
+            ));
+        }
+        if TaskCoordinationRepo::get_task_coordination_materialization(&*self.db, artifact_id)
+            .await?
+            .is_some_and(|receipt| receipt.task_id == task.id)
+        {
+            // The durable receipt already exists. Replay it and retry only the
+            // launch intent, never WorkUnits, Decisions, or binding records.
+            return self
+                .materialize_inner(task_id, artifact_id, user_id, input, None, true)
+                .await;
+        }
+        let mut plan = TaskCoordinationRepo::get_task_coordination_plan(&*self.db, artifact_id)
+            .await?
+            .filter(|plan| plan.task_id == task.id)
+            .ok_or_else(|| {
+                ServiceError::not_found("task_coordination_plan", artifact_id.to_owned())
+            })?;
+        if plan.plan_digest != input.expected_plan_digest {
+            return Err(coordination_error(
+                "coordination.plan_digest_mismatch",
+                "the plan digest does not match the inspected plan",
+            ));
+        }
+        let coordination = self.require_coordination(&task.id).await?;
+        if coordination.authorization_version != input.expected_coordination_version {
+            return Err(coordination_error(
+                "coordination.version_conflict",
+                "Task coordination authorization changed",
+            ));
+        }
+        if coordination.revoked_at.is_some() || coordination.team_stale {
+            return Err(coordination_error(
+                "coordination.authorization_revoked",
+                "Task coordination authorization is revoked or stale",
+            ));
+        }
+        if coordination.mode == TaskCoordinationMode::Manual {
+            return Err(coordination_error(
+                "coordination.authorization_revoked",
+                "manual coordination cannot execute a plan",
+            ));
+        }
+        if task.version != input.expected_task_version {
+            return Err(db::DbError::TaskVersionConflict {
+                expected: input.expected_task_version,
+                actual: task.version,
+            }
+            .into());
+        }
+        if plan.version != input.expected_plan_version {
+            return Err(coordination_error(
+                "coordination.version_conflict",
+                "the plan version changed before execution",
+            ));
+        }
+        let request =
+            TaskCoordinationRepo::get_task_coordination_request(&*self.db, &plan.request_id)
+                .await?
+                .ok_or_else(|| {
+                    ServiceError::not_found("task_coordination_request", plan.request_id.clone())
+                })?;
+        if request.version != input.expected_request_version {
+            return Err(coordination_error(
+                "coordination.version_conflict",
+                "the coordination request version changed before execution",
+            ));
+        }
+        // Validate compatibility before recording approval. An incompatible
+        // plan must not become approved as a side effect of a rejected execute.
+        if plan.authorization_version != coordination.authorization_version {
+            self.plan_authorization_binding_for_execution(
+                &task,
+                &coordination,
+                &plan,
+                &request,
+                user_id,
+                &input.idempotency_key,
+            )
+            .await?;
+        }
+        let parsed = self.verified_plan_artifact(&plan).await?;
+        let team = self.current_team(&task.id).await?;
+        let team_digest = self.team_digest(&team)?;
+        self.validate_plan(
+            &task,
+            &coordination,
+            &self.envelope(&coordination)?,
+            &team,
+            &team_digest,
+            &request,
+            &parsed,
+            plan.authorization_version,
+            true,
+        )
+        .await?;
+        let dispatch = TaskLifecycleRepo::get_task_dispatch(&*self.db, &task.id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("task dispatch", task.id.clone()))?;
+        if dispatch.state == db::TaskDispatchState::Paused {
+            return Err(coordination_error(
+                "coordination.paused",
+                "resume the Task before executing its plan",
+            ));
+        }
+        let lifecycle = TaskLifecycleRepo::get_task_lifecycle(&*self.db, &task.id)
+            .await?
+            .ok_or_else(|| ServiceError::not_found("task lifecycle", task.id.clone()))?;
+        if dispatch.state == db::TaskDispatchState::Cancelled
+            || matches!(
+                lifecycle.state,
+                TaskLifecycleState::Cancelled
+                    | TaskLifecycleState::Done
+                    | TaskLifecycleState::Merging
+                    | TaskLifecycleState::ReadyToMerge
+            )
+        {
+            return Err(coordination_error(
+                "coordination.not_authorized",
+                "plan execution is unavailable in the current Task state",
+            ));
+        }
+        self.validate_replan_materialization_decision(
+            &request,
+            artifact_id,
+            &plan.plan_digest,
+            user_id,
+        )
+        .await?;
+        let plan_version_before_execute = plan.version;
+        let plan_was_proposed = plan.state == TaskCoordinationPlanState::Proposed;
+        if plan_was_proposed {
+            if plan_version_before_execute != input.expected_plan_version {
+                return Err(coordination_error(
+                    "coordination.version_conflict",
+                    "the plan version changed before execution",
+                ));
+            }
+            plan = self
+                .approve_plan(
+                    &task.id,
+                    artifact_id,
+                    user_id,
+                    PlanDecisionInput {
+                        expected_coordination_version: coordination.authorization_version,
+                        expected_plan_digest: plan.plan_digest.clone(),
+                        approve: true,
+                        rationale: Some(
+                            "Approved and executed through the Task coordination circuit"
+                                .to_owned(),
+                        ),
+                        idempotency_key: input.idempotency_key.clone(),
+                    },
+                )
+                .await?
+                .plan;
+        }
+        if plan.state != TaskCoordinationPlanState::Approved {
+            return Err(coordination_error(
+                "coordination.version_conflict",
+                "the plan is not open for explicit execution",
+            ));
+        }
+        if !plan_was_proposed && plan.version != input.expected_plan_version {
+            return Err(coordination_error(
+                "coordination.version_conflict",
+                "the plan version changed before execution",
+            ));
+        }
+        let request =
+            TaskCoordinationRepo::get_task_coordination_request(&*self.db, &plan.request_id)
+                .await?
+                .ok_or_else(|| {
+                    ServiceError::not_found("task_coordination_request", plan.request_id.clone())
+                })?;
+        if request.version != input.expected_request_version {
+            return Err(coordination_error(
+                "coordination.version_conflict",
+                "the coordination request version changed before execution",
+            ));
+        }
+        let binding = if plan.authorization_version == coordination.authorization_version {
+            None
+        } else {
+            Some(
+                self.plan_authorization_binding_for_execution(
+                    &task,
+                    &coordination,
+                    &plan,
+                    &request,
+                    user_id,
+                    &input.idempotency_key,
+                )
+                .await?,
+            )
+        };
+        self.materialize_inner(task_id, artifact_id, user_id, input, binding, true)
+            .await
+    }
+
+    async fn materialize_inner(
+        &self,
+        task_id: &str,
+        artifact_id: &str,
+        user_id: &str,
+        input: MaterializeInput,
+        authorization_binding: Option<db::PlanAuthorizationBindingInput>,
+        standalone_execution: bool,
+    ) -> Result<MaterializeOutcome> {
         if input.idempotency_key.trim().is_empty() {
             return Err(invalid_plan("idempotency key must not be empty"));
         }
@@ -2515,6 +3113,7 @@ impl TaskCoordinationService {
         if let Some(existing) =
             TaskCoordinationRepo::get_task_coordination_materialization(&*self.db, artifact_id)
                 .await?
+                .filter(|receipt| receipt.task_id == task.id)
         {
             if existing.plan_digest != input.expected_plan_digest {
                 return Err(coordination_error(
@@ -2576,8 +3175,22 @@ impl TaskCoordinationService {
             ));
         }
         let coordination = self.require_coordination(&task.id).await?;
+        let plan_authorization_version = authorization_binding
+            .as_ref()
+            .map(|binding| binding.plan_authorization_version)
+            .unwrap_or(coordination.authorization_version);
         if coordination.authorization_version != input.expected_coordination_version
-            || plan.authorization_version != input.expected_coordination_version
+            || plan.authorization_version != plan_authorization_version
+            || authorization_binding.as_ref().is_some_and(|binding| {
+                binding.plan_authorization_version == coordination.authorization_version
+                    || binding.authorization_version != coordination.authorization_version
+                    || binding.plan_artifact_id != plan.artifact_id
+                    || binding.plan_digest != plan.plan_digest
+                    || binding.plan_version != plan.version
+                    || binding.task_version != task.version
+                    || binding.team_digest != coordination.team_digest
+                    || binding.envelope_digest != coordination.envelope_digest
+            })
         {
             return Err(coordination_error(
                 "coordination.version_conflict",
@@ -2596,6 +3209,12 @@ impl TaskCoordinationService {
                 .ok_or_else(|| {
                     ServiceError::not_found("task_coordination_request", plan.request_id.clone())
                 })?;
+        if request.authorization_version != plan.authorization_version {
+            return Err(coordination_error(
+                "coordination.authorization_stale",
+                "the plan request no longer binds its original authorization",
+            ));
+        }
         let artifact = CollaborationRepo::get_artifact(&*self.db, artifact_id)
             .await?
             .filter(|artifact| artifact.task_id == task.id)
@@ -2625,6 +3244,7 @@ impl TaskCoordinationService {
             &current_team_digest,
             &request,
             &parsed,
+            plan_authorization_version,
             true,
         )
         .await?;
@@ -2680,7 +3300,10 @@ impl TaskCoordinationService {
             .ok_or_else(|| ServiceError::not_found("task lifecycle", task.id.clone()))?;
         if matches!(
             lifecycle.state,
-            TaskLifecycleState::Cancelled | TaskLifecycleState::Done | TaskLifecycleState::Merging
+            TaskLifecycleState::Cancelled
+                | TaskLifecycleState::Done
+                | TaskLifecycleState::Merging
+                | TaskLifecycleState::ReadyToMerge
         ) {
             return Err(coordination_error(
                 "coordination.not_authorized",
@@ -2716,19 +3339,20 @@ impl TaskCoordinationService {
             .iter()
             .map(|unit| unit.id.clone())
             .collect::<Vec<_>>();
-        let receipt_digest = sha256_hex(
-            canonical_json(&json!({
-                "task_id": task.id,
-                "request_id": request.id,
-                "plan_artifact_id": artifact_id,
-                "plan_digest": plan.plan_digest,
-                "authorization_version": coordination.authorization_version,
-                "task_version_before": task.version,
-                "work_unit_ids": work_unit_ids,
-                "created_by": user_id,
-            }))?
-            .as_bytes(),
-        );
+        let mut receipt = json!({
+            "task_id": task.id,
+            "request_id": request.id,
+            "plan_artifact_id": artifact_id,
+            "plan_digest": plan.plan_digest,
+            "authorization_version": coordination.authorization_version,
+            "task_version_before": task.version,
+            "work_unit_ids": work_unit_ids,
+            "created_by": user_id,
+        });
+        if let Some(binding) = authorization_binding.as_ref() {
+            receipt["authorization_binding_id"] = json!(binding.id);
+        }
+        let receipt_digest = sha256_hex(canonical_json(&receipt)?.as_bytes());
         let now = now_rfc3339();
         let correlation_id = new_uuid_v4();
         let mut events = Vec::with_capacity(work_units.len() + 1);
@@ -2787,6 +3411,8 @@ impl TaskCoordinationService {
                 expected_repository_set_digest: current_repository_set.digest.clone(),
                 repository_set_revision_change,
                 coordinator_replan_decision,
+                authorization_binding,
+                standalone_execution,
                 work_units,
                 receipt_digest,
                 created_by: user_id.to_owned(),
@@ -2856,6 +3482,162 @@ impl TaskCoordinationService {
             replayed: false,
             launch_intent_accepted,
             launch_blockers,
+        })
+    }
+
+    async fn plan_authorization_binding_for_execution(
+        &self,
+        task: &Task,
+        coordination: &TaskCoordination,
+        plan: &TaskCoordinationPlan,
+        request: &TaskCoordinationRequest,
+        user_id: &str,
+        idempotency_key: &str,
+    ) -> Result<db::PlanAuthorizationBindingInput> {
+        let parsed = self.verified_plan_artifact(plan).await?;
+        let coordinator_task_role_id =
+            coordination
+                .coordinator_task_role_id
+                .clone()
+                .ok_or_else(|| {
+                    coordination_error(
+                        "coordination.plan_authorization_incompatible",
+                        "the current authorization has no coordinator TaskRole",
+                    )
+                })?;
+        let coordinator_actor = coordination.coordinator_actor.clone().ok_or_else(|| {
+            coordination_error(
+                "coordination.plan_authorization_incompatible",
+                "the current authorization has no coordinator Actor",
+            )
+        })?;
+        if coordination.mode == TaskCoordinationMode::Manual
+            || request.mode == TaskCoordinationMode::Manual
+        {
+            return Err(coordination_error(
+                "coordination.plan_authorization_incompatible",
+                "plan reuse requires a non-manual preparation authorization",
+            ));
+        }
+        if parsed.task_version != task.version {
+            return Err(coordination_error(
+                "coordination.authorization_stale",
+                "the Task changed after the plan was prepared",
+            ));
+        }
+        if parsed.team_digest != coordination.team_digest {
+            return Err(coordination_error(
+                "coordination.plan_authorization_incompatible",
+                "the current authorization team differs from the plan team",
+            ));
+        }
+        if parsed.envelope_digest != coordination.envelope_digest {
+            return Err(coordination_error(
+                "coordination.plan_authorization_incompatible",
+                "the current authorization envelope differs from the plan envelope",
+            ));
+        }
+        let team = self.current_team(&task.id).await?;
+        if self.team_digest(&team)? != coordination.team_digest {
+            return Err(coordination_error(
+                "coordination.authorization_stale",
+                "the current Task team differs from the authorization team",
+            ));
+        }
+        let review_policy =
+            db::ReviewPolicyRepo::get_current_task_review_policy(&*self.db, &task.id).await?;
+        let review_policy_matches = match (
+            review_policy.as_ref(),
+            parsed.review_policy_digest.as_deref(),
+        ) {
+            (None, None) => true,
+            (Some(policy), Some(digest)) => policy.digest == digest,
+            _ => false,
+        };
+        if !review_policy_matches {
+            return Err(coordination_error(
+                "coordination.plan_authorization_incompatible",
+                "the current Task review policy differs from the plan review policy",
+            ));
+        }
+        let request_execution_id = request.execution_id.clone().ok_or_else(|| {
+            coordination_error(
+                "coordination.plan_authorization_incompatible",
+                "the plan request has no coordinator Execution to prove its original coordinator",
+            )
+        })?;
+        let proof: Option<(String, String, String, String)> = sqlx::query_as(
+            "SELECT execution.actor_kind, execution.actor_id,
+                    authority.task_role_id, authority.actor_kind
+             FROM execution
+             JOIN execution_task_role_authority authority
+               ON authority.execution_id = execution.id
+             WHERE execution.id = ? AND execution.task_id = ?
+               AND execution.status = 'completed'
+               AND execution.actor_kind = ? AND execution.actor_id = ?
+               AND authority.actor_kind = ? AND authority.actor_id = ?
+               AND authority.task_role_id = ?
+               AND EXISTS (
+                   SELECT 1 FROM json_each(authority.capabilities_json)
+                   WHERE json_each.value = 'orchestration'
+               )",
+        )
+        .bind(&request_execution_id)
+        .bind(&task.id)
+        .bind(coordinator_actor.kind().to_string())
+        .bind(coordinator_actor.id())
+        .bind(coordinator_actor.kind().to_string())
+        .bind(coordinator_actor.id())
+        .bind(&coordinator_task_role_id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        if proof.is_none() {
+            return Err(coordination_error(
+                "coordination.plan_authorization_incompatible",
+                "the plan request Execution does not prove the current coordinator identity",
+            ));
+        }
+        let request_digest = sha256_hex(
+            canonical_json(&json!({
+                "operation": "execute_plan",
+                "task_id": task.id,
+                "task_version": task.version,
+                "plan_artifact_id": plan.artifact_id,
+                "plan_digest": plan.plan_digest,
+                "plan_authorization_version": plan.authorization_version,
+                "plan_version": plan.version,
+                "request_id": request.id,
+                "request_version": request.version,
+                "request_authorization_version": request.authorization_version,
+                "authorization_version": coordination.authorization_version,
+                "team_digest": coordination.team_digest,
+                "envelope_digest": coordination.envelope_digest,
+                "coordinator_task_role_id": coordinator_task_role_id,
+                "coordinator_actor": coordinator_actor,
+                "request_execution_id": request_execution_id,
+                "bound_by": user_id,
+            }))?
+            .as_bytes(),
+        );
+        Ok(db::PlanAuthorizationBindingInput {
+            id: new_uuid_v4(),
+            task_id: task.id.clone(),
+            plan_artifact_id: plan.artifact_id.clone(),
+            plan_request_id: plan.request_id.clone(),
+            plan_digest: plan.plan_digest.clone(),
+            plan_authorization_version: plan.authorization_version,
+            plan_version: plan.version,
+            task_version: task.version,
+            authorization_version: coordination.authorization_version,
+            team_digest: coordination.team_digest.clone(),
+            envelope_digest: coordination.envelope_digest.clone(),
+            coordinator_task_role_id,
+            coordinator_actor,
+            request_execution_id,
+            bound_by: user_id.to_owned(),
+            idempotency_key: idempotency_key.to_owned(),
+            request_digest,
+            created_at: now_rfc3339(),
         })
     }
 
@@ -3075,6 +3857,7 @@ impl TaskCoordinationService {
             &current_team_digest,
             request,
             &parsed,
+            coordination.authorization_version,
             false,
         )
         .await?;
@@ -3763,16 +4546,45 @@ impl TaskCoordinationService {
                     .await?
                     .is_some_and(|policy| policy.policy.coordinator_may_request)
                     && action_is_allowed("request_range_review");
-            if context.get("kind").and_then(Value::as_str) == Some("commit_range") {
-                let policy = db::ReviewPolicyRepo::get_current_task_review_policy(
-                    &*self.db,
-                    &request.task_id,
-                )
-                .await?;
-                let range_request_enabled = policy
-                    .as_ref()
-                    .is_some_and(|policy| policy.policy.coordinator_may_request)
-                    && action_is_allowed("request_range_review");
+            // The persisted ledger is the authority for the report subject. The
+            // runtime context nests the exact report context under
+            // `review_findings`, so a root-level `kind` check would silently send
+            // a range report through the result-review schema.
+            let range_report: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM review_range_report
+                 WHERE report_artifact_id=? AND task_id=?)",
+            )
+            .bind(report_id)
+            .bind(&request.task_id)
+            .fetch_one(self.db.pool())
+            .await?;
+            let exact_range_context = if range_report {
+                let exact = context
+                    .get("review_findings")
+                    .filter(|value| {
+                        value.get("kind").and_then(Value::as_str) == Some("commit_range")
+                    })
+                    .or_else(|| {
+                        (context.get("kind").and_then(Value::as_str) == Some("commit_range"))
+                            .then_some(context)
+                    })
+                    .ok_or_else(|| {
+                        invalid_plan(
+                            "range ReviewFindings context is missing its exact commit-range subject",
+                        )
+                    })?;
+                if exact.get("report_artifact_id").and_then(Value::as_str) != Some(report_id)
+                    || exact.get("report_digest").and_then(Value::as_str) != Some(report_digest)
+                {
+                    return Err(invalid_plan(
+                        "range ReviewFindings context does not match its exact report",
+                    ));
+                }
+                Some(exact)
+            } else {
+                None
+            };
+            if let Some(exact_range_context) = exact_range_context {
                 let output_kinds = match (range_request_enabled, propose_replan_enabled) {
                     (true, true) => "request_range_review and propose_replan",
                     (true, false) => "request_range_review",
@@ -3786,7 +4598,7 @@ Return exactly one JSON object matching:
 Every P0/P1 finding in context needs exactly one correct, recheck, or human disposition. P2/P3 may also use defer. Omit P2/P3 entries you do not need to triage. A correct decision requires bounded actionable instructions; Forge groups corrections by the WorkUnit author of the attributed lines and starts them from the current integrated HEAD. Recheck asks Forge to schedule the same range again. Human identifies the concrete decision needed. Do not include micro_fix.
 The outputs array may contain up to 4 entries and may use {output_kinds}; request_range_review uses only an exact writable repo_id and a 1..1024 byte reason, with no commit or reviewer. {outputs_gate}
 Exact report: {report_id} ({report_digest})
-Range, finding locations, attribution and current repo coverage: {context}"#,
+Exact range context (nested at `review_findings`): {context}"#,
                     request_id = serde_json::to_string(&request.id).unwrap(),
                     task_id = serde_json::to_string(&request.task_id).unwrap(),
                     authorization_version = request.authorization_version,
@@ -3798,7 +4610,8 @@ Range, finding locations, attribution and current repo coverage: {context}"#,
                     } else {
                         "Keep outputs empty because no output is preauthorized by this TaskRole and review policy."
                     },
-                    context = serde_json::to_string(context).unwrap_or_else(|_| "{}".to_owned()),
+                    context = serde_json::to_string(exact_range_context)
+                        .unwrap_or_else(|_| "{}".to_owned()),
                 ));
             }
             let micro_fix_instruction = if micro_fix_enabled {
@@ -3884,7 +4697,7 @@ Task context: {context}"#,
                     serde_json::to_string(&policy.digest).unwrap_or_default()
                 ),
                 format!(
-                    "Task review policy {} ({:?}, coverage_required={}). Forge schedules reviews over exact integrated commit ranges per repository; WorkUnits are not reviewed one by one. Do not create repository `formal_review` WorkUnits or `review_subject_key` entries for integrated work. In R2, add `review_checkpoints` after integrated WorkUnits that other WorkUnits depend on. Each checkpoint has a unique slug key, 1–32 `after_work_unit_keys`, optional writable `repository_ids` (empty means all repositories those WorkUnits write), and a 1–1024 byte reason. Include `review_policy_digest` exactly as the current policy digest. A result review remains valid only for a non-repository deliverable. Coverage and merge readiness remain Rust/SQLite decisions.",
+                    "Task review policy {} ({:?}, coverage_required={}). Forge schedules reviews over exact integrated commit ranges per repository; WorkUnits are not reviewed one by one. Do not create repository `formal_review` WorkUnits or `review_subject_key` entries for integrated work. Review risk controls checkpoint timing, not the range-review mechanism. In R2, add `review_checkpoints` after integrated WorkUnits that other WorkUnits depend on. If the objective or its authoritative packet declares critical risk (for example identity, authorization or security boundaries), also plan intermediate checkpoints under an R1 default; an R1 policy permits additional checkpoints. Never treat a generic R1 default as permission to defer all critical-work review to the end. Each checkpoint has a unique slug key, 1–32 `after_work_unit_keys`, optional writable `repository_ids` (empty means all repositories those WorkUnits write), and a 1–1024 byte reason. Include `review_policy_digest` exactly as the current policy digest. A result review remains valid only for a non-repository deliverable. Coverage and merge readiness remain Rust/SQLite decisions.",
                     policy.digest,
                     policy.policy.risk_class,
                     policy.policy.coverage_required
@@ -5248,9 +6061,191 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         }))
     }
 
+    async fn range_review_configuration_blocker(
+        &self,
+        task: &Task,
+        team: &[TeamRoleView],
+    ) -> Result<Option<CoordinationBlocker>> {
+        if task.repo_id.is_none() {
+            return Ok(None);
+        }
+        let Some(policy) =
+            db::ReviewPolicyRepo::get_current_task_review_policy(&*self.db, &task.id).await?
+        else {
+            return Ok(None);
+        };
+        if !policy.policy.coverage_required {
+            return Ok(None);
+        }
+        let scheduler = crate::review_range::ReviewScheduler::new(
+            Arc::clone(&self.db),
+            self.workspace_root.clone(),
+        );
+        if scheduler
+            .reviewer_configuration_available(&task.id, &policy.policy)
+            .await?
+        {
+            return Ok(None);
+        }
+        Ok(Some(CoordinationBlocker {
+            code: "review.checkpoint.reviewer_unavailable".to_owned(),
+            message: format!(
+                "configure Task reviewer role '{}' with formal_review capability and one eligible member before requesting a coordination plan",
+                policy.policy.reviewer_role
+            ),
+            task_role_id: team
+                .iter()
+                .find(|role| role.role == policy.policy.reviewer_role)
+                .map(|role| role.id.clone()),
+            actor_ref: None,
+        }))
+    }
+
+    /// Project the latest failed wake only while no later durable Task fact
+    /// shows real recovery. A later completed wake with no action is not
+    /// progress: it must not erase the failure it failed to address.
+    async fn unresolved_orchestrator_failure(
+        &self,
+        task: &Task,
+        coordination: &TaskCoordination,
+    ) -> Result<Option<CoordinationBlocker>> {
+        // A reauthorization to a different coordinator makes an old
+        // coordinator's failure historical rather than current.
+        let coordinator_kind = coordination
+            .coordinator_actor
+            .as_ref()
+            .map(|coordinator| coordinator.kind().to_string());
+        let coordinator_actor_id = coordination
+            .coordinator_actor
+            .as_ref()
+            .map(|coordinator| coordinator.id().to_owned());
+        let row = sqlx::query(
+            "SELECT id, task_role_id, actor_kind, actor_id, updated_at, last_error
+             FROM orchestrator_wake
+             WHERE task_id = ? AND state = 'failed'
+               AND last_error IS NOT NULL AND length(trim(last_error)) > 0
+               AND (? IS NULL OR (actor_kind = ? AND actor_id = ?))
+             ORDER BY updated_at DESC, event_sequence DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(&task.id)
+        .bind(coordinator_kind.as_deref())
+        .bind(coordinator_kind.as_deref())
+        .bind(coordinator_actor_id.as_deref())
+        .fetch_optional(self.db.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let wake_id: String = row.try_get("id")?;
+        let task_role_id: String = row.try_get("task_role_id")?;
+        let actor_kind: String = row.try_get("actor_kind")?;
+        let actor_id: String = row.try_get("actor_id")?;
+        let failed_at: String = row.try_get("updated_at")?;
+        let last_error: String = row.try_get("last_error")?;
+
+        let progressed: bool = sqlx::query_scalar(
+            "SELECT (
+                EXISTS(SELECT 1 FROM work_unit WHERE task_id = ? AND updated_at > ?)
+                OR EXISTS(SELECT 1 FROM task_coordination_plan WHERE task_id = ? AND created_at > ?)
+                OR EXISTS(SELECT 1 FROM task_coordination_materialization WHERE task_id = ? AND created_at > ?)
+                OR EXISTS(
+                    SELECT 1 FROM task_coordination_request
+                    WHERE task_id = ? AND updated_at > ?
+                      AND state IN ('plan_ready', 'awaiting_approval', 'materialized', 'triaged')
+                )
+                OR EXISTS(SELECT 1 FROM work_unit_integration WHERE task_id = ? AND updated_at > ?)
+                OR EXISTS(
+                    SELECT 1 FROM orchestrator_action action
+                    JOIN orchestrator_wake_execution attempt
+                      ON attempt.execution_id = action.execution_id
+                    JOIN orchestrator_wake wake ON wake.id = attempt.wake_id
+                    WHERE wake.task_id = ? AND action.created_at > ?
+                      AND action.action_type <> 'message' AND action.state = 'completed'
+                )
+             )",
+        )
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .bind(&task.id)
+        .bind(&failed_at)
+        .fetch_one(self.db.pool())
+        .await?;
+        if progressed {
+            return Ok(None);
+        }
+
+        let actor_ref = match actor_kind.as_str() {
+            "agent" => Some(ActorRef::Agent(actor_id)),
+            "human" => Some(ActorRef::Human(actor_id)),
+            _ => None,
+        };
+        let error = last_error.chars().take(600).collect::<String>();
+        Ok(Some(CoordinationBlocker {
+            code: "coordination.orchestrator_failure".to_owned(),
+            message: format!(
+                "Coordinator wake {wake_id} failed at {failed_at}: {error}. No later durable Task progress has resolved this failure; inspect the coordinator Execution and retry after correcting the cause."
+            ),
+            task_role_id: Some(task_role_id),
+            actor_ref,
+        }))
+    }
+
+    /// Report exact WorkUnit integration state without creating authority or
+    /// inferring a worker from the dispatch intent.
+    async fn pending_integration_blockers(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<CoordinationBlocker>> {
+        let units = WorkUnitRepo::list_by_task(&*self.db, task_id).await?;
+        let mut blockers = Vec::new();
+        for unit in units {
+            if unit.status != WorkUnitStatus::Completed || !unit.requires_integration {
+                continue;
+            }
+            let integrations = WorkUnitRepo::list_integrations(&*self.db, &unit.id).await?;
+            let auto_failure = sqlx::query(
+                "SELECT state, failure_code, failure_message,
+                        COALESCE(finished_at, updated_at) AS failed_at
+                 FROM work_unit_auto_integration_receipt
+                 WHERE task_id = ? AND work_unit_id = ?
+                   AND state IN ('conflict', 'failed')
+                 ORDER BY COALESCE(finished_at, updated_at) DESC, created_at DESC, id DESC
+                 LIMIT 1",
+            )
+            .bind(task_id)
+            .bind(&unit.id)
+            .fetch_optional(self.db.pool())
+            .await?
+            .map(|row| -> std::result::Result<_, sqlx::Error> {
+                Ok(AutoIntegrationFailure {
+                    state: row.try_get("state")?,
+                    failure_code: row.try_get("failure_code")?,
+                    failure_message: row.try_get("failure_message")?,
+                    failed_at: row.try_get("failed_at")?,
+                })
+            })
+            .transpose()?;
+            if let Some(blocker) =
+                integration_blocker_for(&unit, &integrations, auto_failure.as_ref())
+            {
+                blockers.push(blocker);
+            }
+        }
+        Ok(blockers)
+    }
+
     async fn coordination_blockers(
         &self,
-        _task: &Task,
+        task: &Task,
         coordination: &TaskCoordination,
         team: &[TeamRoleView],
         coordinator: Option<&CoordinatorView>,
@@ -5267,6 +6262,9 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         }
         if coordination.mode == TaskCoordinationMode::Manual {
             return Ok(blockers);
+        }
+        if let Some(blocker) = self.range_review_configuration_blocker(task, team).await? {
+            blockers.push(blocker);
         }
         if coordination.coordinator_task_role_id.is_none()
             || coordination.coordinator_actor.is_none()
@@ -5351,6 +6349,7 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         current_team_digest: &str,
         request: &TaskCoordinationRequest,
         plan: &WorkUnitPlan,
+        plan_authorization_version: i64,
         materializing: bool,
     ) -> Result<()> {
         let proposed_repository_set = self
@@ -5389,7 +6388,7 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         validate_review_plan_checkpoints(plan, review_policy.as_ref(), &writable_repository_ids)?;
         if plan.task_id != task.id
             || plan.request_id != request.id
-            || plan.authorization_version != coordination.authorization_version
+            || plan.authorization_version != plan_authorization_version
             || plan.team_digest != *current_team_digest
             || plan.envelope_digest != coordination.envelope_digest
             || plan.objective_digest != request.objective_digest
@@ -5666,6 +6665,29 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
             });
         }
         Ok(result)
+    }
+
+    async fn verified_plan_artifact(&self, plan: &TaskCoordinationPlan) -> Result<WorkUnitPlan> {
+        let artifact = CollaborationRepo::get_artifact(&*self.db, &plan.artifact_id)
+            .await?
+            .filter(|artifact| {
+                artifact.task_id == plan.task_id && artifact.kind == ArtifactKind::WorkUnitPlan
+            })
+            .ok_or_else(|| ServiceError::not_found("artifact", plan.artifact_id.clone()))?;
+        let content = artifact
+            .content
+            .as_deref()
+            .ok_or_else(|| invalid_plan("plan Artifact is not inline JSON"))?;
+        if content.len() > MAX_PLAN_BYTES
+            || artifact.digest.as_deref() != Some(plan.plan_digest.as_str())
+            || sha256_hex(content.as_bytes()) != plan.plan_digest
+        {
+            return Err(coordination_error(
+                "coordination.plan_digest_mismatch",
+                "the persisted plan Artifact no longer matches the inspected digest",
+            ));
+        }
+        self.parse_plan(content)
     }
 
     async fn plan_view(&self, plan: TaskCoordinationPlan) -> Result<PlanView> {
@@ -6255,5 +7277,173 @@ mod tests {
             deterministic_quality_handoff_id("request-1").expect("id"),
             deterministic_quality_handoff_id("request-1").expect("id")
         );
+    }
+
+    fn integration_test_unit(status: WorkUnitStatus, requires_integration: bool) -> WorkUnit {
+        WorkUnit {
+            id: "unit-integration".to_owned(),
+            task_id: "task-1".to_owned(),
+            parent_work_unit_id: None,
+            title: "Deliver repository change".to_owned(),
+            scope: "exact scope".to_owned(),
+            execution_instructions: None,
+            status,
+            role: "implementer".to_owned(),
+            assigned_actor: Some(ActorRef::Agent("agent-1".to_owned())),
+            requires_integration,
+            provenance: None,
+            review_approval_gate_id: None,
+            review_approval_line_id: None,
+            created_by: ActorRef::Human("user-1".to_owned()),
+            version: 1,
+            created_at: "2026-12-03T21:00:00Z".to_owned(),
+            updated_at: "2026-12-03T21:00:00Z".to_owned(),
+        }
+    }
+
+    fn integration_test_attempt(outcome: WorkUnitIntegrationOutcome) -> WorkUnitIntegration {
+        WorkUnitIntegration {
+            id: format!("integration-{outcome}"),
+            task_id: "task-1".to_owned(),
+            work_unit_id: "unit-integration".to_owned(),
+            execution_id: "execution-1".to_owned(),
+            source_workspace_id: "workspace-source".to_owned(),
+            source_branch: "forge/work-unit/unit-integration".to_owned(),
+            source_sha: "a".repeat(40),
+            target_workspace_id: "workspace-target".to_owned(),
+            target_branch: "task/task-1".to_owned(),
+            target_before_sha: "b".repeat(40),
+            target_after_sha: (outcome == WorkUnitIntegrationOutcome::Success)
+                .then(|| "c".repeat(40)),
+            operation_idempotency_key: format!("integrate-{outcome}"),
+            outcome,
+            conflict_metadata_json: None,
+            version: 1,
+            started_at: "2026-12-03T21:00:00Z".to_owned(),
+            finished_at: None,
+            created_at: "2026-12-03T21:00:00Z".to_owned(),
+            updated_at: "2026-12-03T21:00:00Z".to_owned(),
+        }
+    }
+
+    fn auto_integration_failure(
+        state: &str,
+        failure_code: &str,
+        failure_message: &str,
+        failed_at: &str,
+    ) -> AutoIntegrationFailure {
+        AutoIntegrationFailure {
+            state: state.to_owned(),
+            failure_code: Some(failure_code.to_owned()),
+            failure_message: Some(failure_message.to_owned()),
+            failed_at: failed_at.to_owned(),
+        }
+    }
+
+    #[test]
+    fn integration_blockers_distinguish_waiting_running_failure_and_success() {
+        let completed = integration_test_unit(WorkUnitStatus::Completed, true);
+        let pending = integration_blocker_for(&completed, &[], None).expect("pending");
+        assert_eq!(pending.code, "integration.pending");
+        assert!(pending.message.contains("first integration attempt"));
+
+        let running = integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(
+                WorkUnitIntegrationOutcome::Running,
+            )],
+            None,
+        )
+        .expect("running");
+        assert_eq!(running.code, "integration.running");
+
+        let conflict = integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(
+                WorkUnitIntegrationOutcome::Conflict,
+            )],
+            None,
+        )
+        .expect("conflict");
+        assert_eq!(conflict.code, "integration.conflict");
+        assert!(conflict.message.contains("conflicted"));
+
+        let failed = integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(WorkUnitIntegrationOutcome::Failed)],
+            None,
+        )
+        .expect("failed");
+        assert_eq!(failed.code, "integration.failed");
+
+        let rejected = integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(
+                WorkUnitIntegrationOutcome::Rejected,
+            )],
+            None,
+        )
+        .expect("rejected");
+        assert_eq!(rejected.code, "integration.rejected");
+
+        let pre_admission_failure = auto_integration_failure(
+            "failed",
+            "automatic_integration_failed",
+            "exact pre-admission failure",
+            "2026-12-03T21:30:00Z",
+        );
+        let from_receipt = integration_blocker_for(&completed, &[], Some(&pre_admission_failure))
+            .expect("terminal receipt failure");
+        assert_eq!(from_receipt.code, "integration.failed");
+        assert!(from_receipt
+            .message
+            .contains("automatic_integration_failed"));
+        assert!(from_receipt.message.contains("exact pre-admission failure"));
+        assert!(from_receipt
+            .message
+            .contains("automatic integration receipt"));
+
+        let mut conflict_receipt = pre_admission_failure.clone();
+        conflict_receipt.state = "conflict".to_owned();
+        let conflict_from_receipt =
+            integration_blocker_for(&completed, &[], Some(&conflict_receipt))
+                .expect("terminal receipt conflict");
+        assert_eq!(conflict_from_receipt.code, "integration.conflict");
+
+        let newer_manual = WorkUnitIntegration {
+            updated_at: "2026-12-03T21:31:00Z".to_owned(),
+            ..integration_test_attempt(WorkUnitIntegrationOutcome::Running)
+        };
+        let manual_running =
+            integration_blocker_for(&completed, &[newer_manual], Some(&pre_admission_failure))
+                .expect("newer manual attempt");
+        assert_eq!(manual_running.code, "integration.running");
+
+        assert!(integration_blocker_for(
+            &completed,
+            &[integration_test_attempt(
+                WorkUnitIntegrationOutcome::Success
+            )],
+            Some(&pre_admission_failure),
+        )
+        .is_none());
+        assert!(integration_blocker_for(
+            &integration_test_unit(WorkUnitStatus::Open, true),
+            &[],
+            Some(&pre_admission_failure),
+        )
+        .is_none());
+        assert!(integration_blocker_for(
+            &integration_test_unit(WorkUnitStatus::Completed, false),
+            &[],
+            Some(&pre_admission_failure),
+        )
+        .is_none());
+        assert!(integration_blocker_for(
+            &integration_test_unit(WorkUnitStatus::Cancelled, true),
+            &[],
+            Some(&pre_admission_failure),
+        )
+        .is_none());
     }
 }

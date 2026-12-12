@@ -73,7 +73,7 @@ changes after the request was queued, the request fails with
 `validation.subject_changed` instead of validating a different subject. A
 restart recovers requests left `running`.
 
-A coordinator may request only a check key and definition digest pinned by the current Task authorization; it cannot supply a command, path, or timeout. Failed, error, or stale runs, and regression or inconclusive baseline comparisons, can create a source-bound validation_findings request. The coordinator can request a correction, recheck the same pinned subject, or raise a Human decision. These paths use the same durable budget and replay rules as other coordination requests. Structured Human decisions bind the exact source and evidence, require the expected version to answer, and resume only the matching authorized request.
+A coordinator may request only a check key and definition digest pinned by the current Task authorization; it cannot supply a command, path, or timeout. Failed, error, or stale runs, and regression or inconclusive baseline comparisons, can create a source-bound validation_findings request. The coordinator can request a correction, recheck the same pinned subject, or raise a Human decision. These paths use the same durable budget and replay rules as other coordination requests. Structured Human decisions bind the exact source and evidence, require the expected version to answer, and resume only the matching authorized request. After **Keep them open**, the continuation applies already-correct findings while keeping Human-routed findings unresolved; open P0/P1 findings still block coverage. The saved decision requires no new plan or approval. A queued continuation is distinct from a running coordinator Execution. Overview keeps the current decision and continuation ahead of plan history, while exceptional setup and intervention controls remain in the advanced path.
 
 With `baseline=true` the runner also runs the same command in a runner-owned,
 disposable, detached git worktree at the exact base commit (no Workspace row,
@@ -94,6 +94,103 @@ schema fails closed.
 
 Passing validation does not imply review passed. Validation may run without a
 review and review may be required even when no validation command exists.
+
+## Mixed findings and retained Human decisions
+
+A commit-range triage applies each finding's disposition independently. Findings
+marked `correct` can create their exact scoped correction WorkUnits under the
+current Task authorization while other findings await Human input. A
+Human-routed finding never authorizes a correction, external action or broader
+repository access by itself. Existing dependencies and review barriers still
+apply to the correction's execution and integration.
+
+`keep_open` retains an unresolved finding. It is not a waiver, a passing review,
+an evidence substitute or an external-action grant. Forge can retain an exact
+applicable prior answer for unchanged findings in later reports, recording
+provenance to the original Human decision instead of fabricating another Human
+answer. Current scope and authority must still match. Changed findings or
+inapplicable authority require a new decision; unrelated authorized corrections
+can continue meanwhile. Required P0/P1 resolution and Gate checks remain intact.
+
+Recovery of already-triaged mixed reports uses the original exact report,
+coordinator disposition and current authorization. It creates only missing
+corrections with an idempotent receipt. Human answers received after local
+corrections have started reuse existing work and cannot duplicate it or bypass
+normal rework limits. An explicit later Human `correct` answer takes precedence
+over a prior hold for its exact bound findings. Historical scope is read from
+the original frozen source or resume brief; missing proof is never filled from
+current settings. Hold reuse, appended correction batches and closure of a
+redundant question revalidate their exact authority inside the write
+transaction. A redundant open question may be explicitly closed with
+retained decision provenance; neither its history nor the original answer is
+deleted or rewritten.
+
+An explicit Human `correct` answer may append corrections for its exact unresolved
+findings after another correction advances the integrated HEAD. The original
+report and decision stay immutable; V195 checks current authority, frozen scope,
+repository-set and policy pins, the answering Human, finding identity, absence of
+a newer answer, and the round budget in the same write transaction. Each new
+correction link must start at the current integrated HEAD. Automatic recovery of
+persisted coordinator triage still requires its original report HEAD to be current;
+it cannot borrow the more permissive Human source check.
+
+V197 preserves every existing range rework round, correction batch, dependent
+foreign key, trigger, view and index while widening only their persisted round
+storage to the same 1..1000 range as `task_autonomy_limits`. It does not raise,
+reset or refund a budget; the current per-Task `max_rework_rounds` still
+authorizes each correction, and replay never consumes another round.
+
+A transactional correction-batch guard rejection is recorded as
+`review.correction_batch_rejected`. This terminal failure fails the request and
+wake before acknowledging the completion event, so unrelated completed work can
+continue. Locking, I/O and unknown database errors remain retryable; pause remains
+a deferral. No failure creates correction evidence or refunds a preparation turn.
+
+Overview presents the actual local work and any current Human question as
+separate facts. A historical aggregate `human` disposition alone does not mean
+that a person has another unanswered question, or that no correction exists.
+
+This continuation preserves INV-016 (WorkUnit scope), INV-018 (independent
+Review), INV-029 (durable review feedback), INV-030 (core-enforced authority)
+and INV-038 (visibility grants no mutation authority). It does not advance
+TaskLifecycle or release a review barrier through a retained Human answer.
+
+## Reading findings and answering a Human question
+
+ReviewReport Artifacts and the immutable finding ledger are the source of truth.
+The Task's Review section presents finding severity, evidence, requirement and
+file/line locations; a review-finding Human question presents the same detail
+beside its choices. Carried-forward findings keep their original report and
+finding identities even when a later report asks for a decision. A PR comment
+or Task conversation can summarize and link to that evidence, but is not a
+replacement for the exact report or a recorded Human answer.
+
+Successive reports may retain the same unresolved Human findings. When a newer
+applicable question replaces an equivalent unanswered question, Forge records
+explicit supersession provenance and moves the earlier question to history.
+Equivalence requires matching finding identities/digests, options and current
+frozen authority/scope; titles or creation times alone are not proof. Existing
+corrections for technical findings remain linked and intact. Different or only
+partially overlapping questions remain distinct. New range questions pin the
+Human finding digests in their internal resume binding; historical questions
+without those optional pins still use their immutable finding ledger evidence.
+Supersession never fabricates
+an answer, resolves a finding, waives review, changes a budget or starts a model
+turn; final checks and the state change happen atomically.
+
+A newer exact question may already be answered when reconciliation runs (V202).
+Its bound continuation is checked without copying that answer to the older
+question. An older Task version alone does not keep a stale question actionable;
+the replacement must pin the current Task and all findings, options, repository,
+policy, team, envelope and authorization checks still apply.
+
+A range Human answer appends only corrections not already linked, pending under
+another report, or resolved. Existing correction owners remain intact. The saved
+Human note is included in new correction scope without expanding authorization.
+An exact completed Human continuation that failed with
+`review_correction_owner_active` can use saved-effect recovery (V203) from the
+Task decision panel. Recovery is an explicit Human action, preserves the failed
+output and answer, and does not start another model turn.
 
 ## Review
 
@@ -123,12 +220,37 @@ negative report.
 
 ## Commit-range review and coverage
 
-An optional, versioned Task review policy adds a repository-level review
-cursor. A Project may store a default policy; Forge copies that value when it
-creates a Task, so later Project changes do not change existing Tasks. The
-Task policy is the authority for its coverage requirement, trigger mode,
-reviewer role, quorum and checkpoint limit. No policy preserves the existing
-review behavior. R0 does not require coverage; R1 and R2 do.
+New repository Tasks use commit-range review automatically. If the Project has
+no configured review policy, Task creation derives a standard policy: R1,
+automatic triggers, required coverage, one reviewer, and size thresholds of
+800 changed lines or 25 files. The policy is pinned to the new Task without
+changing Project configuration. An explicit Project policy takes precedence;
+clearing it returns future repository Tasks to the standard fallback. Repo-less
+Tasks do not derive a fallback, but still copy any explicit Project policy.
+Existing Tasks are never retrofitted.
+
+The `project_default` Task source denotes the effective Project default,
+including the standard fallback. Fallback creation records a system domain
+event with `policy_origin: forge_default`; it does not claim that a Human set
+Project policy. Historical ownerless Projects retain their previous behavior:
+automatic fallback requires a canonical owner and exact owner membership.
+
+The Task policy is the authority for its coverage requirement, trigger mode,
+reviewer role, quorum and checkpoint limit. Saved team defaults select a unique
+formal reviewer role, preferring `reviewer` and otherwise the first canonical
+formal-review role when several exist. This selection runs for each new Task
+using the fallback; later team changes never rewrite existing Task policies.
+Without a saved formal reviewer role, the required role is `reviewer`.
+Coordination preflight reports a missing capability or unavailable/ambiguous
+reviewer assignment before starting the coordinator. It does not manufacture
+membership or drop required coverage. Checkpoint admission still revalidates
+independence against the actual contributors.
+
+R0 does not require coverage; R1 and R2 do. Risk controls review timing, not
+whether repository changes are represented as commit ranges. Critical packet
+work calls for intermediate checkpoints as well as final coverage. Historical
+Tasks without a policy retain result review until an owner/admin explicitly
+sets a Task policy.
 
 The first successful Task integration pins the repository review base from its
 `target_before_sha`. A checkpoint freezes a range from that base or the covered
@@ -149,6 +271,34 @@ repository is covered when valid reviewed ranges connect its pinned base to its
 current integrated candidate and no P0/P1 finding remains open. History
 rewrites, unknown bases and unrecorded commits fail closed. ValidationRun
 evidence stays separate and does not substitute for review coverage.
+
+An active plan checkpoint is also a deterministic launch barrier for dependent
+work. Once every WorkUnit named by the checkpoint that actually writes the
+checkpoint repository is completed and integrated there, a WorkUnit that
+transitively depends on any named boundary WorkUnit cannot be admitted until the
+current review baseline reaches the repository's latest integrated head through
+current pass ranges and the exact boundary head is inside that durable
+integration path. The reviewed checkpoint must belong to the current Task review
+policy revision and the reviewed range to the current repository-set revision.
+The latest checkpoint attempt must be reviewed with a `pass`; a missing review, a
+newer queued or active attempt, a `request_changes` report, a stale head, an
+unreviewed later integration, an old-policy pass, or an open P0/P1 finding blocks
+admission. A first request_changes review followed by a full corrected range pass
+from the original baseline releases the barrier; a partial delta pass after an
+unreviewed baseline does not. The barrier never applies to a WorkUnit that is
+itself a member of that checkpoint, so multi-unit checkpoints such as a combined
+secrets packet or final coverage can produce their own members. A checkpoint is
+scoped to the repositories each named WorkUnit actually writes; it never invents
+a write in another repository. Formal review WorkUnits are exempt so they can
+create the pass that releases other work. Superseded checkpoints and incomplete
+boundaries do not block anything, and independent WorkUnits remain runnable.
+Explicit plan checkpoints are scheduled under the current policy for R1 as well
+as R2; risk class controls review defaults, not whether an explicitly declared
+critical boundary is honored. The same relation is enforced by database
+admission and provider-start guards, not only by preflight or UI state. Preflight
+reports `awaiting_review_checkpoint` with the exact plan key and repository. The
+barrier does not create a review, change a verdict, merge, push, or waive a
+finding.
 
 Range reports use `structured_findings` and `resolutions`; both can be empty,
 and the legacy string `findings` must be empty for this report kind. Finding
@@ -229,3 +379,63 @@ line, Human contributor checks, and Agent role-session isolation.
 ## Related delivery concepts
 
 See the [coordinator orchestration contract](orchestration.md), [Gate policy](gates.md), and [PR feedback loop](pr-feedback-loop.md).
+
+## Autonomous correction continuation
+
+A commit-range ReviewFindings turn uses schema 3 with one disposition per
+required finding. Prompt selection and completion resolve the same persisted
+report subject; the runtime supplies its exact context under `review_findings`.
+The accepted triage creates Artifact-bound corrections with exact finding links,
+repository scope, and eligible contributor allocation. Generic coordinator
+WorkUnit creation cannot substitute for that operation while triage is pending.
+
+A running `prepare_and_execute` Task prepares those allocated corrections and
+integrates their completed results through exact current-authority admission.
+The integration receipt binds an immutable range-correction source. Replay
+preserves the same result and operation. The scheduler reviews the corrected
+integrated head from the required review baseline. A passing report must also
+explicitly resolve earlier P0/P1 findings before checkpoint consumers run.
+
+Corrections for one Task repository also share a durable ownership fence. While
+an earlier correction is open, or completed without a terminal integration
+receipt, later preparation, Execution admission, and provider Start are deferred
+for that repository only; unrelated repositories and WorkUnits remain eligible.
+A correction Workspace prepared before a later integration advances the head is
+fenced as stale rather than rebased or destroyed. Successful or unchanged
+integration releases ownership, so a genuinely newer failing review can request
+the next correction; automatic triage from an older reviewed head does not
+reapply stale work. Across reports, an overlapping correct finding is deferred
+through its exact persisted triage row. That preserves the report, digest,
+instructions, and finding binding without creating a duplicate correction,
+spending another rework round, or starting another provider turn. The existing
+explicit integration/recovery route remains available for a terminal conflict.
+
+One narrowly bounded recovery applies to the historical schema-2 prompt supplied
+for a schema-3 range turn. A new request retains the same current authorization,
+report, digest, and reviewer producer; the failed request and its response remain
+historical evidence. Its retry ledger allows one repair per source, uses the
+normal turn budget, and excludes stale, paused, revoked, superseded, already
+triaged, and Project batch sources. It never interprets the rejected aggregate
+response as finding-level decisions.
+
+Answered decisions are collapsed as history in Overview. Once their continuation
+is recorded, current WorkUnit readiness supplies the active-work banner; a saved
+answer alone never implies that an Agent has started.
+
+## Coordinator quota recovery
+
+A terminal coordinator Execution is reconciled from its exact durable terminal
+event even after an interrupted event delivery. Typed provider unavailability
+parks its own wake until the persisted deadline, then normal same-Agent admission
+continues without resetting consumed turns or attempts. A repository's exhausted
+review-checkpoint budget remains a visible Task blocker; it does not stop terminal
+reconciliation, event processing, or recovery of other Tasks.
+
+The Task journey shows coordinator availability separately from worker retries.
+An owner/admin who owns the Agent account may explicitly retry before a saved
+wait expires. An immutable Human intent binds exactly one next wake attempt and
+permits one cached-usage probe. Provider rejection restores waiting. Repeated
+HTTP requests with the same key do not start extra work. A different profile,
+revoked or paused authority, an active attempt, or an uncertain provider Start
+cannot be overridden by this control. Existing work and review decisions remain
+unchanged.

@@ -2,6 +2,12 @@ use super::*;
 use db::{WorkUnitRepo, WorkspaceRepo};
 use sha2::Digest as _;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FollowUpContinuation {
+    Ordinary,
+    ExecutorUnavailable,
+}
+
 impl TaskService {
     /// Admit one human-selected, exact manual crash-recovery target. The
     /// service records the decision and child Execution atomically; callers
@@ -401,6 +407,42 @@ impl TaskService {
         if agent.paused {
             return Err(ServiceError::AgentPaused { agent_id });
         }
+        match crate::executor_availability::work_unit_executor_availability_for_agent(
+            &self.db,
+            &work_unit,
+            &agent,
+            chrono::Utc::now(),
+        )
+        .await?
+        {
+            crate::executor_availability::WorkUnitExecutorAvailability::Available => {}
+            crate::executor_availability::WorkUnitExecutorAvailability::WaitingUntil {
+                retry_at,
+                ..
+            } => {
+                return Err(ServiceError::Conflict(format!(
+                    "WorkUnit executor is unavailable until {}; fresh admission is deferred",
+                    retry_at.to_rfc3339()
+                )));
+            }
+            crate::executor_availability::WorkUnitExecutorAvailability::RetryDue { .. } => {
+                return Err(ServiceError::Conflict(
+                    "WorkUnit executor deadline is due; progress requires the idempotent same-Agent follow-up path"
+                        .to_owned(),
+                ));
+            }
+            crate::executor_availability::WorkUnitExecutorAvailability::MissingRetryAt {
+                ..
+            }
+            | crate::executor_availability::WorkUnitExecutorAvailability::InvalidRetryAt {
+                ..
+            } => {
+                return Err(ServiceError::Conflict(
+                    "WorkUnit executor typed unavailability has no usable retry deadline; fresh admission is withheld"
+                        .to_owned(),
+                ));
+            }
+        }
         if !crate::agent_capacity::has_running_execution_capacity(&self.db, &agent).await? {
             return Err(db::DbError::AgentAtCapacity.into());
         }
@@ -539,6 +581,12 @@ impl TaskService {
             }
             None
         };
+        if let Some(barrier) =
+            crate::review_range::correction_barrier::pending(&self.db, &task.id, &work_unit.id)
+                .await?
+        {
+            return Err(crate::review_range::correction_barrier::error(&barrier));
+        }
         if let Some(workspace) = workspace.as_ref() {
             crate::project_plan::ProjectPlanService::new(
                 Arc::clone(&self.db),
@@ -719,7 +767,50 @@ impl TaskService {
         overrides: Option<ExecutionOverrides>,
         idempotency_key: String,
     ) -> Result<LaunchExecutionResult> {
-        let parent_execution_id = parent_execution_id.into();
+        self.follow_up_execution_with_continuation(
+            parent_execution_id.into(),
+            message,
+            agent_id,
+            overrides,
+            idempotency_key,
+            FollowUpContinuation::Ordinary,
+        )
+        .await
+    }
+
+    /// Admit one exact same-Agent continuation of a typed executor-availability
+    /// failure. Provider deadline policy remains with the caller; this method
+    /// only proves the durable source is the current typed attempt and chooses
+    /// between a genuinely resumable native session and a known-safe fresh
+    /// child. Ordinary follow-up semantics stay strict.
+    pub(crate) async fn follow_up_executor_unavailable(
+        &self,
+        parent_execution_id: String,
+        message: String,
+        agent_id: String,
+        idempotency_key: String,
+    ) -> Result<LaunchExecutionResult> {
+        validate_required("agent_id", &agent_id)?;
+        self.follow_up_execution_with_continuation(
+            parent_execution_id,
+            message,
+            Some(agent_id),
+            None,
+            idempotency_key,
+            FollowUpContinuation::ExecutorUnavailable,
+        )
+        .await
+    }
+
+    async fn follow_up_execution_with_continuation(
+        &self,
+        parent_execution_id: String,
+        message: String,
+        agent_id: Option<String>,
+        overrides: Option<ExecutionOverrides>,
+        idempotency_key: String,
+        continuation: FollowUpContinuation,
+    ) -> Result<LaunchExecutionResult> {
         validate_required("parent_execution_id", &parent_execution_id)?;
         validate_required("idempotency_key", &idempotency_key)?;
         if idempotency_key.len() > 256 {
@@ -833,6 +924,30 @@ impl TaskService {
         let agent = AgentRepo::get_by_id(&*self.db, assigned_agent_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("agent", assigned_agent_id.clone()))?;
+        if continuation == FollowUpContinuation::ExecutorUnavailable {
+            validate_executor_unavailable_source(&self.db, &parent_execution, &work_unit, &agent)
+                .await?;
+        }
+        // A fresh native session has no conversational context. Reuse the
+        // exact rendered source prompt, including formal review/result schema
+        // and pinned inputs, rather than a generic retry instruction. Keep the
+        // receipt digest above bound to the caller's original request.
+        let message = if continuation == FollowUpContinuation::ExecutorUnavailable {
+            parent_execution
+                .prompt
+                .as_ref()
+                .filter(|prompt| !prompt.trim().is_empty())
+                .or_else(|| {
+                    parent_execution
+                        .summary
+                        .as_ref()
+                        .filter(|text| !text.trim().is_empty())
+                })
+                .cloned()
+                .unwrap_or(message)
+        } else {
+            message
+        };
         let workspace = match parent_execution.workspace_id.as_deref() {
             Some(workspace_id) => Some(
                 WorkspaceRepo::get_by_id(&*self.db, workspace_id)
@@ -866,18 +981,42 @@ impl TaskService {
             parent_execution.actor_ref(),
             Some(db::ActorRef::Agent(ref parent_agent_id)) if parent_agent_id == &resolved_agent_id
         );
-        let reusable_session = if parent_actor_matches {
-            reusable_harness_session_for_agent(
-                &self.db,
-                &parent_execution,
-                &resolved_agent_id,
-                parent_execution.workspace_id.as_deref(),
+        let availability_continuation = if continuation == FollowUpContinuation::ExecutorUnavailable
+        {
+            if !parent_actor_matches {
+                return Err(ServiceError::AuthorizationDenied {
+                    message: "executor availability continuation requires the exact parent Agent"
+                        .to_owned(),
+                });
+            }
+            Some(
+                executor_unavailable_continuation_session(
+                    &self.db,
+                    &parent_execution,
+                    &resolved_agent_id,
+                    parent_execution.workspace_id.as_deref(),
+                )
+                .await?,
             )
-            .await?
         } else {
             None
         };
-        if parent_actor_matches
+        let reusable_session = match availability_continuation {
+            Some(ExecutorUnavailableSessionContinuation::Resume(session)) => Some(*session),
+            Some(ExecutorUnavailableSessionContinuation::Fresh) => None,
+            None if parent_actor_matches => {
+                reusable_harness_session_for_agent(
+                    &self.db,
+                    &parent_execution,
+                    &resolved_agent_id,
+                    parent_execution.workspace_id.as_deref(),
+                )
+                .await?
+            }
+            None => None,
+        };
+        if continuation == FollowUpContinuation::Ordinary
+            && parent_actor_matches
             && parent_execution.harness_session_id.is_some()
             && reusable_session.is_none()
         {

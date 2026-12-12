@@ -120,6 +120,45 @@ impl TaskDispatcher {
             else {
                 continue;
             };
+            let availability =
+                crate::executor_availability::work_unit_executor_availability(&self.db, &work_unit)
+                    .await?;
+            if availability.blocks_readiness() {
+                tracing::debug!(
+                    task_id = %task.id,
+                    work_unit_id = %work_unit.id,
+                    reason = availability.reason().as_deref().unwrap_or("executor availability wait"),
+                    "automatic WorkUnit admission is waiting on its exact executor deadline"
+                );
+                continue;
+            }
+            if availability.same_agent_retry_due() {
+                let Some(origin_execution_id) = availability.origin_execution_id() else {
+                    continue;
+                };
+                match self
+                    .task_service
+                    .retry_executor_unavailable_same_agent(origin_execution_id, &work_unit)
+                    .await
+                {
+                    Ok(Some(execution)) => {
+                        if !outcome.admitted_execution_ids.contains(&execution.id) {
+                            outcome.admitted_execution_ids.push(execution.id.clone());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            task_id = %task.id,
+                            work_unit_id = %work_unit.id,
+                            origin_execution_id,
+                            %error,
+                            "automatic same-Agent executor availability renewal failed"
+                        );
+                    }
+                }
+                continue;
+            }
             let prompt = work_unit
                 .execution_instructions
                 .clone()
@@ -191,6 +230,16 @@ pub(crate) async fn work_unit_consumption_context(
         crate::work_unit_service::range_review::frozen_range(db, &work_unit.id).await?
     {
         sections.push(super::range_review_prompt::range_review_context(db, &frozen).await?);
+        if let Some(context) = crate::review_context::reviewer_instructions(
+            db,
+            &work_unit.id,
+            &work_unit.task_id,
+            &frozen.repo_id,
+        )
+        .await?
+        {
+            sections.push(context);
+        }
     } else if let Some(subject) = crate::task_rework::get_review_subject(db, &work_unit.id).await? {
         sections.push("You are performing formal independent review. Inspect the exact result against its scope and acceptance criteria. Do not edit files, implement fixes, approve your own reasoning as evidence, or contact external providers. Report only concrete findings with reproduction/evidence; distinguish unavailable checks from passes. End your assistant output with exactly one final line in this contract: FORGE_RESULT: {\"schema_version\":1,\"kind\":\"review\",\"verdict\":\"pass|fail|needs_human\",\"summary\":\"nonempty factual summary\",\"criteria\":[\"criterion checked\"],\"findings\":[\"concrete defect with location and evidence\"],\"questions\":[],\"evidence_considered\":[]}. Choose one verdict. Use fail for confirmed defects, pass only when the required criteria are met, and needs_human for an unresolved decision or missing essential evidence. findings and questions must be JSON arrays; findings must be concrete strings, not instructions to silently change scope.".to_owned());
         let repository_subjects =

@@ -149,6 +149,7 @@ mod tests {
                 logs_path: log_path.to_string_lossy().to_string(),
                 heartbeat_interval_seconds: 1,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type {
+  HumanDecisionResponse,
+  ReviewFindingResponse,
   TaskCoordinationOverviewResponse,
   TaskCoordinationRequestResponse,
   TaskReviewTriageResponse,
@@ -125,6 +127,8 @@ function triage(
   overrides: Partial<TaskReviewTriageResponse> = {},
 ): TaskReviewTriageResponse {
   return {
+    reviewed_repo_id: 'repo-1',
+    retained_hold_finding_ids: [],
     review_report_artifact_id: 'review-report-1',
     execution_id: 'coordinator-execution-1',
     disposition,
@@ -190,6 +194,90 @@ function automationIntent(
     updated_at: '',
     ...overrides,
   }
+}
+
+function reviewFinding(
+  id: string,
+  overrides: Partial<ReviewFindingResponse> = {},
+): ReviewFindingResponse {
+  return {
+    id,
+    task_id: 'task-1',
+    repo_id: 'repo-1',
+    range_id: 'range-1',
+    report_artifact_id: 'review-report-1',
+    label: id,
+    severity: 'P1',
+    title: `Finding ${id}`,
+    evidence: 'The candidate still violates the recorded invariant.',
+    invariant: null,
+    anchor_commit: 'a'.repeat(40),
+    open: true,
+    locations: [],
+    disposition: 'human',
+    correction_work_unit_ids: [],
+    resolutions: [],
+    created_at: '',
+    ...overrides,
+  }
+}
+
+function humanDecision(
+  id: string,
+  overrides: Partial<HumanDecisionResponse> = {},
+): HumanDecisionResponse {
+  return {
+    id,
+    task_id: 'task-1',
+    source_kind: 'coordination_request',
+    source_id: 'coordination-request-1',
+    raised_by_execution_id: 'coordinator-execution-1',
+    authorization_version: 3,
+    question: 'Choose how to handle the Human-routed findings.',
+    options: [
+      {
+        id: 'correct',
+        label: 'Create corrections',
+        description: 'Create correction WorkUnits.',
+        consequence: 'Correction work starts from the current integrated HEAD.',
+        authority_effect: 'scope',
+      },
+      {
+        id: 'keep_open',
+        label: 'Keep them open',
+        description: 'Leave Human-routed findings open.',
+        consequence: 'Open P0/P1 findings continue to block review coverage.',
+        authority_effect: 'scope',
+      },
+    ],
+    recommended_option_id: null,
+    recommendation_rationale: null,
+    evidence_links: [{ kind: 'review_report', id: 'review-report-1', digest: 'b'.repeat(64) }],
+    max_authority_effect: 'scope',
+    state: 'open',
+    answered_by_user_id: null,
+    answered_option_id: null,
+    answer_note: null,
+    answered_at: null,
+    resumes_request_id: null,
+    resume_request_id: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
+    ...overrides,
+  }
+}
+
+function activeCorrection(id = 'correction-1'): WorkUnitResponse {
+  return workUnit(id, {
+    title: 'Correct range findings: Fresh P2',
+    role: 'implementer',
+    provenance: { kind: 'artifact', id: 'review-report-1' },
+    readiness: {
+      ...workUnit(id).readiness,
+      active_execution_ids: ['execution-correction-1'],
+    },
+  })
 }
 
 describe('review findings continuation projection', () => {
@@ -274,6 +362,207 @@ describe('review findings continuation projection', () => {
     expect(projection?.action.kind).toBe('blocked')
     expect(projection?.action.owner).toBe('You')
     expect(projection?.action.detail).toMatch(/No correction or fresh review WorkUnit is created/)
+  })
+
+  it('does not infer an applicable hold from a historical keep_open answer', () => {
+    const old = humanDecision('old', {
+      state: 'answered',
+      answered_option_id: 'keep_open',
+      evidence_links: [
+        { kind: 'review_report', id: 'prior-review-report', digest: 'c'.repeat(64) },
+      ],
+    })
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({ triages: [triage('human', { retained_hold_finding_ids: [] })] }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      workUnits: [],
+      reviewFindings: [
+        reviewFinding('same-finding', { report_artifact_id: 'prior-review-report' }),
+      ],
+      humanDecisions: [old],
+    })
+    expect(projection?.heldFindings).toEqual([])
+    expect(projection?.action.detail).not.toMatch(/held by answered keep_open/)
+  })
+
+  it('excludes findings from another repository even when a stale payload names a hold', () => {
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({
+        triages: [triage('human', { retained_hold_finding_ids: ['foreign'] })],
+      }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      workUnits: [],
+      reviewFindings: [reviewFinding('foreign', { repo_id: 'repo-2' })],
+      humanDecisions: [],
+    })
+    expect(projection?.heldFindings).toEqual([])
+    expect(projection?.findingProgress).toEqual([])
+  })
+
+  it('keeps mixed authorized correction running while a held P1 remains open without a pending question', () => {
+    const heldP1 = reviewFinding('25523e7e', {
+      report_artifact_id: 'prior-review-report',
+      title: 'Authorization boundary still accepts the forged claim',
+    })
+    const currentP2 = reviewFinding('p2-current', {
+      severity: 'P2',
+      disposition: 'correct',
+      title: 'Recover the stale triage notice',
+      correction_work_unit_ids: ['correction-1'],
+    })
+    const keepOpen = humanDecision('6c5063bd', {
+      state: 'answered',
+      answered_by_user_id: 'user-1',
+      answered_option_id: 'keep_open',
+      answered_at: '2026-12-04T10:00:00Z',
+      evidence_links: [
+        { kind: 'review_report', id: 'prior-review-report', digest: 'c'.repeat(64) },
+      ],
+    })
+
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({
+        triages: [triage('human', { retained_hold_finding_ids: ['25523e7e'] })],
+      }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      workUnits: [activeCorrection()],
+      workUnitsState: 'loaded',
+      reviewFindings: [heldP1, currentP2],
+      humanDecisions: [keepOpen],
+    })
+
+    expect(projection?.pendingHumanDecision).toBeNull()
+    expect(projection?.escalatedToHuman).toBe(false)
+    expect(projection?.action.kind).toBe('wait')
+    expect(projection?.action.summary).toMatch(/Local correction work is running/)
+    expect(projection?.action.summary).toMatch(/held findings remain open/)
+    expect(projection?.action.detail).not.toMatch(
+      /No correction or fresh review WorkUnit is created/,
+    )
+    expect(projection?.action.detail).not.toMatch(/You must decide/)
+    expect(projection?.correctionWorkUnits.map((unit) => unit.id)).toEqual(['correction-1'])
+    expect(projection?.heldFindings.map((finding) => finding.id)).toEqual(['25523e7e'])
+    expect(projection?.blockers.join(' ')).toMatch(/25523e7e/)
+    expect(projection?.blockers.join(' ')).toMatch(/held open by a recorded Human decision/)
+    expect(projection?.blockers.join(' ')).toMatch(/blocks review coverage and dependent work/)
+  })
+
+  it('shows local correction running alongside a pending Human question and keeps the P1 warning', () => {
+    const openP1 = reviewFinding('a9431bf3', { title: 'Required P1 remains open' })
+    const currentP2 = reviewFinding('p2-current', {
+      severity: 'P2',
+      disposition: 'correct',
+      correction_work_unit_ids: ['correction-1'],
+    })
+    const pending = humanDecision('23310fb8', { state: 'open' })
+
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({ triages: [triage('human')] }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      workUnits: [activeCorrection()],
+      reviewFindings: [openP1, currentP2],
+      humanDecisions: [pending],
+    })
+
+    expect(projection?.pendingHumanDecision?.id).toBe('23310fb8')
+    expect(projection?.escalatedToHuman).toBe(true)
+    expect(projection?.action.kind).toBe('wait')
+    expect(projection?.action.summary).toMatch(/Local correction work is running/)
+    expect(projection?.action.summary).toMatch(/Human decision is also open/)
+    expect(projection?.action.detail).toMatch(/does not create, pass, or replace/)
+    expect(projection?.blockers.join(' ')).toMatch(/Human decision 23310fb8 is open/)
+    expect(projection?.blockers.join(' ')).toMatch(/a9431bf3/)
+  })
+
+  it('treats a new Human-routed finding without a recorded answer as actionable rather than held', () => {
+    const newP1 = reviewFinding('new-p1', { title: 'New Authorization P1' })
+
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({ triages: [triage('human')] }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      reviewFindings: [newP1],
+      humanDecisions: [],
+      humanDecisionsState: 'loaded',
+    })
+
+    expect(projection?.pendingHumanDecision).toBeNull()
+    expect(projection?.heldFindings).toEqual([])
+    expect(projection?.actionableHumanFindings.map((finding) => finding.id)).toEqual(['new-p1'])
+    expect(projection?.escalatedToHuman).toBe(true)
+    expect(projection?.action.kind).toBe('blocked')
+    expect(projection?.action.summary).toMatch(/Human-routed review findings need a decision/)
+    expect(projection?.action.detail).toMatch(/no applicable Human decision/)
+    expect(projection?.action.detail).not.toMatch(/held by a recorded Human decision/)
+    expect(projection?.blockers.join(' ')).toMatch(/new-p1 has no applicable Human decision/)
+  })
+
+  it('fails closed while Human decision records are loading', () => {
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({ triages: [triage('human')] }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      reviewFindings: [reviewFinding('p1-current')],
+      humanDecisionsState: 'loading',
+    })
+
+    expect(projection?.action.kind).toBe('wait')
+    expect(projection?.action.summary).toMatch(/Loading the exact Human decision records/)
+    expect(projection?.escalatedToHuman).toBe(false)
+    expect(projection?.heldFindings).toEqual([])
+    expect(projection?.pendingHumanDecision).toBeNull()
+  })
+
+  it('fails closed when Human decision records cannot be loaded', () => {
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({ triages: [triage('human')] }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      reviewFindings: [reviewFinding('p1-current')],
+      humanDecisionsState: 'error',
+    })
+
+    expect(projection?.action.kind).toBe('blocked')
+    expect(projection?.action.summary).toMatch(/Human decision records could not be loaded/)
+    expect(projection?.escalatedToHuman).toBe(false)
+    expect(projection?.heldFindings).toEqual([])
+  })
+
+  it('surfaces the pause before claiming mixed correction or Human progress', () => {
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({ triages: [triage('human')], dispatchState: 'paused' }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      reviewFindings: [reviewFinding('p1-current')],
+      humanDecisions: [],
+    })
+
+    expect(projection?.action.kind).toBe('resume')
+    expect(projection?.action.summary).toMatch(/paused after review findings/i)
+    expect(projection?.blockers).toContain('The Task dispatch is paused.')
+    expect(projection?.blockers.join(' ')).toMatch(/p1-current/)
+    expect(projection?.escalatedToHuman).toBe(false)
+  })
+
+  it('does not turn an old Human aggregate disposition into a pending question when only local correction remains', () => {
+    const currentP2 = reviewFinding('p2-current', {
+      severity: 'P2',
+      disposition: 'correct',
+      correction_work_unit_ids: ['correction-1'],
+    })
+    const projection = deriveReviewFindingsProjection({
+      overview: overview({ triages: [triage('human')] }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      workUnits: [activeCorrection()],
+      reviewFindings: [currentP2],
+      humanDecisions: [],
+      humanDecisionsState: 'loaded',
+    })
+
+    expect(projection?.pendingHumanDecision).toBeNull()
+    expect(projection?.action.kind).toBe('wait')
+    expect(projection?.action.summary).toMatch(
+      /Local correction work is running for the exact ReviewReport/,
+    )
+    expect(projection?.action.detail).toMatch(/historical for the current review ledger/)
+    expect(projection?.action.detail).not.toMatch(/Human question is pending/)
+    expect(projection?.escalatedToHuman).toBe(false)
   })
 
   it('shows the exact recheck WorkUnit as awaiting dispatch without calling it a PASS', () => {

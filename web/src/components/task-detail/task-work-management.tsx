@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { toast } from 'sonner'
 import { apiFetch } from '@/api/client'
 import {
-  useAgentsQuery,
+  useAgentsInfiniteQuery,
   useMembersQuery,
   useProjectQuery,
   useReposQuery,
@@ -16,6 +16,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { TaskRoleConfigurationForm } from '@/features/task-roles/TaskRoleConfigurationForm'
 import { getApiErrorMessage } from '@/lib/api-error'
+import { WorkUnitNavigator } from './work-unit-navigator'
 import type {
   ActorRef,
   AddRoleMembershipRequest,
@@ -41,6 +42,7 @@ import type {
   WorkUnitReadinessResponse,
   WorkUnitResponse,
   WorkUnitStatus,
+  TaskLaunchPreflightResponse,
 } from '@/types/generated'
 
 type Props = {
@@ -48,6 +50,10 @@ type Props = {
   workUnits: WorkUnitResponse[]
   executions: Execution[]
   onChanged: () => Promise<unknown>
+  initialWorkUnitId?: string | null
+  dispatch?: TaskLaunchPreflightResponse
+  teamStale?: boolean
+  onOpenCoordination?: () => void
 }
 
 type RoleDraft = {
@@ -125,7 +131,32 @@ async function postOrPatch<T>(
   return apiFetch<T>(path, { method, body: JSON.stringify(body) })
 }
 
-export function TaskWorkManagement({ task, workUnits, executions, onChanged }: Props) {
+export function TaskWorkManagement({
+  task,
+  workUnits,
+  executions,
+  onChanged,
+  initialWorkUnitId,
+  dispatch,
+  teamStale = false,
+  onOpenCoordination,
+}: Props) {
+  const [selectedId, setSelectedId] = useState(
+    initialWorkUnitId ??
+      workUnits.find((unit) => unit.readiness.active_execution_ids.length)?.id ??
+      workUnits.find((unit) => unit.status === 'open')?.id ??
+      workUnits[0]?.id ??
+      null,
+  )
+  const [creationOpen, setCreationOpen] = useState(workUnits.length === 0)
+  const [preparingId, setPreparingId] = useState<string | null>(null)
+  const [prepareErrors, setPrepareErrors] = useState<Record<string, string>>({})
+  const currentSelectedId = workUnits.some((unit) => unit.id === selectedId)
+    ? selectedId
+    : (workUnits.find((unit) => unit.readiness.active_execution_ids.length)?.id ??
+      workUnits.find((unit) => unit.status === 'open')?.id ??
+      workUnits[0]?.id ??
+      null)
   const capabilityCatalog = useQuery({
     queryKey: capabilityCatalogQueryKey,
     queryFn: () => apiFetch<TaskRoleCapabilityCatalog>('/task-role-capabilities'),
@@ -133,7 +164,16 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
   })
   const projectQuery = useProjectQuery(task.project_id)
   const reposQuery = useReposQuery(task.project_id)
-  const agentsQuery = useAgentsQuery()
+  const agentsQuery = useAgentsInfiniteQuery(100)
+  useEffect(() => {
+    if (agentsQuery.hasNextPage && !agentsQuery.isFetchingNextPage && !agentsQuery.isError)
+      void agentsQuery.fetchNextPage()
+  }, [
+    agentsQuery.hasNextPage,
+    agentsQuery.isFetchingNextPage,
+    agentsQuery.isError,
+    agentsQuery.fetchNextPage,
+  ])
   const membersQuery = useMembersQuery(task.project_id)
   const gatesQuery = useTaskGatesQuery(task.id)
   const reviewLinesQuery = useTaskReviewLinesQuery(task.id)
@@ -142,10 +182,10 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
   // Project's canonical owner account to pass current execution authority.
   const authorizedAgents = useMemo(
     () =>
-      (agentsQuery.data?.items ?? []).filter((agent) =>
+      (agentsQuery.data?.pages.flatMap((page) => page.items) ?? []).filter((agent) =>
         Boolean(projectOwnerId && agent.owner_id === projectOwnerId),
       ),
-    [agentsQuery.data?.items, projectOwnerId],
+    [agentsQuery.data, projectOwnerId],
   )
   const projectMembers = membersQuery.data ?? []
   const rolePath = `/tasks/${task.id}/task-roles`
@@ -162,6 +202,7 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
   const [freshReadiness, setFreshReadiness] = useState<Record<string, WorkUnitReadinessResponse>>(
     {},
   )
+  const [replacementSource, setReplacementSource] = useState<string | null>(null)
   const [creation, setCreation] = useState({
     title: '',
     scope: '',
@@ -325,6 +366,19 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
 
   const createWorkUnit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
+    if (replacementSource) {
+      const original = workUnits.find((unit) => unit.id === replacementSource)
+      if (original?.status !== 'cancelled') {
+        toast.error(
+          'Cancela primero la WorkUnit original para evitar dos trabajos activos con el mismo alcance',
+        )
+        return
+      }
+      if (writableRepositories.length > 0 && creation.repositoryIds.length === 0) {
+        toast.error('Selecciona explícitamente los repositorios de la sustitución')
+        return
+      }
+    }
     const role = creation.role || task.task_roles[0]?.role || ''
     if (!creation.title.trim() || !creation.scope.trim() || !role) {
       toast.error('Title, scope, and an existing TaskRole are required')
@@ -388,6 +442,7 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
     }
     try {
       await postOrPatch<WorkUnitResponse>(`/tasks/${task.id}/work-units`, 'POST', body)
+      setReplacementSource(null)
       toast.success('WorkUnit created')
       setCreation({
         title: '',
@@ -435,14 +490,15 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
     const allocation = allocations[unit.id]
     if (!allocation?.role) return
     const reviewSubject = unit.review_subject
+    const hasReviewSubject = Boolean(reviewSubject || unit.review_range)
     const formalReviewRole = hasFormalReview(
       task.task_roles.find((item) => item.role === allocation.role),
     )
-    if (formalReviewRole && !reviewSubject) {
+    if (formalReviewRole && !hasReviewSubject) {
       toast.error('Create a new reviewer WorkUnit with an exact subject instead')
       return
     }
-    if (reviewSubject && !formalReviewRole) {
+    if (hasReviewSubject && !formalReviewRole) {
       toast.error('The role cannot change after an exact reviewer subject is assigned')
       return
     }
@@ -500,12 +556,19 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
   }
 
   const prepareWorkspace = async (unit: WorkUnitResponse) => {
+    setPreparingId(unit.id)
+    setPrepareErrors((current) => ({ ...current, [unit.id]: '' }))
     try {
       await postOrPatch(`/work-units/${unit.id}/workspace`, 'POST', {})
       toast.success('WorkUnit Workspace prepared')
       await onChanged()
     } catch (error) {
-      toast.error(getApiErrorMessage(error, 'Could not prepare WorkUnit Workspace'))
+      setPrepareErrors((current) => ({
+        ...current,
+        [unit.id]: getApiErrorMessage(error, 'Could not prepare WorkUnit Workspace'),
+      }))
+    } finally {
+      setPreparingId(null)
     }
   }
 
@@ -554,7 +617,7 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
   return (
     <section className="space-y-5 rounded-lg border p-4 lg:col-span-2">
       <div>
-        <h2 className="font-semibold">Task assignments and WorkUnits</h2>
+        <h2 className="font-semibold">Work and dependencies</h2>
         <p className="mt-1 text-xs text-muted-foreground">
           TaskRole membership makes an Actor eligible. Each WorkUnit selects its exact role and
           Actor. Global Agent visibility alone does not authorize execution; only Agents owned by
@@ -577,215 +640,383 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
         </p>
       ) : null}
 
-      <form
-        onSubmit={(event) => void createRole(event)}
-        className="grid gap-2 rounded-md border p-3 sm:grid-cols-[1fr_180px_auto]"
-      >
-        <label className="space-y-1 text-xs sm:col-span-3">
-          <span>Role template</span>
-          <select
-            aria-label="TaskRole template"
-            className="h-9 w-full rounded-md border bg-background px-2 text-sm"
-            value={newRoleTemplate}
-            onChange={(event) => {
-              const templateId = event.target.value
-              setNewRoleTemplate(templateId)
-              const template = capabilityCatalog.data?.templates.find(
-                (item) => item.id === templateId,
-              )
-              if (template?.default_role) setNewRole(template.default_role)
-            }}
+      <WorkUnitNavigator
+        units={workUnits}
+        selectedId={currentSelectedId}
+        onSelect={(id) => {
+          setSelectedId(id)
+          requestAnimationFrame(() =>
+            document
+              .getElementById(`work-unit-${id}`)
+              ?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }),
+          )
+        }}
+        actorLabel={(unit) =>
+          unit.assigned_actor
+            ? actorLabel(unit.assigned_actor, authorizedAgents, projectMembers)
+            : 'Unassigned'
+        }
+        dispatchUnits={dispatch?.work_units}
+        executions={executions}
+      />
+      {teamStale ? (
+        <div role="alert" className="space-y-2 rounded border border-amber-400/60 p-3 text-sm">
+          <p>
+            The Task team changed. Update coordinator authorization in Overview before automatic
+            workspace preparation and integration can continue.
+          </p>
+          <p className="text-xs">
+            Automatic range review needs one eligible active reviewer. Adding a second active
+            reviewer does not configure quota fallback.
+          </p>
+          {onOpenCoordination ? (
+            <Button size="sm" variant="outline" onClick={onOpenCoordination}>
+              Review team authorization
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      <div className="space-y-3 border-t pt-4">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="font-medium">Selected work</h3>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              document
+                .getElementById('work-unit-navigation')
+                ?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })
+            }
           >
-            {(capabilityCatalog.data?.templates ?? []).map((template) => (
-              <option key={template.id} value={template.id}>
-                {template.label}
+            Back to work graph
+          </Button>
+        </div>
+        {workUnits.length === 0 ? (
+          <p className="text-sm text-muted-foreground">
+            No WorkUnits have been created for this Task.
+          </p>
+        ) : null}
+        {workUnits
+          .filter((unit) => unit.id === currentSelectedId)
+          .map((unit) => (
+            <WorkUnitCard
+              key={unit.id}
+              unit={unit}
+              blockers={
+                dispatch?.blockers.filter((blocker) => blocker.work_unit_id === unit.id) ?? []
+              }
+              preparing={preparingId !== null}
+              prepareError={prepareErrors[unit.id]}
+              repositoryNames={(unit.repository_ids.length
+                ? unit.repository_ids
+                : task.repositories
+                    .filter((repository) => repository.role !== 'context')
+                    .map((repository) => repository.repo_id)
+              ).map(
+                (id) =>
+                  reposQuery.data?.items.find((repository) => repository.id === id)?.name ?? id,
+              )}
+              units={workUnits}
+              roles={task.task_roles}
+              agents={authorizedAgents}
+              members={projectMembers}
+              executions={executions}
+              draft={
+                unitDrafts[unit.id] ?? {
+                  title: unit.title,
+                  scope: unit.scope,
+                  executionInstructions: unit.execution_instructions ?? '',
+                  requiresIntegration: unit.requires_integration,
+                }
+              }
+              allocation={
+                allocations[unit.id] ?? { role: unit.role, actor: actorKey(unit.assigned_actor) }
+              }
+              dependencyTarget={dependencyTargets[unit.id] ?? ''}
+              readiness={freshReadiness[unit.id] ?? unit.readiness}
+              onDraftChange={(draft) =>
+                setUnitDrafts((current) => ({ ...current, [unit.id]: draft }))
+              }
+              onAllocationChange={(allocation) =>
+                setAllocations((current) => ({ ...current, [unit.id]: allocation }))
+              }
+              onDependencyTargetChange={(id) =>
+                setDependencyTargets((current) => ({ ...current, [unit.id]: id }))
+              }
+              onSave={() => void saveWorkUnit(unit)}
+              onAllocate={() => void allocateWorkUnit(unit)}
+              onTransition={(status) => void transitionWorkUnit(unit, status)}
+              onAddDependency={() => void createDependency(unit)}
+              onRemoveDependency={(id) => void removeDependency(unit, id)}
+              onRefreshReadiness={() => void refreshReadiness(unit)}
+              onPrepareWorkspace={() => void prepareWorkspace(unit)}
+              onIntegrate={(executionId) => void integrateWorkUnit(unit, executionId)}
+              onReplacementDraft={() => {
+                setCreationOpen(true)
+                setReplacementSource(unit.id)
+                setCreation({
+                  title: unit.title,
+                  scope: unit.scope,
+                  executionInstructions: unit.execution_instructions ?? '',
+                  role: unit.role,
+                  parentId: unit.parent_work_unit_id ?? '',
+                  assignedActor: '',
+                  reviewedWorkUnitId: unit.review_subject?.reviewed_work_unit_id ?? '',
+                  artifactInputIds: '',
+                  approvalGateId: '',
+                  approvalLineId: '',
+                  requiresIntegration: unit.requires_integration,
+                  provenanceKind: 'work_unit',
+                  provenanceRef: unit.id,
+                  provenanceActor: '',
+                  repositoryIds: [...unit.repository_ids],
+                })
+                requestAnimationFrame(() =>
+                  document
+                    .getElementById('work-unit-creation')
+                    ?.scrollIntoView?.({ block: 'start', behavior: 'smooth' }),
+                )
+              }}
+            />
+          ))}
+      </div>
+      <details className="space-y-3 rounded border p-3">
+        <summary className="cursor-pointer font-medium">Team and role settings</summary>
+        <p className="text-sm text-muted-foreground">
+          These settings change this Task&apos;s team. Existing WorkUnits keep their exact
+          assignments. Project defaults apply to new Tasks.
+        </p>
+        <form
+          onSubmit={(event) => void createRole(event)}
+          className="grid gap-2 rounded-md border p-3 sm:grid-cols-[1fr_180px_auto]"
+        >
+          <label className="space-y-1 text-xs sm:col-span-3">
+            <span>Role template</span>
+            <select
+              aria-label="TaskRole template"
+              className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+              value={newRoleTemplate}
+              onChange={(event) => {
+                const templateId = event.target.value
+                setNewRoleTemplate(templateId)
+                const template = capabilityCatalog.data?.templates.find(
+                  (item) => item.id === templateId,
+                )
+                if (template?.default_role) setNewRole(template.default_role)
+              }}
+            >
+              {(capabilityCatalog.data?.templates ?? []).map((template) => (
+                <option key={template.id} value={template.id}>
+                  {template.label}
+                </option>
+              ))}
+            </select>
+            <span className="block text-muted-foreground">
+              Templates only prefill editable configuration. Capabilities never follow from the role
+              name.
+            </span>
+          </label>
+          <Input
+            aria-label="New TaskRole name"
+            value={newRole}
+            onChange={(event) => setNewRole(event.target.value)}
+            placeholder="implementer"
+          />
+          <select
+            aria-label="New TaskRole coordination mode"
+            className="h-9 rounded-md border bg-background px-2 text-sm"
+            value={newRoleMode}
+            onChange={(event) => setNewRoleMode(event.target.value as CoordinationMode)}
+          >
+            {COORDINATION_MODES.map((mode) => (
+              <option key={mode} value={mode}>
+                {mode}
               </option>
             ))}
           </select>
-          <span className="block text-muted-foreground">
-            Templates only prefill editable configuration. Capabilities never follow from the role
-            name.
-          </span>
-        </label>
-        <Input
-          aria-label="New TaskRole name"
-          value={newRole}
-          onChange={(event) => setNewRole(event.target.value)}
-          placeholder="implementer"
-        />
-        <select
-          aria-label="New TaskRole coordination mode"
-          className="h-9 rounded-md border bg-background px-2 text-sm"
-          value={newRoleMode}
-          onChange={(event) => setNewRoleMode(event.target.value as CoordinationMode)}
-        >
-          {COORDINATION_MODES.map((mode) => (
-            <option key={mode} value={mode}>
-              {mode}
-            </option>
-          ))}
-        </select>
-        <Button type="submit" disabled={!newRole.trim()}>
-          Create TaskRole
-        </Button>
-      </form>
+          <Button type="submit" disabled={!newRole.trim()}>
+            Create TaskRole
+          </Button>
+        </form>
 
-      {task.task_roles.map((role) => {
-        const draft = roleDrafts[role.role]
-        const alreadyCurrent = new Set(
-          role.members
-            .filter((member) => member.status !== 'ended')
-            .map((member) => actorKey(member.actor_ref)),
-        )
-        const selectableActors = [
-          ...authorizedAgents.map((agent) => ({
-            value: `agent:${agent.id}`,
-            label: `Agent ${agent.name}`,
-          })),
-          ...projectMembers.map((member) => ({
-            value: `human:${member.user_id}`,
-            label: `Human ${member.display_name || member.email}`,
-          })),
-        ].filter((option) => !alreadyCurrent.has(option.value))
-        return (
-          <article key={role.id} className="space-y-3 rounded-md border p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="min-w-0">
-                <h3 className="break-words font-medium">{taskRoleLabel(role)}</h3>
-                <p className="text-xs text-muted-foreground">
-                  TaskRole {role.role} · v{role.version}
-                </p>
-              </div>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => void saveRole(role)}
-                disabled={!draft}
-              >
-                Save role settings
-              </Button>
-            </div>
-            {draft ? (
-              <div className="grid gap-3 md:grid-cols-2">
-                <label className="space-y-1 text-xs">
-                  <span>Coordination mode</span>
-                  <select
-                    className="h-9 w-full rounded-md border bg-background px-2 text-sm"
-                    value={draft.coordinationMode}
-                    onChange={(event) =>
-                      setRoleDrafts((current) => ({
-                        ...current,
-                        [role.role]: {
-                          ...draft,
-                          coordinationMode: event.target.value as CoordinationMode,
-                        },
-                      }))
-                    }
-                  >
-                    {COORDINATION_MODES.map((mode) => (
-                      <option key={mode} value={mode}>
-                        {mode}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="space-y-1 text-xs">
-                  <span>Policy JSON</span>
-                  <Textarea
-                    aria-label={`${role.role} policy JSON`}
-                    className="min-h-24 font-mono text-xs"
-                    value={draft.policy}
-                    onChange={(event) =>
-                      setRoleDrafts((current) => ({
-                        ...current,
-                        [role.role]: { ...draft, policy: event.target.value },
-                      }))
-                    }
-                  />
-                </label>
-              </div>
-            ) : null}
-            {draft ? (
-              <TaskRoleConfigurationForm
-                role={role}
-                roles={task.task_roles}
-                configuration={draft.configuration}
-                onChange={(configuration) =>
-                  setRoleDrafts((current) => ({
-                    ...current,
-                    [role.role]: { ...draft, configuration },
-                  }))
-                }
-              />
-            ) : null}
-            <div className="space-y-2">
-              <h4 className="text-sm font-medium">Members</h4>
-              {role.members.map((member) => (
-                <div
-                  key={member.id}
-                  className="flex flex-wrap items-center gap-2 rounded bg-muted/30 p-2 text-xs"
-                >
-                  <span className="min-w-0 flex-1">
-                    {actorLabel(member.actor_ref, authorizedAgents, projectMembers)} · v
-                    {member.version}
-                  </span>
-                  <select
-                    aria-label={`Membership status ${member.id}`}
-                    className="h-8 rounded border bg-background px-2"
-                    value={member.status}
-                    onChange={(event) =>
-                      void updateMember(role, member, event.target.value as RoleMembershipStatus)
-                    }
-                  >
-                    {MEMBERSHIP_STATUSES.map((status) => (
-                      <option key={status} value={status}>
-                        {status}
-                      </option>
-                    ))}
-                  </select>
+        {task.task_roles.map((role) => {
+          const draft = roleDrafts[role.role]
+          const alreadyCurrent = new Set(
+            role.members
+              .filter((member) => member.status !== 'ended')
+              .map((member) => actorKey(member.actor_ref)),
+          )
+          const selectableActors = [
+            ...authorizedAgents.map((agent) => ({
+              value: `agent:${agent.id}`,
+              label: `Agent ${agent.name}`,
+            })),
+            ...projectMembers.map((member) => ({
+              value: `human:${member.user_id}`,
+              label: `Human ${member.display_name || member.email}`,
+            })),
+          ].filter((option) => !alreadyCurrent.has(option.value))
+          return (
+            <article key={role.id} className="space-y-3 rounded-md border p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="break-words font-medium">{taskRoleLabel(role)}</h3>
+                  <p className="text-xs text-muted-foreground">
+                    TaskRole {role.role} · v{role.version}
+                  </p>
                 </div>
-              ))}
-              <form
-                onSubmit={(event) => void addMember(event, role)}
-                className="flex flex-wrap gap-2"
-              >
-                <select
-                  aria-label={`Add member to ${role.role}`}
-                  className="h-9 min-w-56 flex-1 rounded-md border bg-background px-2 text-sm"
-                  value={memberActors[role.role] ?? ''}
-                  onChange={(event) =>
-                    setMemberActors((current) => ({ ...current, [role.role]: event.target.value }))
-                  }
-                >
-                  <option value="">Choose an authorized Agent or Project member</option>
-                  {selectableActors.map((option) => (
-                    <option key={option.value} value={option.value}>
-                      {option.label}
-                    </option>
-                  ))}
-                </select>
                 <Button
-                  type="submit"
                   size="sm"
                   variant="outline"
-                  disabled={!memberActors[role.role]}
+                  onClick={() => void saveRole(role)}
+                  disabled={!draft}
                 >
-                  Add member
+                  Save role settings
                 </Button>
-              </form>
-              {authorizedAgents.length === 0 && !agentsQuery.isLoading ? (
-                <p className="text-xs text-muted-foreground">
-                  No Agent owned by the Project owner is available. Global Agents from other
-                  accounts remain discoverable but cannot be authorized to execute here.
-                </p>
+              </div>
+              {draft ? (
+                <div className="grid gap-3 md:grid-cols-2">
+                  <label className="space-y-1 text-xs">
+                    <span>Coordination mode</span>
+                    <select
+                      className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+                      value={draft.coordinationMode}
+                      onChange={(event) =>
+                        setRoleDrafts((current) => ({
+                          ...current,
+                          [role.role]: {
+                            ...draft,
+                            coordinationMode: event.target.value as CoordinationMode,
+                          },
+                        }))
+                      }
+                    >
+                      {COORDINATION_MODES.map((mode) => (
+                        <option key={mode} value={mode}>
+                          {mode}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-xs">
+                    <span>Policy JSON</span>
+                    <Textarea
+                      aria-label={`${role.role} policy JSON`}
+                      className="min-h-24 font-mono text-xs"
+                      value={draft.policy}
+                      onChange={(event) =>
+                        setRoleDrafts((current) => ({
+                          ...current,
+                          [role.role]: { ...draft, policy: event.target.value },
+                        }))
+                      }
+                    />
+                  </label>
+                </div>
               ) : null}
-            </div>
-          </article>
-        )
-      })}
-
-      <div className="space-y-3 border-t pt-4">
-        <h3 className="font-medium">Create a WorkUnit</h3>
+              {draft ? (
+                <TaskRoleConfigurationForm
+                  role={role}
+                  roles={task.task_roles}
+                  configuration={draft.configuration}
+                  onChange={(configuration) =>
+                    setRoleDrafts((current) => ({
+                      ...current,
+                      [role.role]: { ...draft, configuration },
+                    }))
+                  }
+                />
+              ) : null}
+              <div className="space-y-2">
+                <h4 className="text-sm font-medium">Members</h4>
+                {role.members.map((member) => (
+                  <div
+                    key={member.id}
+                    className="flex flex-wrap items-center gap-2 rounded bg-muted/30 p-2 text-xs"
+                  >
+                    <span className="min-w-0 flex-1">
+                      {actorLabel(member.actor_ref, authorizedAgents, projectMembers)} · v
+                      {member.version}
+                    </span>
+                    <select
+                      aria-label={`Membership status ${member.id}`}
+                      className="h-8 rounded border bg-background px-2"
+                      value={member.status}
+                      onChange={(event) =>
+                        void updateMember(role, member, event.target.value as RoleMembershipStatus)
+                      }
+                    >
+                      {MEMBERSHIP_STATUSES.map((status) => (
+                        <option key={status} value={status}>
+                          {status}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+                <form
+                  onSubmit={(event) => void addMember(event, role)}
+                  className="flex flex-wrap gap-2"
+                >
+                  <select
+                    aria-label={`Add member to ${role.role}`}
+                    className="h-9 min-w-56 flex-1 rounded-md border bg-background px-2 text-sm"
+                    value={memberActors[role.role] ?? ''}
+                    onChange={(event) =>
+                      setMemberActors((current) => ({
+                        ...current,
+                        [role.role]: event.target.value,
+                      }))
+                    }
+                  >
+                    <option value="">Choose an authorized Agent or Project member</option>
+                    {selectableActors.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                      </option>
+                    ))}
+                  </select>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="outline"
+                    disabled={!memberActors[role.role]}
+                  >
+                    Add member
+                  </Button>
+                </form>
+                {authorizedAgents.length === 0 && !agentsQuery.isLoading ? (
+                  <p className="text-xs text-muted-foreground">
+                    No Agent owned by the Project owner is available. Global Agents from other
+                    accounts remain discoverable but cannot be authorized to execute here.
+                  </p>
+                ) : null}
+              </div>
+            </article>
+          )
+        })}
+      </details>
+      <details
+        id="work-unit-creation"
+        className="space-y-3 rounded border p-3"
+        open={creationOpen}
+        onToggle={(event) => setCreationOpen(event.currentTarget.open)}
+      >
+        <summary className="cursor-pointer font-medium">Create a new WorkUnit</summary>
+        {replacementSource ? (
+          <div role="status" className="rounded border p-3 text-sm">
+            Borrador de sustitución de{' '}
+            {workUnits.find((unit) => unit.id === replacementSource)?.title}. El alcance de
+            repositorios de la original ya está fijado y no se modifica. Cancela la original,
+            selecciona el alcance exacto y crea la sustitución con su procedencia conservada.
+            Después asigna un Actor y prepara su espacio. Este trabajo manual requiere completar e
+            integrar explícitamente su resultado; no se convierte en un plan autorizado
+            automáticamente.
+            <Button size="sm" variant="outline" onClick={() => setReplacementSource(null)}>
+              Salir del borrador de sustitución
+            </Button>
+          </div>
+        ) : null}
         <p className="max-w-3xl text-xs leading-relaxed text-muted-foreground">
           Forge WorkUnits are executable scopes for this Task. Enable a repository Workspace when
           the Agent needs to read this Task&apos;s repository. Forge prepares an isolated Workspace
@@ -1097,63 +1328,17 @@ export function TaskWorkManagement({ task, workUnits, executions, onChanged }: P
             </Button>
           </div>
         </form>
-      </div>
-
-      <div className="space-y-3 border-t pt-4">
-        <h3 className="font-medium">WorkUnits</h3>
-        {workUnits.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
-            No WorkUnits have been created for this Task.
-          </p>
-        ) : null}
-        {workUnits.map((unit) => (
-          <WorkUnitCard
-            key={unit.id}
-            unit={unit}
-            units={workUnits}
-            roles={task.task_roles}
-            agents={authorizedAgents}
-            members={projectMembers}
-            executions={executions}
-            draft={
-              unitDrafts[unit.id] ?? {
-                title: unit.title,
-                scope: unit.scope,
-                executionInstructions: unit.execution_instructions ?? '',
-                requiresIntegration: unit.requires_integration,
-              }
-            }
-            allocation={
-              allocations[unit.id] ?? { role: unit.role, actor: actorKey(unit.assigned_actor) }
-            }
-            dependencyTarget={dependencyTargets[unit.id] ?? ''}
-            readiness={freshReadiness[unit.id] ?? unit.readiness}
-            onDraftChange={(draft) =>
-              setUnitDrafts((current) => ({ ...current, [unit.id]: draft }))
-            }
-            onAllocationChange={(allocation) =>
-              setAllocations((current) => ({ ...current, [unit.id]: allocation }))
-            }
-            onDependencyTargetChange={(id) =>
-              setDependencyTargets((current) => ({ ...current, [unit.id]: id }))
-            }
-            onSave={() => void saveWorkUnit(unit)}
-            onAllocate={() => void allocateWorkUnit(unit)}
-            onTransition={(status) => void transitionWorkUnit(unit, status)}
-            onAddDependency={() => void createDependency(unit)}
-            onRemoveDependency={(id) => void removeDependency(unit, id)}
-            onRefreshReadiness={() => void refreshReadiness(unit)}
-            onPrepareWorkspace={() => void prepareWorkspace(unit)}
-            onIntegrate={(executionId) => void integrateWorkUnit(unit, executionId)}
-          />
-        ))}
-      </div>
+      </details>
     </section>
   )
 }
 
 type WorkUnitCardProps = {
   unit: WorkUnitResponse
+  blockers: TaskLaunchPreflightResponse['blockers']
+  preparing: boolean
+  prepareError?: string
+  repositoryNames: string[]
   units: WorkUnitResponse[]
   roles: TaskRoleResponse[]
   agents: Array<{ id: string; name: string }>
@@ -1173,10 +1358,12 @@ type WorkUnitCardProps = {
   onRemoveDependency: (id: string) => void
   onRefreshReadiness: () => void
   onPrepareWorkspace: () => void
+  onReplacementDraft: () => void
   onIntegrate: (executionId: string) => void
 }
 
 function WorkUnitCard(props: WorkUnitCardProps) {
+  const [integrationExecutionId, setIntegrationExecutionId] = useState('')
   const { unit, units, roles, agents, members, executions } = props
   const reviewSubject = unit.review_subject
   const reviewedUnit = units.find((item) => item.id === reviewSubject?.reviewed_work_unit_id)
@@ -1189,12 +1376,14 @@ function WorkUnitCard(props: WorkUnitCardProps) {
     agents,
     members,
   )
-  const completedExecutions = executions.filter((execution) => execution.status === 'completed')
+  const completedExecutions = executions.filter(
+    (execution) => execution.status === 'completed' && execution.work_unit_id === unit.id,
+  )
   const readiness = props.readiness
   const isFormalReviewUnit = hasFormalReview(roles.find((role) => role.role === unit.role))
   const artifactPackageQuery = useWorkUnitArtifactPackageQuery(unit.id)
   return (
-    <article className="space-y-3 rounded-md border p-3">
+    <article id={`work-unit-${unit.id}`} className="space-y-3 rounded-md border p-3">
       <div className="flex flex-wrap items-center gap-2">
         <strong>{unit.title}</strong>
         <span className="text-xs text-muted-foreground">
@@ -1202,9 +1391,112 @@ function WorkUnitCard(props: WorkUnitCardProps) {
         </span>
         <code className="ml-auto text-xs text-muted-foreground">{unit.id}</code>
       </div>
+      <details className="space-y-2 rounded border p-3">
+        <summary className="cursor-pointer text-sm font-medium">
+          Scope and execution instructions
+        </summary>
+        <p className="whitespace-pre-wrap text-sm">{unit.scope}</p>
+        {unit.execution_instructions ? (
+          <p className="whitespace-pre-wrap text-sm">{unit.execution_instructions}</p>
+        ) : null}
+      </details>
+      {props.prepareError ? (
+        <p role="alert" className="rounded border border-destructive p-3 text-sm">
+          {props.prepareError}
+        </p>
+      ) : null}
+      <p className="text-sm">
+        Assigned to:{' '}
+        {unit.assigned_actor ? actorLabel(unit.assigned_actor, agents, members) : 'Unassigned'} ·{' '}
+        {roleNameLabel(roles, unit.role)}
+      </p>
+      {unit.requires_integration ? (
+        <div className="space-y-2 rounded bg-muted/20 p-3 text-sm">
+          <p>
+            <strong>Repository scope:</strong>{' '}
+            {props.repositoryNames.join(', ') || 'No writable repository in this Task'}.
+          </p>
+          {!unit.repository_ids.length ? (
+            <p>
+              This WorkUnit has no explicit repository selection, so its scope includes every
+              writable repository in the Task. Check this scope before preparing its workspace.
+            </p>
+          ) : null}
+          {!unit.repository_ids.length &&
+          props.repositoryNames.length > 1 &&
+          unit.status === 'open' &&
+          !executions.length ? (
+            <Button size="sm" variant="outline" onClick={props.onReplacementDraft}>
+              Prepare a replacement with explicit repository scope
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {props.blockers.length ? (
+        <div className="space-y-2 rounded border border-amber-400/60 p-3 text-sm" role="status">
+          {props.blockers.map((blocker) => (
+            <p key={blocker.code}>
+              {blocker.code === 'workspace_not_prepared'
+                ? 'The Actor is assigned. This work still needs an isolated repository workspace before it can start.'
+                : blocker.message}
+            </p>
+          ))}
+          {props.blockers.some((blocker) => blocker.code === 'workspace_not_prepared') ? (
+            <>
+              <Button
+                size="sm"
+                disabled={
+                  props.preparing ||
+                  !unit.assigned_actor ||
+                  unit.status !== 'open' ||
+                  Boolean(readiness.active_execution_ids.length)
+                }
+                onClick={props.onPrepareWorkspace}
+              >
+                {props.preparing ? 'Preparing workspace…' : 'Prepare workspace'}
+              </Button>
+              <p className="text-xs">
+                Preparing the workspace preserves the allocation. Running dispatch can then start
+                this work after the normal authority and dependency checks.
+              </p>
+            </>
+          ) : null}
+        </div>
+      ) : null}
+      {unit.status === 'open' && !unit.assigned_actor ? (
+        <div className="space-y-2 rounded border border-amber-400/60 p-3 text-sm">
+          <p>
+            Se creó sin una asignación de Actor concreto. Ser miembro de un rol no asigna
+            automáticamente este trabajo. Revisa primero su alcance y selecciona un miembro activo
+            del rol en la asignación de abajo.
+          </p>
+          <p className="text-xs">
+            {unit.repository_ids.length
+              ? `Repositorios seleccionados: ${unit.repository_ids.length}.`
+              : 'Sin selección explícita: incluye todos los repositorios escribibles de la tarea.'}{' '}
+            Si ese alcance es incorrecto, prepara una sustitución y conserva la original cancelada
+            como historial.
+          </p>
+          {!executions.length && !unit.review_range ? (
+            <Button size="sm" variant="outline" onClick={props.onReplacementDraft}>
+              Preparar borrador de sustitución
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
       {isFormalReviewUnit ? (
         <div className="rounded bg-amber-50/60 p-2 text-xs" aria-label="Reviewer subject">
-          {reviewSubject ? (
+          {unit.review_range ? (
+            <>
+              <strong>Exact range review subject:</strong> repository{' '}
+              {unit.review_range.range.repo_id} · {unit.review_range.range.base_commit.slice(0, 12)}{' '}
+              → {unit.review_range.range.head_commit.slice(0, 12)}
+              <span className="mt-1 block text-muted-foreground">
+                Checkpoint {unit.review_range.checkpoint_id}. The range and input findings stay
+                fixed when the reviewer Actor changes.
+              </span>
+            </>
+          ) : reviewSubject ? (
             <>
               <strong>Exact review subject:</strong>{' '}
               {reviewedUnit?.title ?? reviewSubject.reviewed_work_unit_id}
@@ -1231,191 +1523,233 @@ function WorkUnitCard(props: WorkUnitCardProps) {
           )}
         </div>
       ) : null}
-      <div className="grid gap-2 md:grid-cols-2">
-        <label className="space-y-1 text-xs">
-          <span>Title</span>
-          <Input
-            value={props.draft.title}
-            onChange={(event) => props.onDraftChange({ ...props.draft, title: event.target.value })}
-          />
-        </label>
-        <label className="space-y-1 text-xs">
-          <span>WorkUnit status</span>
-          <select
-            className="h-9 rounded-md border bg-background px-2 text-sm"
-            value={unit.status}
-            onChange={(event) => props.onTransition(event.target.value as WorkUnitStatus)}
-          >
-            {WORK_UNIT_STATUSES.map((status) => (
-              <option key={status} value={status}>
-                {status}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="space-y-1 text-xs md:col-span-2">
-          <span>Scope</span>
-          <Textarea
-            value={props.draft.scope}
-            onChange={(event) => props.onDraftChange({ ...props.draft, scope: event.target.value })}
-          />
-        </label>
-        <label className="space-y-1 text-xs md:col-span-2">
-          <span>Harness execution instructions</span>
-          <Textarea
-            value={props.draft.executionInstructions}
-            onChange={(event) =>
-              props.onDraftChange({ ...props.draft, executionInstructions: event.target.value })
-            }
-            placeholder="Optional exact instructions for the assigned harness"
-          />
-        </label>
-        <label className="flex items-center gap-2 text-sm">
-          <input
-            type="checkbox"
-            checked={props.draft.requiresIntegration}
-            onChange={(event) =>
-              props.onDraftChange({ ...props.draft, requiresIntegration: event.target.checked })
-            }
-          />{' '}
-          Use repository Workspace (integration stays explicit)
-        </label>
-        <div>
-          <Button size="sm" variant="outline" onClick={props.onSave}>
-            Save details
-          </Button>
-        </div>
-      </div>
-      <div className="grid gap-2 rounded bg-muted/20 p-3 md:grid-cols-[1fr_1fr_auto]">
-        <label className="space-y-1 text-xs">
-          <span>Allocated TaskRole</span>
-          <select
-            className="h-9 w-full rounded-md border bg-background px-2 text-sm"
-            value={props.allocation.role}
-            onChange={(event) => props.onAllocationChange({ role: event.target.value, actor: '' })}
-          >
-            {roles.map((role) => (
-              <option
-                key={role.id}
-                value={role.role}
-                disabled={reviewSubject ? !hasFormalReview(role) : hasFormalReview(role)}
-              >
-                {taskRoleLabel(role)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="space-y-1 text-xs">
-          <span>Allocated Actor</span>
-          <select
-            className="h-9 w-full rounded-md border bg-background px-2 text-sm"
-            value={props.allocation.actor}
-            onChange={(event) =>
-              props.onAllocationChange({ ...props.allocation, actor: event.target.value })
-            }
-          >
-            <option value="">Unassigned</option>
-            {activeMembers.map((option) => (
-              <option key={option.key} value={option.key}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className="flex items-end">
-          <Button size="sm" variant="outline" onClick={props.onAllocate}>
-            Save allocation
-          </Button>
-        </div>
-      </div>
-      <div className="space-y-2 rounded bg-muted/20 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-sm font-medium">Dependencies</h4>
-          <div className="flex gap-2">
-            {unit.requires_integration ? (
-              <Button size="sm" variant="outline" onClick={props.onPrepareWorkspace}>
-                Prepare workspace
-              </Button>
-            ) : null}
-            <Button size="sm" variant="ghost" onClick={props.onRefreshReadiness}>
-              Refresh readiness
-            </Button>
-          </div>
-        </div>
-        <p className="text-xs text-muted-foreground">
-          Runnable: {String(readiness.runnable)} · ready for allocation:{' '}
-          {String(readiness.ready_for_allocation)} · awaiting integration:{' '}
-          {String(readiness.awaiting_integration)} · awaiting acceptance:{' '}
-          {String(readiness.awaiting_acceptance)} · awaiting review approval:{' '}
-          {String(readiness.awaiting_review_approval)}
-          {readiness.active_execution_ids.length
-            ? ` · active Executions: ${readiness.active_execution_ids.join(', ')}`
-            : ''}
-          {readiness.unsatisfied_dependency_ids.length
-            ? ` · unsatisfied: ${readiness.unsatisfied_dependency_ids.join(', ')}`
-            : ''}
-        </p>
-        {dependenciesQuery.isError ? (
-          <p role="alert" className="text-xs text-destructive">
-            {getApiErrorMessage(dependenciesQuery.error, 'Could not load dependencies')}{' '}
-            <button
-              type="button"
-              className="underline"
-              onClick={() => void dependenciesQuery.refetch()}
+      <details className="space-y-3 rounded border p-3">
+        <summary className="cursor-pointer text-sm font-medium">
+          Edit work details and status
+        </summary>
+        <div className="grid gap-2 md:grid-cols-2">
+          <label className="space-y-1 text-xs">
+            <span>Title</span>
+            <Input
+              value={props.draft.title}
+              onChange={(event) =>
+                props.onDraftChange({ ...props.draft, title: event.target.value })
+              }
+            />
+          </label>
+          <label className="space-y-1 text-xs">
+            <span>WorkUnit status</span>
+            <select
+              className="h-9 rounded-md border bg-background px-2 text-sm"
+              value={unit.status}
+              onChange={(event) => props.onTransition(event.target.value as WorkUnitStatus)}
             >
-              Retry
-            </button>
-          </p>
-        ) : null}
-        {dependenciesQuery.data?.map((dependency) => (
-          <div key={dependency.depends_on_work_unit_id} className="flex items-center gap-2 text-xs">
-            <span className="flex-1">
-              Depends on{' '}
-              {units.find((item) => item.id === dependency.depends_on_work_unit_id)?.title ??
-                dependency.depends_on_work_unit_id}{' '}
-              · {dependency.satisfied ? 'satisfied' : 'open'}
-            </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => props.onRemoveDependency(dependency.depends_on_work_unit_id)}
-            >
-              Remove
-            </Button>
-          </div>
-        ))}
-        <div className="flex gap-2">
-          <select
-            aria-label={`Add dependency to ${unit.title}`}
-            className="h-9 min-w-0 flex-1 rounded-md border bg-background px-2 text-sm"
-            value={props.dependencyTarget}
-            onChange={(event) => props.onDependencyTargetChange(event.target.value)}
-          >
-            <option value="">Choose prerequisite WorkUnit</option>
-            {units
-              .filter(
-                (candidate) =>
-                  candidate.id !== unit.id &&
-                  !dependenciesQuery.data?.some(
-                    (dependency) => dependency.depends_on_work_unit_id === candidate.id,
-                  ),
-              )
-              .map((candidate) => (
-                <option key={candidate.id} value={candidate.id}>
-                  {candidate.title}
+              {WORK_UNIT_STATUSES.map((status) => (
+                <option key={status} value={status}>
+                  {status}
                 </option>
               ))}
-          </select>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!props.dependencyTarget}
-            onClick={props.onAddDependency}
-          >
-            Add dependency
-          </Button>
+            </select>
+          </label>
+          <label className="space-y-1 text-xs md:col-span-2">
+            <span>Scope</span>
+            <Textarea
+              value={props.draft.scope}
+              onChange={(event) =>
+                props.onDraftChange({ ...props.draft, scope: event.target.value })
+              }
+            />
+          </label>
+          <label className="space-y-1 text-xs md:col-span-2">
+            <span>Harness execution instructions</span>
+            <Textarea
+              value={props.draft.executionInstructions}
+              onChange={(event) =>
+                props.onDraftChange({ ...props.draft, executionInstructions: event.target.value })
+              }
+              placeholder="Optional exact instructions for the assigned harness"
+            />
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={props.draft.requiresIntegration}
+              onChange={(event) =>
+                props.onDraftChange({ ...props.draft, requiresIntegration: event.target.checked })
+              }
+            />{' '}
+            Use repository Workspace (integration stays explicit)
+          </label>
+          <div>
+            <Button size="sm" variant="outline" onClick={props.onSave}>
+              Save details
+            </Button>
+          </div>
         </div>
-      </div>
+      </details>
+      <details className="space-y-3 rounded border p-3" open={!unit.assigned_actor}>
+        <summary className="cursor-pointer text-sm font-medium">Change Actor assignment</summary>
+        <div className="grid gap-2 rounded bg-muted/20 p-3 md:grid-cols-[1fr_1fr_auto]">
+          <label className="space-y-1 text-xs">
+            <span>Allocated TaskRole</span>
+            <select
+              className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+              value={props.allocation.role}
+              onChange={(event) =>
+                props.onAllocationChange({ role: event.target.value, actor: '' })
+              }
+            >
+              {roles.map((role) => (
+                <option
+                  key={role.id}
+                  value={role.role}
+                  disabled={
+                    reviewSubject || unit.review_range
+                      ? !hasFormalReview(role)
+                      : hasFormalReview(role)
+                  }
+                >
+                  {taskRoleLabel(role)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="space-y-1 text-xs">
+            <span>Allocated Actor</span>
+            <select
+              className="h-9 w-full rounded-md border bg-background px-2 text-sm"
+              value={props.allocation.actor}
+              onChange={(event) =>
+                props.onAllocationChange({ ...props.allocation, actor: event.target.value })
+              }
+            >
+              <option value="">Unassigned</option>
+              {activeMembers.map((option) => (
+                <option key={option.key} value={option.key}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <div className="flex items-end">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={props.onAllocate}
+              disabled={unit.status !== 'open' || Boolean(readiness.active_execution_ids.length)}
+            >
+              Save allocation
+            </Button>
+          </div>
+        </div>
+      </details>
+      <details className="space-y-3 rounded border p-3">
+        <summary className="cursor-pointer text-sm font-medium">
+          Manage dependencies and workspace
+        </summary>
+        <div className="space-y-2 rounded bg-muted/20 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-sm font-medium">Dependencies</h4>
+            <div className="flex gap-2">
+              {unit.requires_integration &&
+              !props.blockers.some((blocker) => blocker.code === 'workspace_not_prepared') ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={props.onPrepareWorkspace}
+                  disabled={
+                    props.preparing ||
+                    !unit.assigned_actor ||
+                    unit.status !== 'open' ||
+                    Boolean(readiness.active_execution_ids.length)
+                  }
+                >
+                  Prepare workspace
+                </Button>
+              ) : null}
+              <Button size="sm" variant="ghost" onClick={props.onRefreshReadiness}>
+                Refresh readiness
+              </Button>
+            </div>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Runnable: {String(readiness.runnable)} · ready for allocation:{' '}
+            {String(readiness.ready_for_allocation)} · awaiting integration:{' '}
+            {String(readiness.awaiting_integration)} · awaiting acceptance:{' '}
+            {String(readiness.awaiting_acceptance)} · awaiting review approval:{' '}
+            {String(readiness.awaiting_review_approval)}
+            {readiness.active_execution_ids.length
+              ? ` · active Executions: ${readiness.active_execution_ids.join(', ')}`
+              : ''}
+            {readiness.unsatisfied_dependency_ids.length
+              ? ` · unsatisfied: ${readiness.unsatisfied_dependency_ids.join(', ')}`
+              : ''}
+          </p>
+          {dependenciesQuery.isError ? (
+            <p role="alert" className="text-xs text-destructive">
+              {getApiErrorMessage(dependenciesQuery.error, 'Could not load dependencies')}{' '}
+              <button
+                type="button"
+                className="underline"
+                onClick={() => void dependenciesQuery.refetch()}
+              >
+                Retry
+              </button>
+            </p>
+          ) : null}
+          {dependenciesQuery.data?.map((dependency) => (
+            <div
+              key={dependency.depends_on_work_unit_id}
+              className="flex items-center gap-2 text-xs"
+            >
+              <span className="flex-1">
+                Depends on{' '}
+                {units.find((item) => item.id === dependency.depends_on_work_unit_id)?.title ??
+                  dependency.depends_on_work_unit_id}{' '}
+                · {dependency.satisfied ? 'satisfied' : 'open'}
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => props.onRemoveDependency(dependency.depends_on_work_unit_id)}
+              >
+                Remove
+              </Button>
+            </div>
+          ))}
+          <div className="flex gap-2">
+            <select
+              aria-label={`Add dependency to ${unit.title}`}
+              className="h-9 min-w-0 flex-1 rounded-md border bg-background px-2 text-sm"
+              value={props.dependencyTarget}
+              onChange={(event) => props.onDependencyTargetChange(event.target.value)}
+            >
+              <option value="">Choose prerequisite WorkUnit</option>
+              {units
+                .filter(
+                  (candidate) =>
+                    candidate.id !== unit.id &&
+                    !dependenciesQuery.data?.some(
+                      (dependency) => dependency.depends_on_work_unit_id === candidate.id,
+                    ),
+                )
+                .map((candidate) => (
+                  <option key={candidate.id} value={candidate.id}>
+                    {candidate.title}
+                  </option>
+                ))}
+            </select>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!props.dependencyTarget}
+              onClick={props.onAddDependency}
+            >
+              Add dependency
+            </Button>
+          </div>
+        </div>
+      </details>
       {unit.requires_integration ? (
         <>
           {(() => {
@@ -1461,10 +1795,8 @@ function WorkUnitCard(props: WorkUnitCardProps) {
                 key={unit.version}
                 aria-label={`Execution to integrate ${unit.title}`}
                 className="h-9 w-full rounded-md border bg-background px-2 text-sm"
-                defaultValue=""
-                onChange={(event) => {
-                  if (event.target.value) props.onIntegrate(event.target.value)
-                }}
+                value={integrationExecutionId}
+                onChange={(event) => setIntegrationExecutionId(event.target.value)}
               >
                 <option value="">Select exact completed Execution</option>
                 {completedExecutions.map((execution) => (
@@ -1475,6 +1807,18 @@ function WorkUnitCard(props: WorkUnitCardProps) {
                 ))}
               </select>
             </label>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={
+                !completedExecutions.some((execution) => execution.id === integrationExecutionId)
+              }
+              onClick={() => {
+                if (integrationExecutionId) props.onIntegrate(integrationExecutionId)
+              }}
+            >
+              Integrate selected result
+            </Button>
             <p className="text-xs text-muted-foreground">
               The API validates that the selected Execution produced this WorkUnit&apos;s current
               result.

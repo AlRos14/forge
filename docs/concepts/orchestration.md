@@ -133,6 +133,82 @@ resuming a compatible task-scoped HarnessSession; PR6 always uses Start with a
 fresh, Execution-bound HarnessSession. The Execution remains independently
 auditable.
 
+## Harness quota and availability waits
+
+A provider quota error is an availability failure, not a failed implementation
+or an adverse ReviewReport. Codex recognizes quota only on its native scoped
+error channels; an assistant discussing a quota error cannot activate this
+path. Structured retry delays and exhausted account-window reset timestamps
+supply the wait deadline. Unknown reset information uses the normal bounded
+cooldown; Forge does not guess a reset time from human-readable clock text.
+When multiple account windows are exhausted, the wait covers all of them.
+The common router also treats a zero quota retry delay as an unknown reset
+and applies its existing bounded cooldown, for every harness.
+
+Persisted routing records retain the `executor_unavailable` disposition and
+retry deadline. Waiting does not start another Execution or coordination turn.
+Worker availability failures do not create generic coordinator wakes: quota,
+cooldown and unavailable executors belong to the exact retry/fallback circuit,
+regardless of harness. Dispatch reclassifies the original durable event, so an
+older queued availability wake is closed before reserving another attempt or
+charging a coordinator turn. Historical Executions and charges remain recorded.
+The worker wait is bound to the newest Execution for the exact current
+WorkUnit revision, Actor and Agent profile. It does not depend on the aggregate
+Task remaining blocked: another WorkUnit or coordinator may keep that Task
+active. Future deadlines withhold readiness, workspace preparation and fresh
+admission, including range-review WorkUnits. A missing or malformed worker
+deadline withholds fresh admission until valid routing evidence or an explicit
+assignment/profile change exists. A current Project owner or administrator can
+request `POST /executions/{id}/availability-retry` for an exact failed Agent
+WorkUnit, including before its saved deadline. The UI offers **Retry now** on
+the current failed Execution. This records one immutable Human intent and one
+idempotent child, preserving the original failure, deadline and consumed budgets.
+It is not a claim that the provider has restored quota. A renewed quota rejection
+records the normal bounded wait again; it does not probe other models on that
+same exhausted account in a loop. The advisory cooldown bypass reaches the
+common executor only through the server-authorized daemon Start flag, never
+Agent configuration or model output. Server and daemon must both support this
+Start field. Unrelated WorkUnits retain their persisted waits.
+
+Availability recovery separates continuing the WorkUnit from resuming its native
+session. A matching pending HarnessSession without a native external ID creates
+a fresh session for the child; a compatible active native session is reused.
+Ambiguous/mismatched bindings, pending sessions that already claim a native ID,
+ended/failed sessions, and uncertain provider Starts fail closed. Ordinary
+`POST /executions/{id}/follow-up` retains its existing strict session semantics.
+The retry preserves Actor, Role, WorkUnit revision, workspace and frozen review
+inputs and cannot answer a Human question, change a verdict or release a Gate.
+
+A past deadline renews the exact failed Execution through the existing
+idempotent same-Agent follow-up path. A newer
+attempt or a different current assignment/profile supersedes the old wait.
+After the deadline, normal admission revalidates the exact Actor, WorkUnit,
+TaskRole, authorization, dispatch, lifecycle and provider-Start authority.
+A due deadline is not a workspace repair or new authority: exact source results
+and ready Workspaces with valid leases are still required by normal admission.
+A same-Agent retry needs no cross-Agent fallback grant. Moving to a different
+Agent still requires the current explicit fallback policy. Unknown or invalid
+scope, an uncertain provider start, and unrelated Task blocks remain fenced.
+
+A typed availability failure does not consume the ordinary cognitive-failure
+retry budget. Its failed technical Execution and actual token usage remain
+recorded. A quota rejection when starting a commit reminder retains the main
+turn's actual usage. Orchestrator wakes wait durably until their availability
+deadline rather than immediately spending ordinary failure retries. Existing attempts
+and admitted coordination turns are never refunded or reset; each renewed
+coordinator admission still obeys the current turn budget.
+
+The coordination counter is a distinct bound. At `turn_count == max_turns`,
+Forge rejects new coordinator turns. It does not cancel already admitted work,
+approve a review, release a Gate, or mark the Task delivered. Reauthorization
+and quota recovery do not reset this counter. A current Project owner or admin
+can explicitly increase the limit through `PUT /tasks/{id}/coordination/limits`
+or **Autonomy limits and extra rounds** in the UI. The UI offers **Authorize 8
+extra coordinator turns**; consumed turns, current authorization and other
+limits remain unchanged. Increasing the limit does not itself create a generic
+RequestTurn. There is no automatic increase. These fences preserve INV-016,
+INV-029 and INV-030.
+
 ## Multiple orchestrators
 
 Several orchestrators may occupy one collaborative TaskRole. They communicate
@@ -389,3 +465,16 @@ Coordination envelope v2 may preauthorize up to three fallback Agents per TaskRo
 A micro-fix must cite findings and paths from its exact source report. The diff is measured from the reviewed commit and is limited to three files, sixty changed lines, and at most three micro-fixes per Task; undeclared paths, dependency changes, and protected control files fail the bounds check. Every result goes through an independent formal review and a fresh Gate.
 
 A coordinator replan is classified in Rust against the objective, current team, existing and proposed WorkUnits, budget, repository/path scope, and envelope grants. At most two replans are recorded per Task. A `WorkUnitPlan` may supply a complete `repository_set` with `primary`, `affected`, and `context` roles. Each planned WorkUnit may also include `repository_ids` to select a writable subset; IDs must be unique and writable in the current set or the proposed set on a replan. `requires_integration: true` marks a WorkUnit that changes repository content (repository Workspace; its result is integrated before dependents run); `false` is non-repository work. A non-review WorkUnit that lists `repository_ids` with `requires_integration: false` is rejected with `coordination.plan_repository_requires_integration`, in initial plans and replans alike; formal review WorkUnits are exempt because they never require integration. A change to `repository_ids` for an existing plan key counts as a scope change and requires the exact Human decision before materialization. Membership, role, or order changes to `repository_set` have the same requirement. The primary remains fixed because `Task.repo_id` mirrors it and V181 guards preserve that identity. Resume revalidates the base repository revision/digest and decision in the materialization transaction, then pins new WorkUnits to the new immutable revision and persists their repository selections. Removal fails closed while an open WorkUnit, running Execution, active lease/batch, or nonterminal PR/admission references the repo; catalog rows needed by old references remain as context. Existing revisions and pins are never rewritten. See [delivery fluency](delivery-fluency.md) and the [coordinator verification and PR loop plan](../plans/coordinator-verification-and-pr-loop.md).
+
+### Rejected range-correction continuation
+
+A completed coordinator response cannot grant corrections against an obsolete
+integrated HEAD or findings outside its exact current authorized disposition.
+The persisted response remains historical evidence. When those deterministic
+correction-source guards reject it, Forge records
+`review.correction_source_rejected` and fails the exact coordination request
+and wake. It does not retry the same completed output as a transient database
+failure, create correction WorkUnits from it, or change the review verdict.
+The durable scanner can then admit triage for the latest eligible report under
+the existing authorization and turn budget. SQLite I/O/locking failures remain
+retryable; a dispatch pause still defers application until resume.

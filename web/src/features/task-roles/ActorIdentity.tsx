@@ -24,13 +24,20 @@ export function resolveActorIdentity(
   }
 
   const agent = agents.find((item) => item.id === actor.id)
+  if (!agent) {
+    return {
+      name: 'Agent',
+      kind: 'Agent',
+      context: 'Agent details not loaded; availability is not known',
+    }
+  }
   const host = agent?.daemon_id ? daemons.find((item) => item.id === agent.daemon_id) : undefined
   return {
     name: agent?.name?.trim() || 'Agent',
     kind: 'Agent',
     context: [
-      agent?.executor_type.replaceAll('_', ' ') || 'Harness unavailable',
-      host?.hostname ?? (agent?.daemon_id ? 'Assigned host unavailable' : 'Host not pinned'),
+      agent.executor_type.replaceAll('_', ' '),
+      host?.hostname ?? (agent.daemon_id ? 'Assigned host details not loaded' : 'Host selected at admission'),
     ].join(' · '),
   }
 }

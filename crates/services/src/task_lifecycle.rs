@@ -167,6 +167,8 @@ impl TaskLifecycleService {
             .ok_or_else(|| ServiceError::not_found("task lifecycle", task.id.clone()))?;
         let dispatch = self.get_dispatch(&task.id).await?;
         let work_units = WorkUnitRepo::list_by_task(&*self.db, &task.id).await?;
+        let review_barrier_messages =
+            crate::review_range::barrier::pending_blocker_messages(&self.db, &task.id).await?;
         let recovery_required_work_units =
             ExecutionRepo::list_work_unit_recovery_required_candidates(&*self.db)
                 .await?
@@ -187,12 +189,16 @@ impl TaskLifecycleService {
         for unit in work_units {
             let active_execution_ids =
                 WorkUnitRepo::list_active_execution_ids(&*self.db, &unit.id).await?;
+            let correction_barrier =
+                crate::review_range::correction_barrier::pending(&self.db, &unit.task_id, &unit.id)
+                    .await?;
             let dependencies = WorkUnitRepo::list_dependencies(&*self.db, &unit.id).await?;
             let unsatisfied_dependency_ids = dependencies
                 .iter()
                 .filter(|dependency| !dependency.satisfied)
                 .map(|dependency| dependency.depends_on_work_unit_id.clone())
                 .collect::<Vec<_>>();
+            let mut executor_wait = None;
             let (allocation_eligible, agent_unavailable) = match unit.assigned_actor.as_ref() {
                 Some(db::ActorRef::Agent(agent_id)) => {
                     let active: i64 = sqlx::query_scalar(
@@ -210,6 +216,19 @@ impl TaskLifecycleService {
                     .fetch_one(self.db.pool())
                     .await?;
                     let agent = AgentRepo::get_by_id(&*self.db, agent_id).await?;
+                    if let Some(agent) = agent.as_ref() {
+                        let availability =
+                            crate::executor_availability::work_unit_executor_availability_for_agent(
+                                &self.db,
+                                &unit,
+                                agent,
+                                chrono::Utc::now(),
+                            )
+                            .await?;
+                        if availability.blocks_readiness() {
+                            executor_wait = availability.reason();
+                        }
+                    }
                     (
                         active != 0,
                         agent.is_none() || agent.as_ref().is_some_and(|agent| agent.paused),
@@ -363,6 +382,7 @@ impl TaskLifecycleService {
             } else {
                 true
             };
+            let review_barrier_message = review_barrier_messages.get(&unit.id).cloned();
             let awaiting_review_approval = if let (Some(gate_id), Some(line_id)) = (
                 unit.review_approval_gate_id.as_deref(),
                 unit.review_approval_line_id.as_deref(),
@@ -469,6 +489,27 @@ impl TaskLifecycleService {
                 WorkUnitStatus::Open if !unsatisfied_dependency_ids.is_empty() => (
                     "waiting_dependency",
                     Some("one or more prerequisites are unsatisfied"),
+                    None,
+                ),
+                WorkUnitStatus::Open if review_barrier_message.is_some() => (
+                    "awaiting_review_checkpoint",
+                    review_barrier_message.as_deref(),
+                    None,
+                ),
+                WorkUnitStatus::Open if correction_barrier.is_some() => {
+                    let reason = if correction_barrier
+                        .as_ref()
+                        .is_some_and(|barrier| barrier.reason == "stale_integrated_base")
+                    {
+                        "the correction Workspace base is behind the exact current integrated head"
+                    } else {
+                        "an earlier same-repository correction is still pending integration"
+                    };
+                    ("waiting_dependency", Some(reason), None)
+                }
+                WorkUnitStatus::Open if executor_wait.is_some() => (
+                    "waiting_dependency",
+                    executor_wait.as_deref(),
                     None,
                 ),
                 WorkUnitStatus::Open if !result_available => (

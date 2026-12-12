@@ -2,6 +2,7 @@ use std::{fmt, str::FromStr};
 
 use crate::CreateDomainEvent;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
@@ -921,6 +922,220 @@ pub struct WorkUnitIntegration {
     pub finished_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+/// Exact immutable origin that authorizes one automatic local WorkUnit
+/// integration continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkUnitAutoIntegrationSourceKind {
+    PlanMaterialization,
+    QualityRequest,
+    ReworkIntent,
+    RangeCorrection,
+}
+
+impl fmt::Display for WorkUnitAutoIntegrationSourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::PlanMaterialization => "plan_materialization",
+            Self::QualityRequest => "quality_request",
+            Self::ReworkIntent => "rework_intent",
+            Self::RangeCorrection => "range_correction",
+        })
+    }
+}
+
+impl FromStr for WorkUnitAutoIntegrationSourceKind {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "plan_materialization" => Ok(Self::PlanMaterialization),
+            "quality_request" => Ok(Self::QualityRequest),
+            "rework_intent" => Ok(Self::ReworkIntent),
+            "range_correction" => Ok(Self::RangeCorrection),
+            other => Err(format!(
+                "unknown WorkUnit auto-integration source kind: {other}"
+            )),
+        }
+    }
+}
+
+/// Exact immutable provenance of one range-review correction WorkUnit.
+///
+/// The row is created inside the automatic-integration admission transaction,
+/// after the current report, triage, rework round, finding links, author
+/// attribution and repository have been revalidated. It is never rewritten;
+/// a restart reuses the same deterministic id and digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnitRangeCorrectionSource {
+    pub id: String,
+    pub task_id: String,
+    pub work_unit_id: String,
+    pub work_unit_version: i64,
+    pub report_artifact_id: String,
+    pub report_digest: String,
+    pub checkpoint_id: String,
+    pub range_id: String,
+    pub triage_decision_digest: Option<String>,
+    pub triage_execution_id: Option<String>,
+    pub triage_authorization_version: Option<i64>,
+    pub rework_round: i64,
+    pub rework_idempotency_key: String,
+    pub author_work_unit_id: Option<String>,
+    pub author_execution_id: Option<String>,
+    pub author_actor_kind: Option<String>,
+    pub author_actor_id: Option<String>,
+    pub repo_id: String,
+    pub base_commit: String,
+    pub finding_ids: Vec<String>,
+    pub source_digest: String,
+    pub created_at: String,
+}
+
+impl WorkUnitRangeCorrectionSource {
+    /// Canonical source identity. `created_at` and the stored digest are not
+    /// inputs, so a restart derives the same value before it reads the row.
+    pub fn canonical_digest(&self) -> Result<String, String> {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "source_kind": "range_correction",
+            "source_id": self.id,
+            "task_id": self.task_id,
+            "work_unit_id": self.work_unit_id,
+            "work_unit_version": self.work_unit_version,
+            "report_artifact_id": self.report_artifact_id,
+            "report_digest": self.report_digest,
+            "checkpoint_id": self.checkpoint_id,
+            "range_id": self.range_id,
+            "triage_decision_digest": self.triage_decision_digest,
+            "triage_execution_id": self.triage_execution_id,
+            "triage_authorization_version": self.triage_authorization_version,
+            "rework_round": self.rework_round,
+            "rework_idempotency_key": self.rework_idempotency_key,
+            "author_work_unit_id": self.author_work_unit_id,
+            "author_execution_id": self.author_execution_id,
+            "author_actor_kind": self.author_actor_kind,
+            "author_actor_id": self.author_actor_id,
+            "repo_id": self.repo_id,
+            "base_commit": self.base_commit,
+            "finding_ids": self.finding_ids,
+        }))
+        .map_err(|error| format!("range correction source could not be encoded: {error}"))?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnitAutoIntegrationSource {
+    pub kind: WorkUnitAutoIntegrationSourceKind,
+    pub id: String,
+    /// Exact row version: materialization plan version, quality-request
+    /// version, rework round, or range rework round.
+    pub version: Option<i64>,
+    pub digest: String,
+    pub plan_artifact_id: Option<String>,
+    pub plan_digest: Option<String>,
+    pub authorization_binding_id: Option<String>,
+    /// Present only for a range correction. The receipt stores the same id,
+    /// version and digest, while the repository revalidates every binding
+    /// inside its admission transaction.
+    pub range_correction: Option<WorkUnitRangeCorrectionSource>,
+}
+
+/// The durable authority snapshot read immediately before automatic local
+/// integration. The repository revalidates it inside the `BEGIN IMMEDIATE`
+/// transaction that inserts the parent `work_unit_integration` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmitWorkUnitAutoIntegration {
+    pub receipt_id: String,
+    pub task_id: String,
+    pub work_unit_id: String,
+    pub work_unit_version: i64,
+    pub execution_id: String,
+    pub idempotency_key: String,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub envelope_allows_repository_write: bool,
+    pub envelope_allows_integration: bool,
+    pub caller_user_id: String,
+    pub dispatch_version: i64,
+    pub lifecycle_version: i64,
+    pub lifecycle_state: String,
+    pub source: WorkUnitAutoIntegrationSource,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkUnitAutoIntegrationState {
+    Running,
+    Succeeded,
+    Conflict,
+    Failed,
+}
+
+impl fmt::Display for WorkUnitAutoIntegrationState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Conflict => "conflict",
+            Self::Failed => "failed",
+        })
+    }
+}
+
+impl FromStr for WorkUnitAutoIntegrationState {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "conflict" => Ok(Self::Conflict),
+            "failed" => Ok(Self::Failed),
+            other => Err(format!("unknown WorkUnit auto-integration state: {other}")),
+        }
+    }
+}
+
+impl WorkUnitAutoIntegrationState {
+    pub fn is_terminal(self) -> bool {
+        self != Self::Running
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnitAutoIntegrationReceipt {
+    pub id: String,
+    pub task_id: String,
+    pub work_unit_id: String,
+    pub work_unit_version: i64,
+    pub execution_id: String,
+    pub work_unit_integration_id: Option<String>,
+    pub idempotency_key: String,
+    pub source_kind: WorkUnitAutoIntegrationSourceKind,
+    pub source_id: String,
+    pub source_version: Option<i64>,
+    pub source_digest: String,
+    pub plan_artifact_id: Option<String>,
+    pub plan_digest: Option<String>,
+    pub authorization_binding_id: Option<String>,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub caller_user_id: String,
+    pub dispatch_version: i64,
+    pub lifecycle_version: i64,
+    pub lifecycle_state: String,
+    pub state: WorkUnitAutoIntegrationState,
+    pub failure_code: Option<String>,
+    pub failure_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -3489,11 +3704,62 @@ pub struct MaterializeTaskCoordinationPlanInput {
     pub expected_repository_set_digest: Option<String>,
     pub repository_set_revision_change: Option<CreateTaskRepositorySetRevision>,
     pub coordinator_replan_decision: Option<CoordinatorReplanDecisionProof>,
+    /// Present only for the explicit execute action. The source plan keeps its
+    /// original authorization version; this binding proves that one exact
+    /// compatible authorization change still protects the same task, team,
+    /// envelope, coordinator, and review policy.
+    pub authorization_binding: Option<PlanAuthorizationBindingInput>,
+    /// The explicit Task execute action cannot consume a Project-batch grant.
+    pub standalone_execution: bool,
     pub work_units: Vec<MaterializedWorkUnit>,
     pub receipt_digest: String,
     pub created_by: String,
     pub created_at: String,
     pub events: Vec<CreateDomainEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanAuthorizationBindingInput {
+    pub id: String,
+    pub task_id: String,
+    pub plan_artifact_id: String,
+    pub plan_request_id: String,
+    pub plan_digest: String,
+    pub plan_authorization_version: i64,
+    pub plan_version: i64,
+    pub task_version: i64,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub coordinator_task_role_id: String,
+    pub coordinator_actor: ActorRef,
+    pub request_execution_id: String,
+    pub bound_by: String,
+    pub idempotency_key: String,
+    pub request_digest: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskCoordinationPlanAuthorizationBinding {
+    pub id: String,
+    pub task_id: String,
+    pub plan_artifact_id: String,
+    pub plan_request_id: String,
+    pub plan_digest: String,
+    pub plan_authorization_version: i64,
+    pub plan_version: i64,
+    pub task_version: i64,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub coordinator_task_role_id: String,
+    pub coordinator_actor: ActorRef,
+    pub request_execution_id: String,
+    pub bound_by: String,
+    pub idempotency_key: String,
+    pub request_digest: String,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -4610,6 +4876,60 @@ pub struct HumanDecisionWrite {
     pub event: Option<DomainEvent>,
 }
 
+/// Replace one still-open range question with the exact current applicable
+/// question. The DB writer revalidates the immutable evidence and current
+/// authority inside one `BEGIN IMMEDIATE` transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersedeRangeHumanDecision {
+    pub superseded_decision_id: String,
+    pub expected_version: i64,
+    pub replacement_decision_id: String,
+    pub receipt_id: String,
+    pub superseded_at: String,
+}
+
+/// Immutable provenance of one live range question replaced by another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeHumanDecisionSupersession {
+    pub id: String,
+    pub task_id: String,
+    pub superseded_decision_id: String,
+    pub superseded_decision_version: i64,
+    pub superseded_request_id: String,
+    pub superseded_report_artifact_id: String,
+    pub superseded_report_digest: String,
+    pub replacement_decision_id: String,
+    pub replacement_request_id: String,
+    pub replacement_report_artifact_id: String,
+    pub replacement_report_digest: String,
+    pub authorization_version: i64,
+    pub task_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub review_policy_revision: Option<i64>,
+    pub review_policy_digest: Option<String>,
+    pub repository_set_revision: i64,
+    pub repo_id: String,
+    pub superseded_human_finding_ids_json: String,
+    pub superseded_human_finding_digests_json: String,
+    pub superseded_correct_finding_ids_json: String,
+    pub superseded_correct_finding_digests_json: String,
+    pub replacement_human_finding_ids_json: String,
+    pub replacement_human_finding_digests_json: String,
+    pub replacement_correct_finding_ids_json: String,
+    pub replacement_correct_finding_digests_json: String,
+    pub superseded_options_json: String,
+    pub replacement_options_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeHumanDecisionSupersessionWrite {
+    pub decision: HumanDecisionRequest,
+    pub receipt: RangeHumanDecisionSupersession,
+    pub event: Option<DomainEvent>,
+}
+
 // ---------------------------------------------------------------------------
 // V173 (coordinator-verification-and-pr-loop, Phase 2): PR feedback policy,
 // external feedback ledger and triage, PR external actions.
@@ -5645,6 +5965,132 @@ pub struct ReviewCorrectionLink {
     pub repo_id: String,
     pub report_artifact_id: String,
     pub base_commit: String,
+    pub created_at: String,
+}
+
+/// Immutable provenance of one Human `keep_open` answer over one exact
+/// immutable finding. A hold is only a hold-open disposition; it is never a
+/// waiver, resolution, correction or permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFindingHold {
+    pub id: String,
+    pub task_id: String,
+    pub repo_id: String,
+    pub finding_id: String,
+    pub finding_digest: String,
+    pub decision_id: String,
+    pub decision_version: i64,
+    pub source_request_id: String,
+    pub source_report_artifact_id: String,
+    pub source_report_digest: String,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub review_policy_revision: Option<i64>,
+    pub review_policy_digest: Option<String>,
+    pub answered_by_user_id: String,
+    pub answered_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateReviewFindingHold {
+    pub id: String,
+    pub task_id: String,
+    pub repo_id: String,
+    pub finding_id: String,
+    pub finding_digest: String,
+    pub decision_id: String,
+    pub decision_version: i64,
+    pub source_request_id: String,
+    pub source_report_artifact_id: String,
+    pub source_report_digest: String,
+    pub authorization_version: i64,
+    pub team_digest: String,
+    pub envelope_digest: String,
+    pub review_policy_revision: Option<i64>,
+    pub review_policy_digest: Option<String>,
+    pub answered_by_user_id: String,
+    pub answered_at: String,
+    pub created_at: String,
+}
+
+/// Immutable link from one exact range triage request/report/finding to the
+/// prior `keep_open` hold it reused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFindingHoldUse {
+    pub id: String,
+    pub hold_id: String,
+    pub task_id: String,
+    pub request_id: String,
+    pub report_artifact_id: String,
+    pub execution_id: String,
+    pub authorization_version: i64,
+    pub finding_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateReviewFindingHoldUse {
+    pub id: String,
+    pub hold_id: String,
+    pub task_id: String,
+    pub request_id: String,
+    pub report_artifact_id: String,
+    pub execution_id: String,
+    pub authorization_version: i64,
+    pub finding_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewCorrectionBatchSource {
+    HumanDecisionCorrect,
+    RecoveryTriage,
+}
+
+enum_strings!(ReviewCorrectionBatchSource {
+    HumanDecisionCorrect => "human_decision_correct",
+    RecoveryTriage => "recovery_triage",
+});
+
+/// Immutable receipt for a bounded correction batch appended to a report whose
+/// single `review_rework_round` row already exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewCorrectionBatch {
+    pub id: String,
+    pub task_id: String,
+    pub report_artifact_id: String,
+    pub request_id: String,
+    pub round: i64,
+    pub triage_execution_id: String,
+    pub triage_authorization_version: i64,
+    pub triage_decision_digest: String,
+    pub source_kind: ReviewCorrectionBatchSource,
+    pub source_id: String,
+    pub finding_ids: Vec<String>,
+    pub work_unit_ids: Vec<String>,
+    pub idempotency_key: String,
+    pub created_by: ActorRef,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateReviewCorrectionBatch {
+    pub id: String,
+    pub task_id: String,
+    pub report_artifact_id: String,
+    pub request_id: String,
+    pub round: i64,
+    pub triage_execution_id: String,
+    pub triage_authorization_version: i64,
+    pub triage_decision_digest: String,
+    pub source_kind: ReviewCorrectionBatchSource,
+    pub source_id: String,
+    pub finding_ids: Vec<String>,
+    pub work_unit_ids: Vec<String>,
+    pub idempotency_key: String,
+    pub created_by: ActorRef,
     pub created_at: String,
 }
 

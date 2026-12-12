@@ -2162,6 +2162,7 @@ printf '%s\n' '{"type":"step_finish","sessionID":"ses_test","part":{"type":"step
                 logs_path: logs_path.to_string_lossy().to_string(),
                 heartbeat_interval_seconds: 1,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await
@@ -2286,6 +2287,7 @@ printf '%s\n' '{"type":"step_finish","sessionID":"ses_test","part":{"type":"step
                 .to_string(),
             heartbeat_interval_seconds: 1,
             max_turns: None,
+            availability_probe: false,
             log_sender: None,
         };
         let execution_adapter = Arc::clone(&adapter);
@@ -2388,6 +2390,7 @@ printf '%s\n' '{"type":"error","sessionID":"ses_test","error":{"data":{"message"
                 logs_path: logs_path.to_string_lossy().to_string(),
                 heartbeat_interval_seconds: 1,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await
@@ -2436,6 +2439,7 @@ printf '%s\n' '{"type":"step_start","sessionID":"ses_test","part":{"type":"step-
                 logs_path: logs_path.to_string_lossy().to_string(),
                 heartbeat_interval_seconds: 1,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await

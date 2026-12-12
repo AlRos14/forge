@@ -28,6 +28,7 @@ pub mod clis;
 pub mod collaboration;
 pub mod daemons;
 pub mod events;
+pub mod execution_availability;
 pub mod executions;
 pub mod executor_types;
 pub mod external_links;

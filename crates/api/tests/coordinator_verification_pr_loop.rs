@@ -5,7 +5,7 @@ mod common;
 use api_types::{
     ErrorResponse, ExternalFeedbackItemListResponse, GateResponse, PrExternalActionListResponse,
     PrFeedbackPolicyResponse, PrReworkListResponse, ProviderEntriesResponse, ProviderEntryResponse,
-    RepoResponse, TaskResponse,
+    RepoResponse, TaskResponse, TaskReviewPolicyResponse,
 };
 use axum::http::{Method, StatusCode};
 use common::{
@@ -55,11 +55,6 @@ async fn fixture(prefix: &str) -> Fixture {
 #[tokio::test]
 async fn review_range_coordinator_gate_creation_pins_current_review_policy() {
     let f = fixture("review-range-coordinator-gate").await;
-    let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM project WHERE id = ?")
-        .bind(&f.project_id)
-        .fetch_one(f.harness.state.db.pool())
-        .await
-        .expect("Project owner");
     let review_policy = json!({
         "schema_version": 1,
         "risk_class": "r1",
@@ -72,21 +67,18 @@ async fn review_range_coordinator_gate_creation_pins_current_review_policy() {
         "coordinator_may_request": true,
         "max_checkpoints_per_repo": 12
     });
-    let review_policy_digest = "c".repeat(64);
-    sqlx::query(
-        "INSERT INTO task_review_policy_revision (
-             task_id, revision, state, policy_json, digest, risk_class,
-             coverage_required, source, created_by_user_id, created_at, superseded_at
-         ) VALUES (?, 1, 'current', ?, ?, 'r1', 1, 'owner', ?, ?, NULL)",
+    let updated_policy: TaskReviewPolicyResponse = json_request_with_bearer(
+        &f.harness.app,
+        Method::PUT,
+        &format!("/api/v1/tasks/{}/review-policy", f.task_id),
+        &f.token,
+        json!({"expected_revision": 1, "policy": review_policy}),
+        StatusCode::OK,
     )
-    .bind(&f.task_id)
-    .bind(review_policy.to_string())
-    .bind(&review_policy_digest)
-    .bind(&owner_id)
-    .bind(db::now_rfc3339())
-    .execute(f.harness.state.db.pool())
-    .await
-    .expect("current Task review policy");
+    .await;
+    let current_policy = updated_policy.policy.expect("current Task review policy");
+    assert_eq!(current_policy.revision, 2);
+    let review_policy_digest = current_policy.digest;
 
     let gate: GateResponse = json_request_with_bearer(
         &f.harness.app,
@@ -109,10 +101,10 @@ async fn review_range_coordinator_gate_creation_pins_current_review_policy() {
     .await;
     let policy = gate.active_policy.expect("active Gate policy").policy;
     assert_eq!(policy["schema_version"], 4);
-    assert_eq!(policy["review_coverage"]["review_policy_revision"], 1);
+    assert_eq!(policy["review_coverage"]["review_policy_revision"], 2);
     assert_eq!(
-        policy["review_coverage"]["review_policy_digest"],
-        review_policy_digest
+        policy["review_coverage"]["review_policy_digest"].as_str(),
+        Some(review_policy_digest.as_str())
     );
 }
 

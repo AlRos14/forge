@@ -1,16 +1,125 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/api/client'
-import type { HumanDecisionResponse, Task } from '@/types/generated'
-import { TaskHumanDecisionCard } from './task-human-decisions-panel'
+import type {
+  HumanDecisionResponse,
+  ReviewFindingResponse,
+  TaskCoordinationRequestResponse,
+  TaskReviewTriageResponse,
+  Task,
+} from '@/types/generated'
+import {
+  TaskHumanDecisionCard,
+  TaskHumanDecisionsPanel,
+  describeDecisionContinuation,
+} from './task-human-decisions-panel'
 
-const answer = vi.hoisted(() => ({ mutateAsync: vi.fn(), isPending: false }))
+const answer = vi.hoisted(() => ({
+  mutateAsync: vi.fn(),
+  isPending: false,
+  items: [] as HumanDecisionResponse[],
+  findings: [] as ReviewFindingResponse[],
+  findingsLoading: false,
+  findingsError: false,
+  isLoading: false,
+  isError: false,
+  refetch: vi.fn(),
+  coordination: null as { review_triage?: TaskReviewTriageResponse[] } | null,
+  coordinationRequest: null as TaskCoordinationRequestResponse | null,
+}))
 
 vi.mock('@/api/hooks', () => ({
   useAnswerHumanDecision: () => answer,
-  useTaskHumanDecisionsQuery: () => ({ data: { items: [] }, isLoading: false, isError: false }),
+  useTaskHumanDecisionsQuery: () => ({
+    data: { items: answer.items },
+    isLoading: answer.isLoading,
+    isError: answer.isError,
+    refetch: answer.refetch,
+  }),
+  useTaskCoordinationQuery: () => ({
+    data: answer.coordination,
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useTaskCoordinationRequestQuery: () => ({
+    data: answer.coordinationRequest,
+    isLoading: false,
+    isError: false,
+    isFetching: false,
+    refetch: vi.fn(),
+  }),
+  useTaskReviewFindingsQuery: () => ({
+    data: { items: answer.findings },
+    isLoading: answer.findingsLoading,
+    isError: answer.findingsError,
+    refetch: vi.fn(),
+  }),
 }))
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
+
+beforeEach(() => {
+  answer.items = []
+  answer.findings = []
+  answer.findingsLoading = false
+  answer.findingsError = false
+  answer.isLoading = false
+  answer.isError = false
+  answer.coordination = null
+  answer.coordinationRequest = null
+  answer.mutateAsync.mockReset()
+})
+
+const reviewReportId = '11111111-1111-4111-8111-111111111111'
+const reviewFindingId = '22222222-2222-4222-8222-222222222222'
+
+function reviewFinding(overrides: Partial<ReviewFindingResponse> = {}): ReviewFindingResponse {
+  return {
+    id: reviewFindingId,
+    task_id: 'task-1',
+    repo_id: 'repo-1',
+    range_id: 'range-1',
+    report_artifact_id: reviewReportId,
+    label: 'F1',
+    severity: 'P1',
+    title: 'Retry loop drops the final attempt',
+    evidence: 'Attempt 3 is discarded.',
+    invariant: null,
+    anchor_commit: 'a'.repeat(40),
+    open: true,
+    locations: [],
+    disposition: null,
+    correction_work_unit_ids: [],
+    resolutions: [],
+    created_at: '',
+    ...overrides,
+  }
+}
+
+function reviewFindingDecision(
+  overrides: Partial<HumanDecisionResponse> = {},
+): HumanDecisionResponse {
+  return decision({
+    question: `Choose how to handle the Human-routed findings in ReviewReport ${reviewReportId}: ${reviewFindingId}`,
+    evidence_links: [{ kind: 'review_report', id: reviewReportId, digest: 'f'.repeat(64) }],
+    ...overrides,
+  })
+}
+
+function reviewTriage(overrides: Partial<TaskReviewTriageResponse> = {}): TaskReviewTriageResponse {
+  return {
+    reviewed_repo_id: 'repo-1',
+    retained_hold_finding_ids: [],
+    review_report_artifact_id: reviewReportId,
+    execution_id: 'coordinator-1',
+    disposition: 'human',
+    rationale: 'The decision report rationale.',
+    instructions: 'Keep the correction bounded to this finding.',
+    review_work_unit_id: null,
+    created_at: '2026-12-06T10:00:00Z',
+    ...overrides,
+  }
+}
 
 const task = {
   id: 'task-1',
@@ -65,6 +174,39 @@ function decision(overrides: Partial<HumanDecisionResponse> = {}): HumanDecision
   }
 }
 
+function continuationRequest(
+  overrides: Partial<TaskCoordinationRequestResponse> = {},
+): TaskCoordinationRequestResponse {
+  return {
+    id: 'resume-1',
+    task_id: 'task-1',
+    kind: 'human_decision_resume',
+    review_report_artifact_id: null,
+    review_report_digest: null,
+    review_producer_execution_id: null,
+    source_subject_kind: 'human_decision',
+    source_subject_id: 'decision-1',
+    source_subject_digest: 'd'.repeat(64),
+    resumes_request_id: 'request-1',
+    mode: 'proposal',
+    state: 'requested',
+    authorization_version: 1,
+    objective_digest: 'c'.repeat(64),
+    request_digest: 'e'.repeat(64),
+    brief: { objective: 'Continue', constraints: null, acceptance_criteria: [], context: null },
+    wake_id: null,
+    execution_id: null,
+    plan_artifact_id: null,
+    failure_code: null,
+    failure_message: null,
+    version: 1,
+    created_at: '',
+    updated_at: '',
+    completed_at: null,
+    ...overrides,
+  }
+}
+
 describe('TaskHumanDecisionCard', () => {
   beforeEach(() => {
     answer.mutateAsync.mockReset()
@@ -100,15 +242,367 @@ describe('TaskHumanDecisionCard', () => {
     expect(screen.getByText(/Only a Project owner or admin/)).toBeTruthy()
   })
 
-  it('shows the answered state without an answer action', () => {
+  it('shows the actual answered choice without an answer action', () => {
     render(
       <TaskHumanDecisionCard
         task={task}
-        decision={decision({ state: 'answered', answered_option_id: 'a' })}
+        decision={decision({
+          state: 'answered',
+          answered_option_id: 'b',
+          answered_at: '2026-12-06T10:00:00Z',
+          answer_note: 'Proceed carefully',
+        })}
         canAuthority
       />,
     )
     expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
     expect(screen.getByText('Chosen')).toBeTruthy()
+    expect(screen.getAllByText('Widen scope').length).toBeGreaterThan(0)
+    expect(screen.getByText(/Proceed carefully/)).toBeTruthy()
+    expect(screen.queryByText(/unavailable/i)).toBeNull()
+  })
+
+  it.each(['superseded', 'cancelled'] as const)(
+    'says no answer was recorded for an unanswered %s decision',
+    (state) => {
+      render(
+        <TaskHumanDecisionCard
+          task={task}
+          decision={decision({ state, answered_option_id: null })}
+          canAuthority
+        />,
+      )
+      expect(screen.getByText('No answer was recorded.')).toBeTruthy()
+      expect(screen.queryByText('Chosen')).toBeNull()
+      expect(screen.queryByText(/Chosen option is unavailable/)).toBeNull()
+      expect(screen.queryByText(/can no longer be answered/i)).toBeNull()
+    },
+  )
+
+  it.each([
+    ['requested' as const, 'Continuation queued', /not preparing a new plan/i],
+    ['running' as const, 'Coordinator continuation running', /not merely a queued request/i],
+    ['failed' as const, 'Continuation failed', /Existing plan and WorkUnits are preserved/i],
+  ])('shows the exact %s continuation state for an answered decision', (state, label, detail) => {
+    const answered = decision({
+      state: 'answered',
+      answered_option_id: 'b',
+      resume_request_id: 'resume-1',
+    })
+    const continuation = describeDecisionContinuation(
+      answered,
+      continuationRequest({
+        state,
+        failure_message: state === 'failed' ? 'provider failed' : null,
+      }),
+    )
+    render(
+      <TaskHumanDecisionCard
+        task={task}
+        decision={answered}
+        canAuthority
+        continuation={continuation}
+      />,
+    )
+
+    expect(screen.getByText(label)).toBeTruthy()
+    expect(screen.getByText(detail)).toBeTruthy()
+    expect(screen.getByText('Chosen')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Approve and execute' })).toBeNull()
+  })
+
+  it('gives review-finding questions a readable heading and exact loaded findings', () => {
+    answer.findings = [
+      reviewFinding(),
+      reviewFinding({
+        id: '33333333-3333-4333-8333-333333333333',
+        report_artifact_id: 'another-report',
+        title: 'Unrelated finding',
+      }),
+    ]
+    const structured = reviewFindingDecision()
+    render(<TaskHumanDecisionCard task={task} decision={structured} canAuthority />)
+
+    expect(screen.getByText('Review findings need your decision')).toBeTruthy()
+    expect(screen.getByText('P1')).toBeTruthy()
+    expect(screen.getByText('Retry loop drops the final attempt')).toBeTruthy()
+    expect(screen.queryByText('Unrelated finding')).toBeNull()
+
+    const originalQuestion = screen.getByText(structured.question)
+    expect(originalQuestion.closest('details')?.open).toBe(false)
+    expect(screen.getByText('Technical details')).toBeTruthy()
+    expect(screen.getAllByText(reviewReportId)[0].closest('details')?.open).toBe(false)
+    expect(screen.getByRole('button', { name: 'Record answer' })).toBeTruthy()
+  })
+
+  it('resolves carried-forward findings by exact Task and finding ID, not their original report', () => {
+    answer.findings = [
+      reviewFinding({
+        report_artifact_id: 'earlier-report',
+        title: 'Provider capture is still missing',
+      }),
+      reviewFinding({ task_id: 'other-task', title: 'Wrong Task finding' }),
+    ]
+    render(<TaskHumanDecisionCard task={task} decision={reviewFindingDecision()} canAuthority />)
+    expect(screen.getByText('Provider capture is still missing')).toBeTruthy()
+    expect(screen.queryByText('Wrong Task finding')).toBeNull()
+  })
+
+  it('announces review finding details while they load', () => {
+    answer.findingsLoading = true
+    render(<TaskHumanDecisionCard task={task} decision={reviewFindingDecision()} canAuthority />)
+
+    expect(screen.getByRole('status').textContent).toMatch(/Loading finding details/)
+    expect(screen.getByText('Technical details')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Record answer' })).toBeTruthy()
+  })
+
+  it('keeps exact references and the answer controls when finding details fail to load', () => {
+    answer.findingsError = true
+    render(<TaskHumanDecisionCard task={task} decision={reviewFindingDecision()} canAuthority />)
+
+    expect(screen.getByText(/Finding details could not be loaded/)).toBeTruthy()
+    expect(screen.getByText('Technical details')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Record answer' })).toBeTruthy()
+  })
+
+  it('does not claim finding details are available when none match', () => {
+    answer.findings = []
+    render(<TaskHumanDecisionCard task={task} decision={reviewFindingDecision()} canAuthority />)
+
+    expect(screen.getByText(/Finding details are not available/)).toBeTruthy()
+    expect(screen.queryByText('Review findings need your decision')).not.toBeNull()
+  })
+
+  it('shows readable evidence and exact triage for a carried-forward finding', () => {
+    const originalReportId = '44444444-4444-4444-8444-444444444444'
+    const unrelatedReportId = '55555555-5555-4555-8555-555555555555'
+    const sourceRequest = continuationRequest({
+      id: 'review-request-1',
+      kind: 'review_findings',
+      review_report_artifact_id: reviewReportId,
+      review_report_digest: 'f'.repeat(64),
+      review_producer_execution_id: 'producer-1',
+      execution_id: 'coordinator-1',
+      source_subject_kind: 'commit_range',
+      source_subject_id: 'range-1',
+    })
+    answer.coordinationRequest = sourceRequest
+    answer.coordination = {
+      review_triage: [
+        reviewTriage({
+          review_report_artifact_id: unrelatedReportId,
+          execution_id: 'other-coordinator',
+          rationale: 'Unrelated latest rationale.',
+          instructions: 'Unrelated latest instructions.',
+        }),
+        reviewTriage(),
+      ],
+    }
+    answer.findings = [
+      reviewFinding({
+        report_artifact_id: originalReportId,
+        evidence: 'The final retry is dropped before the response is read.',
+        invariant: 'Every accepted attempt must return a response.',
+        locations: [
+          {
+            path: 'src/retry.ts',
+            line_start: 41,
+            line_end: 47,
+            attribution_kind: 'work_unit',
+            work_unit_id: 'unit-1',
+            execution_id: 'execution-1',
+            actor: { kind: 'agent', id: 'agent-1' },
+          },
+          {
+            path: 'src/retry.ts',
+            line_start: 70,
+            line_end: null,
+            attribution_kind: 'preexisting',
+            work_unit_id: null,
+            execution_id: null,
+            actor: null,
+          },
+          {
+            path: 'src/retry.test.ts',
+            line_start: 12,
+            line_end: 13,
+            attribution_kind: 'upstream',
+            work_unit_id: null,
+            execution_id: null,
+            actor: null,
+          },
+          {
+            path: 'src/retry.test.ts',
+            line_start: 30,
+            line_end: 31,
+            attribution_kind: 'unattributed',
+            work_unit_id: null,
+            execution_id: null,
+            actor: null,
+          },
+        ],
+      }),
+    ]
+    render(
+      <TaskHumanDecisionCard
+        task={task}
+        decision={reviewFindingDecision({
+          source_kind: 'coordination_request',
+          source_id: sourceRequest.id,
+          raised_by_execution_id: 'coordinator-1',
+        })}
+        canAuthority
+      />,
+    )
+
+    expect(screen.getByText('The final retry is dropped before the response is read.')).toBeTruthy()
+    expect(screen.getByText('Every accepted attempt must return a response.')).toBeTruthy()
+    expect(screen.getAllByText('src/retry.ts').length).toBeGreaterThan(0)
+    expect(screen.getByText('· lines 41-47')).toBeTruthy()
+    expect(screen.getByText('The decision report rationale.')).toBeTruthy()
+    expect(screen.getByText('Keep the correction bounded to this finding.')).toBeTruthy()
+    expect(screen.queryByText('Unrelated latest rationale.')).toBeNull()
+    expect(screen.queryByText('Unrelated latest instructions.')).toBeNull()
+    expect(screen.getByText(/Carried forward from an earlier review/)).toBeTruthy()
+    for (const reference of screen.getAllByText(originalReportId)) {
+      expect(reference.closest('details')?.open).toBe(false)
+    }
+    expect(screen.getByText('Show 1 more location')).toBeTruthy()
+
+    const findingCard = screen.getByTestId(`review-finding-${reviewFindingId}`)
+    fireEvent.click(within(findingCard).getByText('Source report and provenance'))
+    expect(within(findingCard).getAllByText(originalReportId).length).toBeGreaterThan(0)
+    expect(within(findingCard).getAllByText(reviewReportId).length).toBeGreaterThan(0)
+    expect(screen.getByRole('button', { name: 'Record answer' })).toBeTruthy()
+  })
+
+  it('keeps historical continuation details collapsed and clearly historical', () => {
+    const answered = decision({
+      state: 'answered',
+      answered_option_id: 'a',
+      resume_request_id: 'resume-1',
+    })
+    const continuation = describeDecisionContinuation(
+      answered,
+      continuationRequest({ state: 'running' }),
+    )
+    render(
+      <TaskHumanDecisionCard
+        task={task}
+        decision={answered}
+        canAuthority
+        continuation={continuation}
+      />,
+    )
+
+    const summary = screen.getByText(/Continuation after this answer/)
+    expect(summary.closest('details')?.open).toBe(false)
+    expect(screen.getByText(/Consult the current task state for what happens next/i)).toBeTruthy()
+  })
+
+  it('explains Keep them open without claiming a correction or new plan', () => {
+    const answered = decision({
+      state: 'answered',
+      answered_option_id: 'b',
+      resume_request_id: 'resume-1',
+      options: [
+        {
+          id: 'a',
+          label: 'Create corrections',
+          description: 'Create corrections',
+          consequence: 'New WorkUnits',
+          authority_effect: 'none',
+        },
+        {
+          id: 'b',
+          label: 'Keep them open',
+          description: 'Leave findings open',
+          consequence: 'Open findings continue to block coverage',
+          authority_effect: 'none',
+        },
+      ],
+    })
+    const continuation = describeDecisionContinuation(
+      answered,
+      continuationRequest({ state: 'triaged' }),
+    )
+    render(
+      <TaskHumanDecisionCard
+        task={task}
+        decision={answered}
+        canAuthority
+        continuation={continuation}
+      />,
+    )
+
+    expect(screen.getAllByText('Keep them open').length).toBeGreaterThan(0)
+    expect(screen.getByText('Continuation recorded')).toBeTruthy()
+    expect(screen.getByText(/this answer alone does not create it/i)).toBeTruthy()
+    expect(screen.queryByText(/correction WorkUnit was created/i)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
+  })
+})
+
+describe('TaskHumanDecisionsPanel', () => {
+  it('exposes the primary summary target and preserves custom question wording', () => {
+    answer.items = [decision({ question: 'Should we pause the rollout?' })]
+    render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+
+    expect(document.getElementById('task-human-decisions')).toBeTruthy()
+    expect(screen.getByText('Should we pause the rollout?')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Record answer' })).toBeTruthy()
+  })
+
+  it('keeps answered decisions collapsed under the decision history disclosure', () => {
+    answer.items = [decision({ state: 'answered', answered_option_id: 'b' })]
+    render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+
+    const summary = screen.getByText('Decision history (1)')
+    expect((summary.parentElement as HTMLDetailsElement).open).toBe(false)
+    fireEvent.click(summary)
+    expect((summary.parentElement as HTMLDetailsElement).open).toBe(true)
+    expect(screen.getByText('Chosen')).toBeTruthy()
+  })
+
+  it('keeps distinct open questions separate even when they name the same finding', () => {
+    answer.items = [
+      reviewFindingDecision({ id: 'decision-1' }),
+      reviewFindingDecision({ id: 'decision-2' }),
+    ]
+    render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+
+    expect(screen.getAllByTestId('human-decision-card')).toHaveLength(2)
+    expect(screen.getAllByRole('button', { name: 'Record answer' })).toHaveLength(2)
+  })
+
+  it('labels a superseded review question as history without claiming an answer', () => {
+    answer.items = [
+      reviewFindingDecision({
+        id: 'decision-superseded',
+        state: 'superseded',
+        answered_option_id: null,
+      }),
+    ]
+    render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+
+    fireEvent.click(screen.getByText('Decision history (1)'))
+    expect(screen.getByText('Superseded')).toBeTruthy()
+    expect(screen.getByText('No answer was recorded.')).toBeTruthy()
+    expect(screen.getByText('A newer request replaced this one.')).toBeTruthy()
+  })
+
+  it('announces loading and offers retry when decisions cannot be loaded', () => {
+    answer.isLoading = true
+    const loading = render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+    expect(screen.getByRole('status').textContent).toMatch(/Loading decisions/)
+    loading.unmount()
+
+    answer.isLoading = false
+    answer.isError = true
+    render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+    expect(screen.getByRole('alert').textContent).toMatch(/Decisions could not be loaded/)
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
   })
 })

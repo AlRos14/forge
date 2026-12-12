@@ -104,6 +104,9 @@ describe('TaskRepositoryPanel', () => {
     expect(
       screen.getByRole('link', { name: /Pull request · open · unmerged/ }).getAttribute('href'),
     ).toBe('https://example.test/org/repo-affected/pull/42')
-    expect(screen.getByText('repo-affected: open · dddddddddddd')).toBeTruthy()
+    expect(screen.getByText(': open · dddddddddddd').closest('li')?.textContent).toContain(
+      'Repository repo-aff',
+    )
+    expect(screen.getAllByTitle('repo-affected').length).toBeGreaterThan(0)
   })
 })

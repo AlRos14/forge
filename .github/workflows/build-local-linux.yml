@@ -3,6 +3,18 @@ name: Build local Linux bundle
 on:
   workflow_dispatch:
     inputs:
+      web_only:
+        description: Build only the web UI for an existing compatible local backend
+        type: boolean
+        default: false
+      run_recovery_checks:
+        description: Run exact answered-decision and range-correction regressions
+        type: boolean
+        default: false
+      prepare_source:
+        description: Prepare formatting, TypeScript bindings and patched serde_json lockfile on GitHub
+        type: boolean
+        default: false
       run_checks:
         description: Run focused Rust and web checks on GitHub
         type: boolean
@@ -13,6 +25,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ !inputs.prepare_source && !inputs.web_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -49,6 +62,10 @@ jobs:
         env:
           FORGE_SKIP_WEB_BUILD: '1'
         run: cargo build --locked -p forge-cli -p forge-client
+      - name: Coordinator availability regression tests
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: cargo test --locked -p services --lib coordinator_availability
       - name: Package
         run: |
           mkdir -p bundle/web
@@ -64,6 +81,64 @@ jobs:
             forge-linux-x86_64.tar.gz
             forge-linux-x86_64.tar.gz.sha256
           retention-days: 7
+
+  web-only:
+    if: ${{ inputs.web_only && !inputs.prepare_source }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build web
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Verify work navigation
+        working-directory: web
+        run: pnpm exec vitest run src/components/task-detail/work-unit-navigator.test.tsx src/components/task-detail/task-work-management.test.tsx src/pages/TaskDetailPage.test.tsx --maxWorkers=1
+      - name: Package exact frontend
+        run: |
+          mkdir -p web-bundle/web
+          cp -R web/dist web-bundle/web/dist
+          git rev-parse HEAD > web-bundle/SOURCE_REVISION
+          tar -czf forge-web.tar.gz -C web-bundle .
+          sha256sum forge-web.tar.gz > forge-web.tar.gz.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: forge-web
+          path: |
+            forge-web.tar.gz
+            forge-web.tar.gz.sha256
+          retention-days: 7
+
+  recovery-checks:
+    if: inputs.run_recovery_checks
+    runs-on: ubuntu-latest
+    env:
+      FORGE_SKIP_WEB_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Answered decision supersession
+        run: cargo test --locked -p db --lib review_range_answered_current_question_retires_stale_equivalent_without_copying_answer
+      - name: Historical review questions and source authority
+        run: |
+          cargo test --locked -p db --lib current_range_triage_excludes_historical_heads_after_reauthorization
+          cargo test --locked -p db --lib obsolete_range_question_retains_unresolved_question_and_never_copies_answer
+      - name: Terminal password prompt readiness
+        run: cargo test --locked -p forge-client --test login_password
+      - name: Exact correction and integration cycle
+        run: cargo test --locked -p services --test review_range_correction_cycle
 
   rust-checks:
     if: inputs.run_checks
@@ -304,3 +379,34 @@ jobs:
         run: cargo test --locked -p api --test happy_path review_range_
       - if: ${{ !cancelled() }}
         run: cargo test --locked -p mcp-server --lib review_range_
+
+
+  prepare-source:
+    if: inputs.prepare_source
+    runs-on: ubuntu-latest
+    env:
+      FORGE_SKIP_WEB_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare exact source patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > SOURCE_REVISION
+          cargo update -p serde_json
+          cargo fmt --all
+          cargo test --locked -p api-types -- --ignored export_typescript
+          git diff --binary -- Cargo.lock crates/ web/src/types/generated/bindings/TaskAutonomyUsage.ts web/src/types/generated/bindings/SavedTriageRecovery.ts web/src/types/generated/bindings/CoordinatorAvailabilityRetryResponse.ts web/src/types/generated/bindings/RetryCoordinatorAvailabilityRequest.ts web/src/types/generated/bindings/RetrySavedTriageRequest.ts web/src/types/generated/bindings/ReviewContextEntry.ts web/src/types/generated/bindings/ReviewContextResponse.ts web/src/types/generated/bindings/UpdateReviewContextRequest.ts web/src/types/generated/bindings/PrActionPreview.ts web/src/types/generated/bindings/RetryExhaustionResponse.ts web/src/types/generated/bindings/ApplyRetryOverrideRequest.ts web/src/types/generated/bindings/MutationEnvelope.ts web/src/types/generated/bindings/MediaAsset.ts web/src/types/generated/bindings/ProjectMediaListResponse.ts web/src/types/generated/bindings/ProjectMediaUploadRequest.ts > source-preparation.patch
+          sha256sum source-preparation.patch > source-preparation.patch.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: forge-source-preparation
+          path: |
+            SOURCE_REVISION
+            source-preparation.patch
+            source-preparation.patch.sha256
+          retention-days: 7

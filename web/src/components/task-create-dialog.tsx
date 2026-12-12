@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link } from '@tanstack/react-router'
+import { useQuery } from '@tanstack/react-query'
 import { apiFetch } from '@/api/client'
 import {
   useAgentsInfiniteQuery,
@@ -28,6 +29,7 @@ import type {
   Task,
   TaskRepositoryInput,
   TaskRepositoryRole,
+  TaskAutonomyLimits,
 } from '@/types/generated'
 
 interface TaskCreateDialogProps {
@@ -57,8 +59,23 @@ export function TaskCreateDialog({
   const createTask = useCreateTask(projectId)
   const projectQuery = useProjectQuery(projectId, open)
   const defaultsQuery = useProjectTaskRoleDefaultsQuery(projectId, open)
+  const autonomyQuery = useQuery({
+    queryKey: ['project-autonomy-defaults', projectId],
+    queryFn: () => apiFetch<TaskAutonomyLimits>(`/projects/${projectId}/autonomy-defaults`),
+    enabled: open,
+  })
   const membersQuery = useMembersQuery(projectId, open)
   const agentsQuery = useAgentsInfiniteQuery(100, open)
+  useEffect(() => {
+    if (open && agentsQuery.hasNextPage && !agentsQuery.isFetchingNextPage && !agentsQuery.isError)
+      void agentsQuery.fetchNextPage()
+  }, [
+    open,
+    agentsQuery.hasNextPage,
+    agentsQuery.isFetchingNextPage,
+    agentsQuery.isError,
+    agentsQuery.fetchNextPage,
+  ])
   const daemonsQuery = useDaemonsQuery(open)
   const members = membersQuery.data ?? []
   const agents = (agentsQuery.data?.pages.flatMap((page) => page.items) ?? []).filter(
@@ -318,6 +335,46 @@ export function TaskCreateDialog({
                 Host details are unavailable; Agent names and harnesses remain visible.
               </p>
             ) : null}
+          </section>
+          <section
+            aria-label="Inherited autonomy limits"
+            className="space-y-2 rounded border p-3 text-sm"
+          >
+            <h3 className="font-semibold">Autonomy limits inherited from the Project</h3>
+            {autonomyQuery.isLoading ? (
+              <p role="status">Loading Project limits…</p>
+            ) : autonomyQuery.isError ? (
+              <p role="alert">
+                Project limits could not be loaded.{' '}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void autonomyQuery.refetch()}
+                >
+                  Retry Project limits
+                </Button>
+              </p>
+            ) : autonomyQuery.data ? (
+              <p>
+                {autonomyQuery.data.max_turns} coordinator turns ·{' '}
+                {autonomyQuery.data.max_rework_rounds} correction/recheck rounds ·{' '}
+                {autonomyQuery.data.max_quality_requests} quality requests ·{' '}
+                {autonomyQuery.data.max_route_requests} requests per chain.
+              </p>
+            ) : null}
+            <p className="text-xs text-muted-foreground">
+              Creating a Task does not grant external permissions. Review the saved limits before
+              authorizing its plan.
+            </p>
+            <Link
+              to="/projects/$projectId/settings/$tab"
+              params={{ projectId, tab: 'workers' }}
+              hash="project-autonomy-defaults"
+              className="text-primary underline"
+            >
+              Manage Project defaults
+            </Link>
           </section>
           <DialogFooter>
             <Button

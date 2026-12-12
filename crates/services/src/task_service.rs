@@ -28,6 +28,7 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 use tokio::process::Command;
 
 mod actions;
+mod availability_retry;
 mod common;
 pub(crate) mod config;
 mod create;
@@ -197,9 +198,12 @@ impl TaskService {
                     WHERE task_id=? AND (correction_work_unit_id=? OR review_work_unit_id=?) AND state='completed'
                 UNION ALL SELECT 1 FROM task_review_triage
                     WHERE task_id=? AND review_work_unit_id=? AND disposition='recheck'
+                UNION ALL SELECT 1 FROM review_correction_link
+                    WHERE task_id=? AND correction_work_unit_id=?
             )")
             .bind(&unit.task_id).bind(&unit.id)
             .bind(&unit.task_id).bind(&unit.id).bind(&unit.id)
+            .bind(&unit.task_id).bind(&unit.id)
             .bind(&unit.task_id).bind(&unit.id).fetch_one(self.db.pool()).await?;
         if !provenance_eligible {
             return Ok(None);

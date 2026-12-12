@@ -345,7 +345,7 @@ async fn successor_starts_only_after_predecessor_task_merge_and_exact_handoff() 
     let repo_path = setup_git_repo(repo_dir.path());
     let workspaces = TestDir::new("autonomous-delivery-workspaces");
     let harness = test_app(workspaces.path(), "autonomous-delivery").await;
-    let (project_id, _repo_id) =
+    let (project_id, repo_id) =
         create_project_and_repo(&harness.app, "Autonomous delivery", &repo_path).await;
     let (implementer_id, _) =
         create_shell_agents(&harness.app, workspaces.path(), "autonomous-delivery").await;
@@ -391,6 +391,38 @@ async fn successor_starts_only_after_predecessor_task_merge_and_exact_handoff() 
     .await;
     configure_project_delivery_roles(&harness.app, &project_id, &coordinator.id, &implementer_id)
         .await;
+
+    // This scenario exercises the legacy result-review protocol: one Human
+    // ReviewReport over the exact integrated Workspace plus a Gate. Pin an
+    // explicit R0 Project policy so new repository Tasks still carry an exact
+    // review policy, without scheduling commit-range coverage that this
+    // result-review fixture does not implement.
+    services::review_range::ReviewPolicyService::new(
+        harness.state.db.clone(),
+        workspaces.path().to_path_buf(),
+    )
+    .set_project_default(
+        "test-user-id",
+        &project_id,
+        None,
+        Some(db::ReviewPolicyDocument {
+            schema_version: 1,
+            risk_class: db::ReviewRiskClass::R0,
+            coverage_required: false,
+            trigger_mode: db::ReviewTriggerMode::Auto,
+            reviewer_role: "quality_reviewer".to_owned(),
+            required_reviewers: 1,
+            require_human: false,
+            size_threshold: db::ReviewSizeThreshold {
+                changed_lines: 800,
+                changed_files: 25,
+            },
+            coordinator_may_request: false,
+            max_checkpoints_per_repo: 12,
+        }),
+    )
+    .await
+    .expect("legacy result-review fixture pins an explicit R0 Project policy");
 
     let predecessor: TaskResponse = json_request(
         &harness.app,
@@ -482,6 +514,12 @@ async fn successor_starts_only_after_predecessor_task_merge_and_exact_handoff() 
         .await
         .expect("A Task loads")
         .expect("A Task exists");
+    let review_policy =
+        db::ReviewPolicyRepo::get_current_task_review_policy(&*harness.state.db, &predecessor.id)
+            .await
+            .expect("A review policy loads")
+            .expect("repository Task receives its explicit R0 review policy");
+    assert_eq!(review_policy.policy.risk_class, db::ReviewRiskClass::R0);
     let coordinator_plan = json!({
         "schema_version": 1,
         "request_id": request.id,
@@ -491,6 +529,8 @@ async fn successor_starts_only_after_predecessor_task_merge_and_exact_handoff() 
         "team_digest": coordination.team_digest,
         "envelope_digest": coordination.envelope_digest,
         "objective_digest": request.objective_digest,
+        "review_policy_digest": review_policy.digest,
+        "review_checkpoints": [],
         "work_units": [{
             "key":"implementation",
             "title":"Implement A",
@@ -660,6 +700,16 @@ async fn successor_starts_only_after_predecessor_task_merge_and_exact_handoff() 
         integration.outcome,
         api_types::WorkUnitIntegrationOutcome::Success
     );
+    // The harness has no background review scheduler. Pin the exact base the
+    // runtime scheduler records before evaluating the coverage-aware Gate.
+    services::review_range::ReviewPolicyService::new(
+        harness.state.db.clone(),
+        workspaces.path().to_path_buf(),
+    )
+    .pin_base(&predecessor.id, &repo_id)
+    .await
+    .expect("A first integration pins the review base")
+    .expect("A successful integration has a resolvable review base");
 
     let reviewer_role = predecessor
         .task_roles

@@ -33,6 +33,14 @@ enum RetryHintAction {
     CrossAgent,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SameAgentRetryAction {
+    Wait,
+    RetrySameAgent,
+    Missing,
+    Invalid,
+}
+
 #[derive(Debug, Clone)]
 struct FallbackContext {
     task_id: String,
@@ -139,13 +147,30 @@ impl TaskDispatcher {
         if execution.status != db::ExecutionStatus::Failed {
             return Ok(false);
         }
+        let Some(work_unit_id) = execution.work_unit_id.as_deref() else {
+            return Ok(false);
+        };
+        if !crate::executor_availability::execution_is_latest_for_work_unit(
+            &self.db,
+            &execution.id,
+            work_unit_id,
+        )
+        .await?
+        {
+            return Ok(false);
+        }
         let Some(route) = unavailable_route(&execution)? else {
             return Ok(false);
         };
         if route.attempts.is_empty() || !route_attempts_exhausted(&route.attempts) {
             return Ok(false);
         }
-        if execution_has_uncertain_provider_start(&self.db, &execution.id).await? {
+        if crate::executor_availability::execution_has_uncertain_provider_start(
+            &self.db,
+            &execution.id,
+        )
+        .await?
+        {
             return Ok(false);
         }
 
@@ -172,11 +197,6 @@ impl TaskDispatcher {
             return Ok(false);
         };
         let candidates = role_fallback_candidates(&context.envelope, &context.task_role_id);
-        if candidates.is_empty() {
-            self.record_fallback_block(&context, "chain_exhausted", None, 0)
-                .await?;
-            return Ok(true);
-        }
         let Some(work_unit) = WorkUnitRepo::get_by_id(&*self.db, &context.work_unit_id).await?
         else {
             return Ok(false);
@@ -393,6 +413,36 @@ impl TaskDispatcher {
                 }
                 RetryHintAction::CrossAgent => {}
             }
+        } else {
+            // No cross-Agent grant authorizes a reallocation. The persisted
+            // typed retry_at is still authoritative for renewing the exact
+            // same-Agent assignment. A future deadline parks without starting
+            // an Execution or cognitive turn; a due deadline uses the
+            // canonical follow-up helper, which revalidates the current
+            // Actor, WorkUnit scope, Task lifecycle, and provider start.
+            match same_agent_retry_action(route.retry_at.as_deref(), Utc::now()) {
+                SameAgentRetryAction::Wait => return Ok(false),
+                SameAgentRetryAction::RetrySameAgent => {
+                    return self.retry_same_agent(&context, &work_unit).await;
+                }
+                SameAgentRetryAction::Missing => {
+                    self.record_fallback_block(&context, "chain_exhausted", None, 0)
+                        .await?;
+                    self.block_if_needed(&context, &context.origin_execution_id, None)
+                        .await?;
+                    return Ok(true);
+                }
+                SameAgentRetryAction::Invalid => {
+                    // A malformed deadline has no bounded wait authority.
+                    // Record one durable fail-closed outcome so the
+                    // dispatcher does not re-evaluate it on every tick.
+                    self.record_fallback_block(&context, "retry_at_invalid", None, 0)
+                        .await?;
+                    self.block_if_needed(&context, &context.origin_execution_id, None)
+                        .await?;
+                    return Ok(true);
+                }
+            }
         }
         let Some(candidate) = candidate else {
             self.record_fallback_block(
@@ -507,35 +557,13 @@ impl TaskDispatcher {
         context: &FallbackContext,
         work_unit: &db::WorkUnit,
     ) -> Result<bool> {
-        let Some(agent) = AgentRepo::get_by_id(&*self.db, &context.origin_agent_id).await? else {
+        let Some(execution) = self
+            .task_service
+            .retry_executor_unavailable_same_agent(&context.origin_execution_id, work_unit)
+            .await?
+        else {
             return Ok(false);
         };
-        if agent.paused {
-            return Ok(false);
-        }
-        let prompt = work_unit
-            .execution_instructions
-            .clone()
-            .filter(|instructions| !instructions.trim().is_empty())
-            .unwrap_or_else(|| {
-                "Retry the same WorkUnit using its currently assigned Agent profile after the provider retry deadline. Keep the existing TaskRole and WorkUnit scope. Do not switch to a different Agent."
-                    .to_owned()
-            });
-        let execution = self
-            .task_service
-            .dispatch_role_follow_up_with_agent(
-                &context.task_id,
-                &work_unit.role,
-                context.origin_execution_id.clone(),
-                context.origin_agent_id.clone(),
-                prompt,
-                "executor_unavailable_retry_at",
-                format!(
-                    "executor-unavailable-same-agent:{}",
-                    context.origin_execution_id
-                ),
-            )
-            .await?;
         tracing::info!(
             task_id = %context.task_id,
             work_unit_id = %context.work_unit_id,
@@ -997,11 +1025,7 @@ fn retry_hint_action(
     let Some(retry_at) = retry_at else {
         return Ok(RetryHintAction::CrossAgent);
     };
-    let retry_at = DateTime::parse_from_rfc3339(retry_at)
-        .map_err(|error| {
-            ServiceError::invalid_operation(format!("invalid executor retry_at: {error}"))
-        })?
-        .with_timezone(&Utc);
+    let retry_at = parse_retry_at(retry_at)?;
     if retry_at <= now {
         return Ok(RetryHintAction::RetrySameAgent);
     }
@@ -1011,6 +1035,28 @@ fn retry_hint_action(
     } else {
         Ok(RetryHintAction::Wait)
     }
+}
+
+fn same_agent_retry_action(retry_at: Option<&str>, now: DateTime<Utc>) -> SameAgentRetryAction {
+    let Some(retry_at) = retry_at else {
+        return SameAgentRetryAction::Missing;
+    };
+    let Ok(retry_at) = parse_retry_at(retry_at) else {
+        return SameAgentRetryAction::Invalid;
+    };
+    if retry_at <= now {
+        SameAgentRetryAction::RetrySameAgent
+    } else {
+        SameAgentRetryAction::Wait
+    }
+}
+
+fn parse_retry_at(retry_at: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(retry_at)
+        .map(|value| value.with_timezone(&Utc))
+        .map_err(|error| {
+            ServiceError::invalid_operation(format!("invalid executor retry_at: {error}"))
+        })
 }
 
 fn role_fallback_candidates(
@@ -1037,22 +1083,6 @@ fn fallback_actor_is_distinct_and_non_coordinator(
     candidate_agent_id != origin_agent_id
         && !coordinator_actor
             .is_some_and(|actor| actor == &db::ActorRef::Agent(candidate_agent_id.to_owned()))
-}
-
-async fn execution_has_uncertain_provider_start(
-    db: &db::SqliteDb,
-    execution_id: &str,
-) -> Result<bool> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM domain_event
-            WHERE entity_type = 'execution' AND entity_id = ?
-              AND event_type = 'execution.provider_start_uncertain'
-        )",
-    )
-    .bind(execution_id)
-    .fetch_one(db.pool())
-    .await?)
 }
 
 fn route_attempts_digest(attempts: &[Value]) -> Result<String> {
@@ -1572,6 +1602,29 @@ mod tests {
         assert_eq!(
             retry_hint_action(None, 30, now).expect("missing retry hint is allowed"),
             RetryHintAction::CrossAgent
+        );
+    }
+
+    #[test]
+    fn same_agent_retry_without_a_chain_parks_waits_and_fails_closed() {
+        let now = DateTime::parse_from_rfc3339("2026-11-17T12:00:00Z")
+            .expect("test time parses")
+            .with_timezone(&Utc);
+        assert_eq!(
+            same_agent_retry_action(Some("2026-11-17T12:00:20Z"), now),
+            SameAgentRetryAction::Wait
+        );
+        assert_eq!(
+            same_agent_retry_action(Some("2026-11-17T11:59:59Z"), now),
+            SameAgentRetryAction::RetrySameAgent
+        );
+        assert_eq!(
+            same_agent_retry_action(None, now),
+            SameAgentRetryAction::Missing
+        );
+        assert_eq!(
+            same_agent_retry_action(Some("not-a-timestamp"), now),
+            SameAgentRetryAction::Invalid
         );
     }
 

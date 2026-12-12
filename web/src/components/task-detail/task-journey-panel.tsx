@@ -1,7 +1,12 @@
+import { CoordinatorAvailabilityRecoveryPanel } from './coordinator-availability-recovery-panel'
+import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
+import { humanDecisionSummary } from './human-decision-summary'
 import { Link } from '@tanstack/react-router'
 import {
+  useTaskHumanDecisionsQuery,
   useTaskInterventionsQuery,
   useTaskQualityRequestsQuery,
+  useTaskReviewFindingsQuery,
   useTaskReworkAutomationQuery,
 } from '@/api/hooks'
 import { Badge } from '@/components/ui/badge'
@@ -12,6 +17,8 @@ import type {
   DaemonResponse,
   GateResponse,
   ProjectMemberResponse,
+  RepoReviewCoverageResponse,
+  ReviewCheckpointResponse,
   ReviewLineResponse,
   Task,
   TaskCoordinationOverviewResponse,
@@ -20,14 +27,16 @@ import type {
 } from '@/types/generated'
 import {
   deriveJourney,
+  type JourneyProjection,
   type JourneyStage,
   type JourneyStageStatus,
 } from './task-journey'
 import {
-  deriveReviewFindingsProjection,
-  isReviewFindingsRequest,
-  type ReviewFindingsDataState,
-} from './task-review-triage'
+  conciseBlockerText,
+  coordinationRequestKindLabel,
+  deriveTypedCoordinationProjection,
+} from './task-coordination-status'
+import { deriveReviewFindingsProjection, type ReviewFindingsDataState } from './task-review-triage'
 
 const statusLabels: Record<JourneyStageStatus, string> = {
   done: 'Complete',
@@ -44,6 +53,15 @@ const statusClasses: Record<JourneyStageStatus, string> = {
   blocked:
     'border-amber-400/60 bg-amber-50 text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100',
   not_started: 'border-border-subtle bg-card',
+}
+
+const disclosureClass =
+  'rounded-md border border-border-subtle bg-background/50 p-3 text-sm [&>summary]:cursor-pointer [&>summary]:font-semibold [&>summary]:focus-visible:outline-none [&>summary]:focus-visible:ring-2 [&>summary]:focus-visible:ring-ring'
+
+const workStageLabels: Partial<Record<JourneyStage['id'], string>> = {
+  execution: 'Execution',
+  quality: 'Review',
+  delivery: 'Delivery',
 }
 
 function StageCard({ stage, index }: { stage: JourneyStage; index: number }) {
@@ -67,6 +85,67 @@ function StageCard({ stage, index }: { stage: JourneyStage; index: number }) {
   )
 }
 
+type ReferenceRow = [label: string, value: string | null | undefined]
+
+function ReferenceList({ rows }: { rows: ReferenceRow[] }) {
+  const visibleRows = rows.filter((row): row is [string, string] => Boolean(row[1]))
+  if (!visibleRows.length) return null
+  return (
+    <dl className="mt-2 space-y-1 text-xs text-muted-foreground">
+      {visibleRows.map(([label, value], index) => (
+        <div
+          key={`${label}:${index}`}
+          className="grid gap-0.5 sm:grid-cols-[minmax(0,10rem)_minmax(0,1fr)]"
+        >
+          <dt className="font-medium">{label}</dt>
+          <dd className="break-all">{value}</dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
+function dataStateLabel(state: ReviewFindingsDataState) {
+  if (state === 'loaded') return 'available'
+  if (state === 'loading') return 'loading'
+  return 'unavailable'
+}
+
+function blockerGroupKey(summary: string) {
+  return summary
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/[.!?]+$/, '')
+}
+
+type BlockerGroup = {
+  key: string
+  primary: string
+  originals: JourneyProjection['blockerDetails']
+}
+
+function groupBlockers(blockers: JourneyProjection['blockerDetails']): BlockerGroup[] {
+  const groups = new Map<string, BlockerGroup>()
+  for (const blocker of blockers) {
+    const key = blockerGroupKey(blocker.summary)
+    const primary = conciseBlockerText(blocker.summary) || 'Recorded blocker'
+    const existing = groups.get(key)
+    if (existing) {
+      existing.originals.push(blocker)
+    } else {
+      groups.set(key, { key, primary, originals: [blocker] })
+    }
+  }
+  return [...groups.values()]
+}
+
+function openHumanDecisionLabel(count: number) {
+  return count === 1
+    ? 'Revisar el asunto pendiente'
+    : `Revisar los ${String(count)} asuntos pendientes`
+}
+
 export function TaskJourneyPanel({
   task,
   coordination,
@@ -75,6 +154,10 @@ export function TaskJourneyPanel({
   workUnitsState,
   onRetryWorkUnits,
   reviewLines,
+  reviewCheckpoints,
+  reviewCheckpointsState,
+  reviewCoverage,
+  reviewCoverageState,
   gates,
   agents,
   members,
@@ -90,6 +173,10 @@ export function TaskJourneyPanel({
   workUnitsState: ReviewFindingsDataState
   onRetryWorkUnits: () => void
   reviewLines: ReviewLineResponse[]
+  reviewCheckpoints: ReviewCheckpointResponse[]
+  reviewCheckpointsState: ReviewFindingsDataState
+  reviewCoverage: RepoReviewCoverageResponse[]
+  reviewCoverageState: ReviewFindingsDataState
   gates: GateResponse[]
   agents: AgentResponse[]
   members: ProjectMemberResponse[]
@@ -101,12 +188,26 @@ export function TaskJourneyPanel({
   const qualityQuery = useTaskQualityRequestsQuery(task.id)
   const interventionsQuery = useTaskInterventionsQuery(task.id)
   const reworkAutomationQuery = useTaskReworkAutomationQuery(task.id)
+  const reviewFindingsQuery = useTaskReviewFindingsQuery(task.id)
+  const humanDecisionsQuery = useTaskHumanDecisionsQuery(task.id)
   const automationIntents = reworkAutomationQuery.data?.items ?? []
   const automationIntentsState: ReviewFindingsDataState = reworkAutomationQuery.isError
     ? 'error'
     : reworkAutomationQuery.data === undefined
       ? 'loading'
       : 'loaded'
+  const reviewFindingsState: ReviewFindingsDataState = reviewFindingsQuery.isError
+    ? 'error'
+    : reviewFindingsQuery.data === undefined
+      ? 'loading'
+      : 'loaded'
+  const humanDecisionsState: ReviewFindingsDataState = humanDecisionsQuery.isError
+    ? 'error'
+    : humanDecisionsQuery.data === undefined
+      ? 'loading'
+      : 'loaded'
+  const reviewFindingItems = reviewFindingsQuery.data?.items ?? []
+  const humanDecisions = humanDecisionsQuery.data?.items ?? []
   const reviewFindings = deriveReviewFindingsProjection({
     overview: coordination,
     request: coordination.latest_request,
@@ -114,6 +215,10 @@ export function TaskJourneyPanel({
     automationIntentsState,
     workUnits,
     workUnitsState,
+    reviewFindings: reviewFindingItems,
+    reviewFindingsState,
+    humanDecisions,
+    humanDecisionsState,
   })
   const journey = deriveJourney({
     task,
@@ -121,18 +226,77 @@ export function TaskJourneyPanel({
     dispatch: dispatch?.dispatch,
     workUnits,
     reviewLines,
+    reviewCheckpoints,
+    reviewCheckpointsState,
+    reviewCoverage,
+    reviewCoverageState,
     gates,
     qualityRequests: qualityQuery.data?.items ?? [],
     interventions: interventionsQuery.data?.items ?? [],
     reviewAutomationIntents: automationIntents,
     reviewAutomationIntentsState: automationIntentsState,
     workUnitsState,
+    reviewFindings: reviewFindingItems,
+    reviewFindingsState,
+    humanDecisions,
+    humanDecisionsState,
   })
   const currentRequest = coordination.latest_request
-  const requestKindLabel = isReviewFindingsRequest(currentRequest)
-    ? 'Review findings'
-    : 'WorkUnit plan'
-  const blockers = [...new Set([...journey.blockers, ...(reviewFindings?.blockers ?? [])])]
+  const requestKindLabel = coordinationRequestKindLabel(currentRequest)
+  const typedRequest = deriveTypedCoordinationProjection(coordination, currentRequest)
+  const requestStateLabel =
+    reviewFindings?.stateLabel ??
+    typedRequest?.stateLabel ??
+    currentRequest?.state.replaceAll('_', ' ')
+  const blockerGroups = groupBlockers(journey.blockerDetails)
+  const objectiveStage = journey.stages.find((stage) => stage.id === 'objective')
+  const workStages = journey.stages.filter(
+    (stage) => stage.id === 'execution' || stage.id === 'quality' || stage.id === 'delivery',
+  )
+  const planUnitIds = new Set(coordination.latest_plan?.materialization?.work_unit_ids ?? [])
+  const planUnits = workUnits.filter((unit) => planUnitIds.has(unit.id))
+  const repositoryPlanUnits = planUnits.filter((unit) => unit.requires_integration)
+  const planRepositoryProgress =
+    workUnitsState === 'loaded' &&
+    planUnitIds.size > 0 &&
+    planUnits.length === planUnitIds.size &&
+    repositoryPlanUnits.length > 0
+      ? `${repositoryPlanUnits.filter((unit) => unit.status === 'completed').length} of ${repositoryPlanUnits.length} planned repository items complete`
+      : null
+  const activeExecutionCount = new Set(
+    workUnits.flatMap((unit) => unit.readiness?.active_execution_ids ?? []),
+  ).size
+  const openHumanDecisionCount =
+    humanDecisionsState === 'loaded' ? humanDecisionSummary(humanDecisions).actions : 0
+  const activeActors = journey.activeActors.map(
+    (actor) => `${resolveActorIdentity(actor, agents, members, daemons).name} (${actor.kind})`,
+  )
+  const continuationError =
+    automationIntentsState === 'error' ||
+    workUnitsState === 'error' ||
+    reviewFindingsState === 'error' ||
+    humanDecisionsState === 'error'
+  const requestReferenceRows: ReferenceRow[] = currentRequest
+    ? [
+        ['Request ID', currentRequest.id],
+        ['Plan Artifact', currentRequest.plan_artifact_id],
+        ['ReviewReport', reviewFindings?.reportId ?? currentRequest.review_report_artifact_id],
+        [
+          'ReviewReport digest',
+          reviewFindings?.reportDigest ?? currentRequest.review_report_digest,
+        ],
+        [
+          'Reviewer Execution',
+          reviewFindings?.producerExecutionId ?? currentRequest.review_producer_execution_id,
+        ],
+        ['Coordinator Execution', currentRequest.execution_id],
+        ['Resumed request', currentRequest.resumes_request_id],
+        ['Source', currentRequest.source_subject_id],
+        ['Recheck WorkUnit', reviewFindings?.triage?.review_work_unit_id],
+        ['Correction WorkUnit', reviewFindings?.reworkIntent?.correction_work_unit_id],
+        ['Follow-up review WorkUnit', reviewFindings?.reworkIntent?.review_work_unit_id],
+      ]
+    : []
 
   return (
     <section
@@ -141,164 +305,275 @@ export function TaskJourneyPanel({
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-xs font-semibold uppercase tracking-wide text-primary">
-            Guided Task flow
-          </p>
+          <p className="text-xs font-semibold uppercase tracking-wide text-primary">Task journey</p>
           <h2 id="task-journey-title" className="text-lg font-semibold">
-            Objective to delivery
+            Current situation
           </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            A projection of durable Task facts. It never treats an Execution count or a local UI
-            state as progress.
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" onClick={onOpenReview}>
-            Review
-          </Button>
-          <Button size="sm" variant="outline" onClick={onOpenResults}>
-            Results
-          </Button>
         </div>
       </div>
+
+      <CoordinatorAvailabilityRecoveryPanel key={task.id} taskId={task.id} />
 
       <div
         role="status"
         aria-live="polite"
         className={`rounded-md border p-3 ${journey.escalatedToHuman ? statusClasses.blocked : statusClasses.current}`}
       >
-        <p className="text-xs font-medium uppercase tracking-wide opacity-80">
-          Who acts now · {journey.nextOwner}
-        </p>
-        <p className="mt-1 break-words text-sm font-semibold">{journey.nextSummary}</p>
-        <p className="mt-1 break-words text-sm opacity-90">{journey.nextDetail}</p>
-        {journey.activeActors.length ? (
-          <p className="mt-2 break-words text-xs opacity-80">
-            Assigned work actors:{' '}
-            {journey.activeActors
-              .map(
-                (actor) =>
-                  `${resolveActorIdentity(actor, agents, members, daemons).name} (${actor.kind})`,
-              )
-              .join(', ')}
-            . Exact references are listed in Work and next step.
+        <div className="flex flex-wrap items-center gap-2">
+          <p className="text-xs font-medium uppercase tracking-wide opacity-80">
+            Next step · {journey.nextOwner}
+          </p>
+          {journey.escalatedToHuman ? <Badge variant="destructive">Needs you</Badge> : null}
+        </div>
+        <p className="mt-1 break-words text-base font-semibold sm:text-lg">{journey.nextSummary}</p>
+        {activeActors.length ? (
+          <p className="mt-1 break-words text-sm opacity-90">
+            Working now: {activeActors.join(', ')}
           </p>
         ) : null}
+        {isCorrectionBudgetFailure(currentRequest) ? (
+          <Button
+            className="mt-2"
+            size="sm"
+            variant="outline"
+            onClick={() => openTaskControl('task-saved-triage-recovery')}
+          >
+            Continuar la decisión guardada
+          </Button>
+        ) : coordination.turn_count >= coordination.max_turns ? (
+          <Button
+            className="mt-2"
+            size="sm"
+            variant="outline"
+            onClick={() => openTaskControl('task-autonomy-limits')}
+          >
+            Revisar presupuesto de coordinación
+          </Button>
+        ) : null}
+        {openHumanDecisionCount ? (
+          <a
+            href="#task-human-decisions"
+            className="mt-2 inline-block break-words text-sm font-medium underline underline-offset-4 hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {openHumanDecisionLabel(openHumanDecisionCount)}
+          </a>
+        ) : null}
+        <p className="mt-2 break-words text-xs opacity-80">
+          {planRepositoryProgress ?? workStages.find((stage) => stage.id === 'execution')?.summary}
+          {workUnitsState === 'loaded' ? ` · ${activeExecutionCount} active executions` : ''}
+        </p>
       </div>
 
-      {currentRequest ? (
-        <section
-          className="min-w-0 space-y-2 rounded-md border bg-background/50 p-3"
-          aria-label="Current coordination request"
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              Current request · {requestKindLabel}
-            </p>
-            <Badge variant="outline">
-              {reviewFindings?.stateLabel ?? currentRequest.state.replaceAll('_', ' ')}
-            </Badge>
-          </div>
-          {reviewFindings ? (
-            <>
-              {reviewFindings.triage ? (
-                <p className="text-sm text-muted-foreground">
-                  Coordinator disposition · {reviewFindings.triage.disposition}. The next step is
-                  derived from its linked durable continuation records.
-                </p>
-              ) : null}
-              <details className="text-xs text-muted-foreground">
-                <summary className="w-fit cursor-pointer">Evidence</summary>
-                <div className="mt-2 space-y-1 break-all">
-                  <p>Request ID: {currentRequest.id}</p>
-                  <p>ReviewReport: {reviewFindings.reportId ?? 'source unavailable'}</p>
-                  <p>ReviewReport digest: {reviewFindings.reportDigest ?? 'source unavailable'}</p>
-                  <p>
-                    Reviewer producer Execution:{' '}
-                    {reviewFindings.producerExecutionId ?? 'source unavailable'}
-                  </p>
-                  {currentRequest.execution_id ? (
-                    <p>Coordinator Execution: {currentRequest.execution_id}</p>
-                  ) : null}
-                  {reviewFindings.triage?.review_work_unit_id ? (
-                    <p>Recheck WorkUnit: {reviewFindings.triage.review_work_unit_id}</p>
-                  ) : null}
-                  {reviewFindings.reworkIntent?.correction_work_unit_id ? (
-                    <p>Correction WorkUnit: {reviewFindings.reworkIntent.correction_work_unit_id}</p>
-                  ) : null}
-                  {reviewFindings.reworkIntent?.review_work_unit_id ? (
-                    <p>Follow-up review WorkUnit: {reviewFindings.reworkIntent.review_work_unit_id}</p>
-                  ) : null}
-                </div>
-              </details>
-            </>
-          ) : (
-            <details className="text-xs text-muted-foreground">
-              <summary className="w-fit cursor-pointer">Evidence</summary>
-              <p className="mt-2 break-all">Request ID: {currentRequest.id}</p>
-            </details>
-          )}
-          {reviewFindings &&
-          (automationIntentsState === 'error' || workUnitsState === 'error') ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={reworkAutomationQuery.isFetching}
-              onClick={() => {
-                if (automationIntentsState === 'error') void reworkAutomationQuery.refetch()
-                if (workUnitsState === 'error') onRetryWorkUnits()
-              }}
-            >
-              Retry continuation evidence
-            </Button>
-          ) : null}
-        </section>
-      ) : null}
-
-      {blockers.length ? (
+      {continuationError ? (
         <div
-          className="rounded-md border border-amber-400/60 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100"
-          aria-labelledby="journey-blockers-title"
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-400/60 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100"
         >
-          <h3 id="journey-blockers-title" className="font-medium">
-            Why Forge is stopped or waiting
-          </h3>
-          <ul className="mt-1 list-disc space-y-1 pl-5">
-            {blockers.slice(0, 4).map((blocker) => (
-              <li key={blocker} className="break-words">
-                {blocker}
-              </li>
-            ))}
-          </ul>
-          {blockers.length > 4 ? (
-            <p className="mt-1 text-xs opacity-80">
-              {blockers.length - 4} more blocker
-              {blockers.length - 4 === 1 ? '' : 's'} are listed in the panels below.
-            </p>
-          ) : null}
+          <p className="min-w-0 break-words">
+            Some supporting records could not be loaded. Retry before deciding that work is missing.
+          </p>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={
+              reworkAutomationQuery.isFetching ||
+              reviewFindingsQuery.isFetching ||
+              humanDecisionsQuery.isFetching
+            }
+            onClick={() => {
+              if (automationIntentsState === 'error') void reworkAutomationQuery.refetch()
+              if (workUnitsState === 'error') onRetryWorkUnits()
+              if (reviewFindingsState === 'error') void reviewFindingsQuery.refetch()
+              if (humanDecisionsState === 'error') void humanDecisionsQuery.refetch()
+            }}
+          >
+            Retry continuation evidence
+          </Button>
         </div>
       ) : null}
 
-      <ol className="grid min-w-0 gap-2 sm:grid-cols-2 xl:grid-cols-5" aria-label="Task stages">
-        {journey.stages.map((stage, index) => (
-          <StageCard key={stage.id} stage={stage} index={index} />
-        ))}
-      </ol>
+      <details className={disclosureClass}>
+        <summary>Progress and technical details</summary>
+        <div className="mt-3 space-y-3">
+          <p className="break-words text-sm text-muted-foreground">{journey.nextDetail}</p>
+          {objectiveStage ? (
+            <p className="text-xs text-muted-foreground">Team · {objectiveStage.summary}</p>
+          ) : null}
+          <div className="space-y-1">
+            <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+              Work state
+            </h3>
+            <dl className="grid min-w-0 gap-2 sm:grid-cols-3">
+              {workStages.map((stage) => (
+                <div
+                  key={stage.id}
+                  className="min-w-0 rounded-md border border-border-subtle bg-background/50 p-2"
+                >
+                  <dt className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                    {workStageLabels[stage.id] ?? stage.title}
+                  </dt>
+                  <dd className="mt-0.5 break-words text-sm font-medium">
+                    {stage.id === 'execution' && planRepositoryProgress
+                      ? planRepositoryProgress
+                      : stage.summary}
+                  </dd>
+                  {stage.id === 'execution' && workUnitsState === 'loaded' ? (
+                    <dd className="mt-0.5 text-xs text-muted-foreground">
+                      {activeExecutionCount} active executions
+                    </dd>
+                  ) : null}
+                  <dd className="mt-0.5 text-xs text-muted-foreground">
+                    {statusLabels[stage.status]}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
 
-      <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-        <Button size="sm" variant="outline" onClick={onOpenAdvancedWork}>
-          Advanced work
-        </Button>
-        <Link
-          to="/projects/$projectId/settings/$tab"
-          params={{ projectId: task.project_id, tab: 'workers' }}
-          className="underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        >
-          Project team &amp; templates
-        </Link>
-        <span>·</span>
-        <span>Lifecycle: {task.lifecycle.state.replaceAll('_', ' ')}</span>
-      </div>
+          {currentRequest ? (
+            <details className={disclosureClass}>
+              <summary>Request and evidence</summary>
+              <div className="mt-2 space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline">{requestKindLabel}</Badge>
+                  {requestStateLabel ? <Badge variant="outline">{requestStateLabel}</Badge> : null}
+                </div>
+                {reviewFindings?.triage ? (
+                  <p className="break-words text-muted-foreground">
+                    Coordinator disposition ·{' '}
+                    {reviewFindings.triage.disposition.replaceAll('_', ' ')}
+                  </p>
+                ) : typedRequest ? (
+                  <>
+                    <p className="break-words font-medium">{typedRequest.action.summary}</p>
+                    <p className="break-words text-muted-foreground">
+                      {typedRequest.action.detail}
+                    </p>
+                  </>
+                ) : null}
+                <ReferenceList rows={requestReferenceRows} />
+                <p className="text-xs text-muted-foreground">
+                  Supporting records · Review findings {dataStateLabel(reviewFindingsState)} · Human
+                  decisions {dataStateLabel(humanDecisionsState)} · Correction continuation{' '}
+                  {dataStateLabel(automationIntentsState)} · WorkUnits{' '}
+                  {dataStateLabel(workUnitsState)}
+                </p>
+              </div>
+            </details>
+          ) : null}
+
+          {reviewFindings?.findingProgress.length ? (
+            <details className={disclosureClass}>
+              <summary>Open review findings ({reviewFindings.findingProgress.length})</summary>
+              <div className="mt-2 space-y-2">
+                {reviewFindings.humanDecisionState !== 'loaded' ? (
+                  <p className="break-words text-xs text-muted-foreground">
+                    Human decision records are {dataStateLabel(reviewFindings.humanDecisionState)}.
+                    No finding is marked held from an earlier answer.
+                  </p>
+                ) : null}
+                <ul className="space-y-2">
+                  {reviewFindings.findingProgress.map((progress) => (
+                    <li key={progress.finding.id} className="min-w-0 rounded-md border p-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <Badge variant={progress.blocking ? 'destructive' : 'outline'}>
+                          {progress.finding.severity}
+                        </Badge>
+                        <span className="min-w-0 break-words font-medium">
+                          {progress.finding.title}
+                        </span>
+                      </div>
+                      <p className="mt-1 break-words text-xs text-muted-foreground">
+                        {progress.statusLabel}.
+                        {progress.blocking ? ' Blocks review coverage and dependent work.' : ''}
+                      </p>
+                      <details className="mt-1 text-xs text-muted-foreground">
+                        <summary className="w-fit cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                          Exact finding references
+                        </summary>
+                        <ReferenceList
+                          rows={[
+                            ['Finding', progress.finding.id],
+                            ['ReviewReport', progress.finding.report_artifact_id],
+                            ['Range', progress.finding.range_id],
+                            [
+                              'Correction WorkUnits',
+                              progress.correctionWorkUnitIds.join(', ') || null,
+                            ],
+                          ]}
+                        />
+                      </details>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </details>
+          ) : null}
+
+          {blockerGroups.length ? (
+            <details className={disclosureClass}>
+              <summary>Blockers ({blockerGroups.length})</summary>
+              <ul className="mt-2 space-y-2">
+                {blockerGroups.map((group, index) => (
+                  <li key={`${group.key}:${index}`} className="min-w-0">
+                    <p className="break-words font-medium">{group.primary}</p>
+                    <details className="mt-1 text-xs text-muted-foreground">
+                      <summary className="w-fit cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                        Exact blocker records ({group.originals.length})
+                      </summary>
+                      <ul className="mt-1 space-y-1">
+                        {group.originals.map((blocker, originalIndex) => (
+                          <li
+                            key={`${blocker.summary}:${originalIndex}`}
+                            className="min-w-0 break-words"
+                          >
+                            <p>{blocker.summary}</p>
+                            {blocker.detail && blocker.detail !== blocker.summary ? (
+                              <p className="break-all opacity-90">{blocker.detail}</p>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ul>
+                    </details>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+
+          <details className={disclosureClass}>
+            <summary>Stage details</summary>
+            <ol
+              className="mt-2 grid min-w-0 gap-2 sm:grid-cols-2 xl:grid-cols-5"
+              aria-label="Task stages"
+            >
+              {journey.stages.map((stage, index) => (
+                <StageCard key={stage.id} stage={stage} index={index} />
+              ))}
+            </ol>
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <Button size="sm" variant="outline" onClick={onOpenReview}>
+                Review
+              </Button>
+              <Button size="sm" variant="outline" onClick={onOpenResults}>
+                Results
+              </Button>
+              <Button size="sm" variant="outline" onClick={onOpenAdvancedWork}>
+                Advanced work
+              </Button>
+              <Link
+                to="/projects/$projectId/settings/$tab"
+                params={{ projectId: task.project_id, tab: 'workers' }}
+                className="underline-offset-4 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                Project team &amp; templates
+              </Link>
+              <span aria-hidden="true">·</span>
+              <span>Lifecycle: {task.lifecycle.state.replaceAll('_', ' ')}</span>
+            </div>
+          </details>
+        </div>
+      </details>
     </section>
   )
 }

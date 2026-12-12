@@ -1,26 +1,26 @@
 use crate::{
-    new_uuid_v4, ActorKind, ActorRef, AddWorkUnitDependency, AdmitWorkUnitExecutionWithLifecycle,
-    Agent, AgentListQuery, AgentProfile, AgentProfileRepo, AgentRepo, AgentStatus,
-    AgentTaskListQuery, AllocateWorkUnit, Artifact, ClaimDomainEvents, CollaborationWrite,
-    CompleteDomainEvent, CoordinatorReplanDecisionProof, CreateAgent, CreateAgentIdentity,
-    CreateAgentProfile, CreateDomainEvent, CreateEvidence, CreateExecution, CreateHarnessSession,
-    CreateNotification, CreatePrMetadata, CreatePrProviderConfig, CreateProject,
-    CreateProjectHookRun, CreateProjectIntegration, CreateProjectMediaAsset,
-    CreateRemotePrAdmission, CreateRepo, CreateReviewExecutionSubject, CreateRuntime, CreateSkill,
-    CreateTask, CreateTaskComment, CreateTaskExternalLink, CreateTaskIntegrationOperation,
-    CreateTaskMedia, CreateTaskRepositorySetRevision, CreateTerminalSession, CreateValidationRun,
-    CreateWorkUnit, CreateWorkUnitExecution, CreateWorkUnitIntegration,
-    CreateWorkUnitRepositoryIntegration, CreateWorkUnitWorkspace, CreateWorkspace,
-    CreateWorkspaceLease, Daemon, DaemonRepo, DbError, DomainEvent, DomainEventRepo,
-    EventConsumerCursor, Evidence, Execution, ExecutionEvidenceInput, ExecutionRepo,
-    ExecutionStatus, ExecutionUsage, ExecutionUsageRepo, ExternalLinkRepo,
-    FinishTaskIntegrationOperation, FinishValidationRun, HarnessSession, HarnessSessionRepo,
-    HarnessSessionStatus, IntegrationRepo, MediaAsset, Notification, NotificationListQuery,
-    NotificationRepo, Page, PageRequest, PrMetadata, PrMetadataRepo, PrProviderConfig,
-    PrProviderConfigRepo, Project, ProjectHookRun, ProjectHookRunRepo, ProjectHookRunStatus,
-    ProjectIntegration, ProjectMediaTombstone, ProjectReleaseMediaPin, ProjectRepo,
-    ProjectTaskRoleDefaults, ProjectTaskRoleDefaultsRepo, ProviderStartClaim,
-    RecordRemotePrOutcome, RecordWorkUnitIntegration, RecoverWorkUnitExecution,
+    new_uuid_v4, ActorKind, ActorRef, AddWorkUnitDependency, AdmitWorkUnitAutoIntegration,
+    AdmitWorkUnitExecutionWithLifecycle, Agent, AgentListQuery, AgentProfile, AgentProfileRepo,
+    AgentRepo, AgentStatus, AgentTaskListQuery, AllocateWorkUnit, Artifact,
+    AutomaticWorkUnitIntegrationWrite, ClaimDomainEvents, CollaborationWrite, CompleteDomainEvent,
+    CoordinatorReplanDecisionProof, CreateAgent, CreateAgentIdentity, CreateAgentProfile,
+    CreateDomainEvent, CreateEvidence, CreateExecution, CreateHarnessSession, CreateNotification,
+    CreatePrMetadata, CreatePrProviderConfig, CreateProject, CreateProjectHookRun,
+    CreateProjectIntegration, CreateProjectMediaAsset, CreateRemotePrAdmission, CreateRepo,
+    CreateReviewExecutionSubject, CreateRuntime, CreateSkill, CreateTask, CreateTaskComment,
+    CreateTaskExternalLink, CreateTaskIntegrationOperation, CreateTaskMedia,
+    CreateTaskRepositorySetRevision, CreateTerminalSession, CreateValidationRun, CreateWorkUnit,
+    CreateWorkUnitExecution, CreateWorkUnitIntegration, CreateWorkUnitRepositoryIntegration,
+    CreateWorkUnitWorkspace, CreateWorkspace, CreateWorkspaceLease, Daemon, DaemonRepo, DbError,
+    DomainEvent, DomainEventRepo, EventConsumerCursor, Evidence, Execution, ExecutionEvidenceInput,
+    ExecutionRepo, ExecutionStatus, ExecutionUsage, ExecutionUsageRepo, ExternalLinkRepo,
+    FinishTaskIntegrationOperation, FinishValidationRun, FinishWorkUnitAutoIntegration,
+    HarnessSession, HarnessSessionRepo, HarnessSessionStatus, IntegrationRepo, MediaAsset,
+    Notification, NotificationListQuery, NotificationRepo, Page, PageRequest, PrMetadata,
+    PrMetadataRepo, PrProviderConfig, PrProviderConfigRepo, Project, ProjectHookRun,
+    ProjectHookRunRepo, ProjectHookRunStatus, ProjectIntegration, ProjectMediaTombstone,
+    ProjectReleaseMediaPin, ProjectRepo, ProjectTaskRoleDefaults, ProjectTaskRoleDefaultsRepo,
+    ProviderStartClaim, RecordRemotePrOutcome, RecordWorkUnitIntegration, RecoverWorkUnitExecution,
     RecoveryWorkUnitExecutionWrite, RemotePrAdmission, RemoveWorkUnitDependency, Repo, RepoRepo,
     Result, ReviewExecutionSubject, ReviewExecutionSubjectWrite, Runtime, RuntimeListQuery,
     RuntimeRepo, SelectAgentProfile, SharedMediaRepo, Skill, SkillRepo, SortBy, SortOrder, Task,
@@ -37,9 +37,10 @@ use crate::{
     UpdateProjectHookRun, UpdateProjectIntegration, UpdateRepo, UpdateSkill, UpdateTask,
     UpdateTerminalSessionStatus, UpdateWorkUnit, UpsertDaemon, UpsertExecutionUsage, ValidationRun,
     ValidationRunCompletionWrite, ValidationRunRepo, ValidationRunStartWrite, ValidationRunStatus,
-    WorkUnit, WorkUnitDependency, WorkUnitExecutionLifecycleWrite, WorkUnitExecutionRepo,
-    WorkUnitIntegration, WorkUnitIntegrationOutcome, WorkUnitProvenance, WorkUnitRepo,
-    WorkUnitRepositoryIntegration, WorkUnitRepositoryIntegrationOutcome,
+    WorkUnit, WorkUnitAutoIntegrationReceipt, WorkUnitAutoIntegrationSourceKind,
+    WorkUnitAutoIntegrationState, WorkUnitDependency, WorkUnitExecutionLifecycleWrite,
+    WorkUnitExecutionRepo, WorkUnitIntegration, WorkUnitIntegrationOutcome, WorkUnitProvenance,
+    WorkUnitRepo, WorkUnitRepositoryIntegration, WorkUnitRepositoryIntegrationOutcome,
     WorkUnitRepositoryIntegrationRepo, WorkUnitStatus, WorkUnitWorkspaceRepo, Workspace,
     WorkspaceLease, WorkspaceLeaseRepo, WorkspaceRepo, WorkspaceScope, WorkspaceStatus,
 };
@@ -341,6 +342,10 @@ fn check_error(error: sqlx::Error) -> DbError {
             }
             "FORGE_VALIDATION_WORKSPACE_LEASED" => return DbError::ValidationWorkspaceLeased,
             "FORGE_PROJECT_PLAN_BATCH_INACTIVE" => return DbError::ProjectPlanBatchInactive,
+            "FORGE_REVIEW_CORRECTION_PREREQUISITE_PENDING" => {
+                return DbError::ReviewCorrectionPrerequisitePending
+            }
+            "FORGE_REVIEW_CORRECTION_OWNER_ACTIVE" => return DbError::ReviewCorrectionOwnerActive,
             _ => {}
         }
         let message = database_error.message();
@@ -405,6 +410,10 @@ pub(super) fn work_unit_execution_admission_error(error: &sqlx::Error) -> Option
         "FORGE_WU_ADMISSION_PROJECT_BATCH_INACTIVE" | "FORGE_PROJECT_PLAN_BATCH_INACTIVE" => {
             Some(DbError::ProjectPlanBatchInactive)
         }
+        "FORGE_REVIEW_CORRECTION_PREREQUISITE_PENDING" => {
+            Some(DbError::ReviewCorrectionPrerequisitePending)
+        }
+        "FORGE_REVIEW_CORRECTION_OWNER_ACTIVE" => Some(DbError::ReviewCorrectionOwnerActive),
         "FORGE_PROJECT_PLAN_APPLY_INCOMPLETE" => Some(DbError::ProjectPlanApplyIncomplete),
         "FORGE_WU_ADMISSION_VERSION_CONFLICT" => Some(DbError::VersionConflict),
         "FORGE_WU_ADMISSION_INVALID" => Some(DbError::Check(

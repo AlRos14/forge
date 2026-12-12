@@ -136,6 +136,57 @@ pub struct UpdateTaskAutonomyLimitsRequest {
     pub idempotency_key: String,
 }
 
+/// Read-only usage. These counters are never accepted as authorization input.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct TaskAutonomyUsage {
+    #[ts(type = "number")]
+    pub limits_version: i64,
+    #[ts(type = "number")]
+    pub coordinator_turns_used: i64,
+    #[ts(type = "number")]
+    pub rework_rounds_used: i64,
+    #[ts(type = "number")]
+    pub quality_requests_used: i64,
+    #[ts(type = "number")]
+    pub most_used_route_requests: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct SavedTriageRecovery {
+    pub request_id: String,
+    pub execution_id: Option<String>,
+    pub can_retry: bool,
+    pub applied: bool,
+    pub applying: bool,
+    pub reason: String,
+    #[ts(type = "number")]
+    pub task_version: i64,
+    #[ts(type = "number")]
+    pub request_version: i64,
+    #[ts(type = "number")]
+    pub limits_version: i64,
+    pub previous_failure_code: Option<String>,
+    pub previous_failure_message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct RetrySavedTriageRequest {
+    #[ts(type = "number")]
+    pub expected_task_version: i64,
+    #[ts(type = "number")]
+    pub expected_request_version: i64,
+    #[ts(type = "number")]
+    pub expected_limits_version: i64,
+    pub idempotency_key: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -150,6 +201,10 @@ pub enum TaskReviewDisposition {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[ts(export)]
 pub struct TaskReviewTriageResponse {
+    /// Exact repository of a range report; absent for result-based reviews.
+    pub reviewed_repo_id: Option<String>,
+    /// Current server-validated hold uses, never inferred from old Human answers.
+    pub retained_hold_finding_ids: Vec<String>,
     pub review_report_artifact_id: String,
     pub execution_id: String,
     pub disposition: TaskReviewDisposition,
@@ -630,4 +685,43 @@ pub struct TaskInterventionResponse {
 #[ts(export)]
 pub struct TaskInterventionsResponse {
     pub items: Vec<TaskInterventionResponse>,
+}
+
+/// Exact workspace-free coordinator availability recovery, independent of
+/// worker WorkUnit retries. A preview never starts a provider.
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct CoordinatorAvailabilityRetryResponse {
+    pub task_id: String,
+    pub execution_id: String,
+    pub wake_id: String,
+    #[ts(type = "number")]
+    pub task_version: i64,
+    #[ts(type = "number")]
+    pub lifecycle_version: i64,
+    #[ts(type = "number")]
+    pub wake_version: i64,
+    #[ts(type = "number")]
+    pub authorization_version: i64,
+    pub retry_at: Option<String>,
+    pub can_retry_now: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[ts(export)]
+pub struct RetryCoordinatorAvailabilityRequest {
+    pub execution_id: String,
+    pub wake_id: String,
+    #[ts(type = "number")]
+    pub expected_task_version: i64,
+    #[ts(type = "number")]
+    pub expected_lifecycle_version: i64,
+    #[ts(type = "number")]
+    pub expected_wake_version: i64,
+    #[ts(type = "number")]
+    pub expected_authorization_version: i64,
+    pub idempotency_key: String,
 }

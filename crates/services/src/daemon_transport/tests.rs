@@ -321,6 +321,7 @@ async fn remote_resume_requires_protocol_feature_and_dispatches_exact_session() 
             invocation: api_types::HarnessInvocation::Resume {
                 external_session_id: "session-exact-7".to_owned(),
             },
+            availability_probe: false,
             max_turns: None,
         })
         .await
@@ -402,6 +403,7 @@ async fn execution_start_after_same_daemon_reconnect_uses_current_generation() {
             executor_config: json!({"executor_type":"codex","config":{}}),
             prompt: json!({"description":"start after same-host reconnect"}),
             invocation: api_types::HarnessInvocation::Start,
+            availability_probe: false,
             max_turns: None,
         })
         .await
@@ -436,6 +438,7 @@ async fn remote_dispatch_does_not_cross_daemon_connection_generation() {
                 invocation: api_types::HarnessInvocation::Resume {
                     external_session_id: "session-exact-7".to_owned(),
                 },
+                availability_probe: false,
                 max_turns: None,
             })
             .await
@@ -529,6 +532,7 @@ async fn replacement_after_final_generation_check_cannot_dispatch_to_stale_conne
                 invocation: api_types::HarnessInvocation::Resume {
                     external_session_id: "session-exact-7".to_owned(),
                 },
+                availability_probe: false,
                 max_turns: None,
             })
             .await
@@ -665,6 +669,7 @@ async fn new_server_start_rejects_pre_pr3_daemon_before_dispatch() {
             executor_config: json!({"executor_type":"codex","config":{"resume_thread_id":"stale"}}),
             prompt: json!({"description":"fresh start"}),
             invocation: api_types::HarnessInvocation::Start,
+            availability_probe: false,
             max_turns: None,
         })
         .await
@@ -731,6 +736,7 @@ async fn remote_resume_rejects_old_or_unknown_daemon_protocol_before_dispatch() 
                 invocation: api_types::HarnessInvocation::Resume {
                     external_session_id: "session-exact-7".to_owned(),
                 },
+                availability_probe: false,
                 max_turns: None,
             })
             .await;
@@ -783,6 +789,7 @@ async fn remote_reviewer_start_rejects_old_daemon_that_cannot_preserve_role() {
             executor_config: json!({"executor_type":"shell","config":{}}),
             prompt: json!({"description":"review"}),
             invocation: api_types::HarnessInvocation::Start,
+            availability_probe: false,
             max_turns: None,
         })
         .await;

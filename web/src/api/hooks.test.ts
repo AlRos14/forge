@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import { createElement, type ReactNode } from 'react'
 
-import { getExecutionHookLogs, getExecutionLogs, useTransitionTaskLifecycle } from './hooks'
+import {
+  getExecutionHookLogs,
+  getExecutionLogs,
+  useTaskReviewFindingsQuery,
+  useTransitionTaskLifecycle,
+} from './hooks'
 import { qk } from './query-keys'
 import { useAuthStore } from '@/stores/auth'
 
@@ -51,6 +56,45 @@ describe('execution log API helpers', () => {
     const [url, init] = fetchMock.mock.calls[0]
     expect((url as URL).pathname).toBe('/api/v1/executions/exec-1/hook-logs')
     expect((init?.headers as Headers).get('authorization')).toBe('Bearer access-token')
+  })
+
+  it('follows review finding cursors so decision details see the full ledger', async () => {
+    useAuthStore.setState({ accessToken: 'access-token', refreshToken: 'refresh-token' })
+    const pages = [
+      { items: [{ id: 'finding-1' }], next_cursor: 'cursor-1' },
+      { items: [{ id: 'finding-2' }], next_cursor: null },
+    ]
+    const fetchMock = vi.spyOn(window, 'fetch').mockImplementation(() => {
+      const page = pages.shift()
+      if (!page) throw new Error('unexpected review-findings request')
+      return Promise.resolve(
+        new Response(JSON.stringify(page), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+    })
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children)
+
+    const { result } = renderHook(() => useTaskReviewFindingsQuery('task-1'), { wrapper })
+
+    await waitFor(() =>
+      expect(result.current.data?.items.map((finding) => finding.id)).toEqual([
+        'finding-1',
+        'finding-2',
+      ]),
+    )
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const firstUrl = fetchMock.mock.calls[0][0] as URL
+    const secondUrl = fetchMock.mock.calls[1][0] as URL
+    expect(firstUrl.searchParams.get('limit')).toBe('100')
+    expect(firstUrl.searchParams.get('cursor')).toBeNull()
+    expect(secondUrl.searchParams.get('cursor')).toBe('cursor-1')
+    queryClient.clear()
   })
 
   it('invalidates Task dispatch preflight after a lifecycle transition', async () => {

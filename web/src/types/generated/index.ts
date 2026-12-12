@@ -3,6 +3,9 @@ export * from './api'
 export type { TaskReviewDisposition } from './bindings/TaskReviewDisposition'
 export type { TaskReviewTriageResponse } from './bindings/TaskReviewTriageResponse'
 export type { TaskAutonomyLimits } from './bindings/TaskAutonomyLimits'
+export type { TaskAutonomyUsage } from './bindings/TaskAutonomyUsage'
+export type { SavedTriageRecovery } from './bindings/SavedTriageRecovery'
+export type { RetrySavedTriageRequest } from './bindings/RetrySavedTriageRequest'
 export type { UpdateTaskAutonomyLimitsRequest } from './bindings/UpdateTaskAutonomyLimitsRequest'
 export type { WorkMode } from './bindings/WorkMode'
 export type { AgentStatus } from './bindings/AgentStatus'
@@ -441,3 +444,21 @@ export type { StructuredReviewLocation } from './bindings/StructuredReviewLocati
 export type { StructuredReviewFinding } from './bindings/StructuredReviewFinding'
 export type { ReviewResolutionInput } from './bindings/ReviewResolutionInput'
 export type { PlanReviewCheckpoint } from './bindings/PlanReviewCheckpoint'
+
+export type { ExecutionAvailabilityRetryResponse } from './bindings/ExecutionAvailabilityRetryResponse'
+export type { RetryExecutionAvailabilityRequest } from './bindings/RetryExecutionAvailabilityRequest'
+
+export type { ReviewContextEntry } from "./bindings/ReviewContextEntry";
+export type { ReviewContextResponse } from "./bindings/ReviewContextResponse";
+export type { UpdateReviewContextRequest } from "./bindings/UpdateReviewContextRequest";
+
+export type { PrActionPreview } from "./bindings/PrActionPreview";
+
+export type { RetryExhaustionResponse } from "./bindings/RetryExhaustionResponse";
+
+export type { ApplyRetryOverrideRequest } from "./bindings/ApplyRetryOverrideRequest";
+
+export type { MutationEnvelope } from "./bindings/MutationEnvelope";
+export type { MediaAsset } from "./bindings/MediaAsset";
+export type { ProjectMediaListResponse } from "./bindings/ProjectMediaListResponse";
+export type { ProjectMediaUploadRequest } from "./bindings/ProjectMediaUploadRequest";

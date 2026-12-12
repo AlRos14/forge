@@ -28,7 +28,9 @@ mod provider_auth;
 mod public_events;
 mod repo_review;
 mod requests;
+mod review_context;
 mod review_ranges;
+pub use review_context::*;
 mod review_validation;
 mod role_capabilities;
 mod roles;
@@ -91,6 +93,20 @@ fn export_typescript() {
     std::fs::create_dir_all(&out_dir).expect("create types output directory");
     std::env::set_current_dir(&out_dir).expect("switch to types output directory");
     TaskAutonomyLimits::export().expect("export TaskAutonomyLimits");
+    TaskAutonomyUsage::export().expect("export TaskAutonomyUsage");
+    ReviewContextEntry::export().expect("export ReviewContextEntry");
+    ReviewContextResponse::export().expect("export ReviewContextResponse");
+    UpdateReviewContextRequest::export().expect("export UpdateReviewContextRequest");
+    PrActionPreview::export().expect("export PrActionPreview");
+    RetryExhaustionResponse::export().expect("export RetryExhaustionResponse");
+    ApplyRetryOverrideRequest::export().expect("export ApplyRetryOverrideRequest");
+    MutationEnvelope::export().expect("export MutationEnvelope");
+    MediaAsset::export().expect("export MediaAsset");
+    ProjectMediaListResponse::export().expect("export ProjectMediaListResponse");
+    ProjectMediaUploadRequest::export().expect("export ProjectMediaUploadRequest");
+
+    SavedTriageRecovery::export().expect("export SavedTriageRecovery");
+    RetrySavedTriageRequest::export().expect("export RetrySavedTriageRequest");
     TaskReviewDisposition::export().expect("export TaskReviewDisposition");
     TaskReviewTriageResponse::export().expect("export TaskReviewTriageResponse");
     UpdateTaskAutonomyLimitsRequest::export().expect("export UpdateTaskAutonomyLimitsRequest");
@@ -264,6 +280,13 @@ fn export_typescript() {
     ReviewSubjectResponse::export().expect("export ReviewSubjectResponse");
     ReviewSubjectRepositoryResponse::export().expect("export ReviewSubjectRepositoryResponse");
     FollowUpRequest::export().expect("export FollowUpRequest");
+    ExecutionAvailabilityRetryResponse::export()
+        .expect("export ExecutionAvailabilityRetryResponse");
+    CoordinatorAvailabilityRetryResponse::export()
+        .expect("export CoordinatorAvailabilityRetryResponse");
+    RetryCoordinatorAvailabilityRequest::export()
+        .expect("export RetryCoordinatorAvailabilityRequest");
+    RetryExecutionAvailabilityRequest::export().expect("export RetryExecutionAvailabilityRequest");
     RecoverWorkUnitExecutionRequest::export().expect("export RecoverWorkUnitExecutionRequest");
     ClaimOverrides::export().expect("export ClaimOverrides");
     ExecutionResponse::export().expect("export ExecutionResponse");

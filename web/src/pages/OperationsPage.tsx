@@ -1,6 +1,10 @@
 import { Link } from '@tanstack/react-router'
 import { ArrowClockwise, CheckCircle, Pulse, WarningCircle } from '@phosphor-icons/react'
 import type { ReactNode } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { apiFetch } from '@/api/client'
+import { qk } from '@/api/query-keys'
+import type { Execution } from '@/types/generated'
 import { useOperationsStatusQuery, useRefreshOperationsMutation } from '@/api/hooks'
 import { ErrorBanner } from '@/components/error-banner'
 import { PolicyBadge } from '@/components/policy-badge'
@@ -108,9 +112,17 @@ function StatCard({ label, value }: { label: string; value: number | string }) {
 
 function entityHref(entityType: string, entityId: string): string | undefined {
   if (entityType === 'task') return `/tasks/${entityId}`
-  if (entityType === 'execution') return `/executions/${entityId}`
   if (entityType === 'daemon') return `/daemons/${entityId}`
   return undefined
+}
+
+function ExecutionErrorLink({ executionId, children }: { executionId: string; children: ReactNode }) {
+  const query = useQuery({
+    queryKey: qk.execution(executionId),
+    queryFn: () => apiFetch<Execution>(`/executions/${executionId}`),
+  })
+  if (!query.data?.task_id) return <span title={query.isError ? 'Execution details could not be loaded' : 'Loading Execution link'}>{children}</span>
+  return <EntityLink href={`/tasks/${query.data.task_id}/executions/${executionId}`}>{children}</EntityLink>
 }
 
 function EntityLink({ href, children }: { href?: string; children: ReactNode }) {
@@ -462,9 +474,7 @@ function RecentErrorsSection({ errors }: { errors: RecentErrorSummary[] }) {
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
                 <SeverityBadge severity={error.severity} />
-                <EntityLink href={entityHref(error.entity_type, error.entity_id)}>
-                  {error.entity_type}:{error.entity_id}
-                </EntityLink>
+                {error.entity_type === 'execution' ? <ExecutionErrorLink executionId={error.entity_id}>{error.entity_type}:{error.entity_id}</ExecutionErrorLink> : <EntityLink href={entityHref(error.entity_type, error.entity_id)}>{error.entity_type}:{error.entity_id}</EntityLink>}
                 <span className="text-xs text-muted-foreground">
                   {formatDate(error.occurred_at)}
                 </span>

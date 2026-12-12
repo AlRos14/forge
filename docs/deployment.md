@@ -139,3 +139,17 @@ If `/data` or a workspace is not writable by `forge`, startup fails with a
 permission error instead of silently running with reduced persistence. The
 container does not fall back to root. Inspect `docker compose logs forge` and fix
 the exact mount ownership.
+
+## Local frontend-only validation
+
+The manual `Build local Linux bundle` workflow accepts `web_only=true` to
+produce a `forge-web` artifact with `SOURCE_REVISION` and an archive checksum.
+This is a local validation artifact, not a tagged release distribution. Use it
+only with a backend whose REST contracts match that frontend.
+
+A frontend-only update can preserve running Executions: copy the new hashed
+assets into the configured `FORGE_WEB_DIST_DIR` first, retain the previous
+hashed assets for already-open tabs, then atomically replace `index.html`.
+Keep the prior index for rollback and record the frontend source SHA separately
+from the installed backend source SHA. This does not restart the backend or
+grant any new Task, WorkUnit, Actor, workspace or provider authority.

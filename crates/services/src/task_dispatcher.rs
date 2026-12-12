@@ -15,6 +15,7 @@ use crate::{project_plan::ProjectPlanService, Result, TaskService};
 mod active_recovery;
 mod dispatch;
 mod fallback;
+mod integration;
 mod range_review_prompt;
 pub(crate) use dispatch::work_unit_consumption_context;
 
@@ -132,15 +133,21 @@ impl TaskDispatcher {
             ProjectPlanService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
         let project_plan_requests = Box::pin(plan_service.check_once()).await?;
         let fallback_resolutions = Box::pin(self.process_work_unit_fallbacks()).await?;
+        // Integrate exact authorized completed results before admitting later
+        // dependent scopes. This is local Git integration, not Task merge,
+        // publication, review approval, or Task completion.
+        let integrated_units = Box::pin(self.integrate_eligible_work_units()).await?;
         let dispatched_units = Box::pin(self.dispatch_eligible_work_units()).await?;
         let dispatched = pending_starts
             + dispatched_units
             + auto_recovered
             + project_plan_requests
-            + fallback_resolutions;
+            + fallback_resolutions
+            + integrated_units;
 
         tracing::info!(
             dispatched_tasks = dispatched,
+            integrated_units,
             project_plan_requests,
             "task dispatcher check completed"
         );

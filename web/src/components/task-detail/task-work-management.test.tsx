@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -5,7 +6,14 @@ import { TaskCreateDialog } from '@/components/task-create-dialog'
 import type { Execution, Task, WorkUnitResponse } from '@/types/generated'
 import { TaskWorkManagement } from './task-work-management'
 
-const { createTaskMutation } = vi.hoisted(() => ({ createTaskMutation: vi.fn() }))
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children: ReactNode }) => <a href="#">{children}</a>,
+}))
+
+const { createTaskMutation, eligibleAgents } = vi.hoisted(() => ({
+  createTaskMutation: vi.fn(),
+  eligibleAgents: [] as Array<{ id: string; name: string; owner_id: string }>,
+}))
 
 vi.mock('@/components/ui/markdown-editor', () => ({
   MarkdownEditor: ({
@@ -28,7 +36,7 @@ vi.mock('@/components/ui/markdown-editor', () => ({
 
 vi.mock('@/api/hooks', () => ({
   useAgentsInfiniteQuery: () => ({
-    data: { pages: [{ items: [] }] },
+    data: { pages: [{ items: eligibleAgents }] },
     isError: false,
     isLoading: false,
   }),
@@ -130,6 +138,7 @@ describe('TaskWorkManagement reviewer setup', () => {
   afterEach(() => {
     vi.restoreAllMocks()
     createTaskMutation.mockReset()
+    eligibleAgents.length = 0
   })
 
   it('creates a reviewer WorkUnit pinned to the selected implementation WorkUnit', async () => {
@@ -196,6 +205,7 @@ describe('TaskWorkManagement reviewer setup', () => {
       </QueryClientProvider>,
     )
 
+    fireEvent.click(screen.getByText('Create a new WorkUnit'))
     const createButton = screen.getByRole('button', { name: 'Create WorkUnit' })
     const form = createButton.closest('form')
     if (!form) throw new Error('WorkUnit create form is missing')
@@ -270,7 +280,11 @@ describe('TaskWorkManagement reviewer setup', () => {
       return new Response('[]', { status: 200 })
     })
     const taskCreate = render(
-      <TaskCreateDialog open projectId="project-1" onOpenChange={vi.fn()} />,
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <TaskCreateDialog open projectId="project-1" onOpenChange={vi.fn()} />
+      </QueryClientProvider>,
     )
     fireEvent.change(screen.getByLabelText('Task'), {
       target: { value: '# Update Web UI\nImplement the new interface.' },
@@ -418,6 +432,7 @@ describe('TaskWorkManagement reviewer setup', () => {
     } as unknown as Task
     const execution = {
       id: 'execution-1',
+      work_unit_id: unit.id,
       status: 'completed',
       role: 'implementer',
       actor_ref: null,
@@ -429,12 +444,20 @@ describe('TaskWorkManagement reviewer setup', () => {
         <TaskWorkManagement
           task={task}
           workUnits={[unit]}
-          executions={[execution]}
+          executions={[
+            execution,
+            { ...execution, id: 'unrelated-result', work_unit_id: 'another-unit' },
+          ]}
           onChanged={vi.fn().mockResolvedValue(undefined)}
         />
       </QueryClientProvider>,
     )
 
+    expect(
+      within(
+        screen.getByRole('combobox', { name: `Execution to integrate ${unit.title}` }),
+      ).queryByRole('option', { name: /unrelated-result/ }),
+    ).toBeNull()
     expect(screen.getByText(/repo-primary · conflict/)).toBeTruthy()
     expect(screen.getByText(/repo-affected · success/)).toBeTruthy()
     const retry = screen.getByRole('button', {
@@ -473,5 +496,196 @@ describe('TaskWorkManagement reviewer setup', () => {
       },
     ])
     queryClient.clear()
+  })
+  it('opens the exact blocked work, shows its full repository scope, and only prepares after an explicit click', async () => {
+    const target = {
+      ...sourceUnit(),
+      id: 'blocked-unit',
+      title: 'Infrastructure correction',
+      requires_integration: true,
+    }
+    const fetchMock = vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      const path = new URL(input.toString()).pathname
+      if (path === '/api/v1/task-role-capabilities')
+        return new Response(JSON.stringify({ schema_version: 1, capabilities: [], templates: [] }))
+      if (path.endsWith('/workspace') && init?.method === 'POST') return new Response('{}')
+      return new Response('[]')
+    })
+    const task = {
+      id: 'task-1',
+      project_id: 'project-1',
+      repositories: [
+        { repo_id: 'repo-ui', role: 'primary' },
+        { repo_id: 'repo-api', role: 'affected' },
+      ],
+      task_roles: [role('role-1', 'implementer')],
+    } as unknown as Task
+    const onChanged = vi.fn().mockResolvedValue(undefined)
+    const dispatch = {
+      blockers: [
+        {
+          code: 'workspace_not_prepared',
+          message: 'repository WorkUnit Workspace must be prepared before launch',
+          work_unit_id: target.id,
+        },
+      ],
+      work_units: [],
+    } as unknown as import('@/types/generated').TaskLaunchPreflightResponse
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <TaskWorkManagement
+          task={task}
+          workUnits={[sourceUnit(), target]}
+          executions={[]}
+          initialWorkUnitId={target.id}
+          dispatch={dispatch}
+          onChanged={onChanged}
+        />
+      </QueryClientProvider>,
+    )
+    expect(document.getElementById('work-unit-blocked-unit')).toBeTruthy()
+    expect(document.getElementById('work-unit-unit-implementation')).toBeNull()
+    expect(screen.getByText('Web UI, API.')).toBeTruthy()
+    expect(screen.getByText(/scope includes every writable repository/)).toBeTruthy()
+    expect(document.getElementById('work-unit-blocked-unit')?.querySelector('details')?.open).toBe(
+      false,
+    )
+    expect((document.getElementById('work-unit-creation') as HTMLDetailsElement).open).toBe(false)
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Prepare workspace' }))
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1))
+    const mutations = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(mutations).toHaveLength(1)
+    expect(new URL(mutations[0][0].toString()).pathname).toBe(
+      '/api/v1/work-units/blocked-unit/workspace',
+    )
+    expect(JSON.parse(String(mutations[0][1]?.body))).toEqual({})
+    client.clear()
+  })
+
+  it('explains stale automatic authority while preserving the explicit Human workspace action', async () => {
+    vi.spyOn(window, 'fetch').mockImplementation(
+      async (input) =>
+        new Response(
+          new URL(input.toString()).pathname === '/api/v1/task-role-capabilities'
+            ? JSON.stringify({ schema_version: 1, capabilities: [], templates: [] })
+            : '[]',
+        ),
+    )
+    const task = {
+      id: 'task-1',
+      project_id: 'project-1',
+      repositories: [],
+      task_roles: [role('role-1', 'implementer')],
+    } as unknown as Task
+    const unit = { ...sourceUnit(), requires_integration: true }
+    const dispatch = {
+      blockers: [
+        { code: 'workspace_not_prepared', message: 'workspace missing', work_unit_id: unit.id },
+      ],
+      work_units: [],
+    } as unknown as import('@/types/generated').TaskLaunchPreflightResponse
+    const open = vi.fn()
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <TaskWorkManagement
+          task={task}
+          workUnits={[unit]}
+          executions={[]}
+          dispatch={dispatch}
+          teamStale
+          onOpenCoordination={open}
+          onChanged={vi.fn()}
+        />
+      </QueryClientProvider>,
+    )
+    expect(
+      (screen.getByRole('button', { name: 'Prepare workspace' }) as HTMLButtonElement).disabled,
+    ).toBe(false)
+    expect(screen.getByText(/Task team changed/)).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Review team authorization' }))
+    expect(open).toHaveBeenCalledTimes(1)
+    client.clear()
+  })
+  it('changes the Actor of an existing range reviewer without requiring a result-review subject or changing its frozen range', async () => {
+    eligibleAgents.push({ id: 'sonnet', name: 'Sonnet', owner_id: 'owner-1' })
+    const reviewer = {
+      ...role('reviewer-role', 'reviewer'),
+      members: [
+        {
+          id: 'membership-sonnet',
+          actor_ref: { kind: 'agent', id: 'sonnet' },
+          status: 'active',
+          version: 1,
+        },
+      ],
+    }
+    const unit = {
+      ...sourceUnit(),
+      id: 'range-review',
+      role: 'reviewer',
+      title: 'Review frozen range',
+      review_subject: null,
+      review_range: {
+        review_work_unit_id: 'range-review',
+        checkpoint_id: 'checkpoint-1',
+        input_finding_ids: [],
+        range: {
+          id: 'range-1',
+          task_id: 'task-1',
+          repo_id: 'repo-ui',
+          repository_set_revision: 1,
+          base_commit: 'a'.repeat(40),
+          head_commit: 'b'.repeat(40),
+          base_tree: 'a',
+          head_tree: 'b',
+          range_digest: 'c'.repeat(64),
+        },
+      },
+    }
+    const fetchMock = vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      const path = new URL(input.toString()).pathname
+      if (path === '/api/v1/task-role-capabilities')
+        return new Response(JSON.stringify({ schema_version: 1, capabilities: [], templates: [] }))
+      if (path.endsWith('/allocation') && init?.method === 'POST')
+        return new Response(
+          JSON.stringify({ ...unit, version: 3, assigned_actor: { kind: 'agent', id: 'sonnet' } }),
+        )
+      return new Response('[]')
+    })
+    const task = {
+      id: 'task-1',
+      project_id: 'project-1',
+      repositories: [],
+      task_roles: [role('implementer-role', 'implementer'), reviewer],
+    } as unknown as Task
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const changed = vi.fn().mockResolvedValue(undefined)
+    render(
+      <QueryClientProvider client={client}>
+        <TaskWorkManagement task={task} workUnits={[unit]} executions={[]} onChanged={changed} />
+      </QueryClientProvider>,
+    )
+    expect(screen.getByText('Exact range review subject:')).toBeTruthy()
+    expect(screen.queryByText(/No exact subject is attached/)).toBeNull()
+    fireEvent.click(screen.getByText('Change Actor assignment'))
+    fireEvent.change(screen.getByLabelText('Allocated Actor'), {
+      target: { value: 'agent:sonnet' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Save allocation' }))
+    await waitFor(() => expect(changed).toHaveBeenCalledTimes(1))
+    const mutations = fetchMock.mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(mutations).toHaveLength(1)
+    expect(new URL(mutations[0][0].toString()).pathname).toBe(
+      '/api/v1/work-units/range-review/allocation',
+    )
+    expect(JSON.parse(String(mutations[0][1]?.body))).toEqual({
+      expected_version: 2,
+      role: 'reviewer',
+      assigned_actor: { kind: 'agent', id: 'sonnet' },
+    })
+    client.clear()
   })
 })

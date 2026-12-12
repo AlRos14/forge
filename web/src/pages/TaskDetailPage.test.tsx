@@ -1,7 +1,19 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import type { ReactElement } from 'react'
+import { fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
 import type { ReviewExecutionResponse } from '@/types/generated'
+
+function render(element: ReactElement) {
+  return rtlRender(
+    <QueryClientProvider
+      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+    >
+      {element}
+    </QueryClientProvider>,
+  )
+}
 
 const pageMocks = vi.hoisted(() => ({
   launch: vi.fn(),
@@ -11,6 +23,16 @@ const pageMocks = vi.hoisted(() => ({
   gateTask: 'task-1',
   gatePolicyRevision: 2,
   lifecycleState: 'blocked',
+  coordination: null as unknown,
+  workUnits: [] as Array<{
+    id: string
+    status: string
+    assigned_actor?: { kind: 'agent' | 'human'; id: string } | null
+  }>,
+  workUnitsState: 'loaded' as 'loaded' | 'loading' | 'error',
+  initialDispatchReady: false,
+  dispatchState: 'idle' as 'idle' | 'running' | 'paused' | 'cancelled',
+  dispatchHasReadyUnit: true,
 }))
 
 vi.mock('@/api/hooks', async () => {
@@ -55,14 +77,27 @@ vi.mock('@/api/hooks', async () => {
     dispatch: { state: 'idle', version: 1 },
     work_units: [],
   }
-  const readyDispatch = { ...staleDispatch, can_launch: true, blockers: [] }
+  const readyDispatch = () => ({
+    ...staleDispatch,
+    can_launch: true,
+    blockers: [],
+    dispatch: { state: pageMocks.dispatchState, version: 1 },
+    work_units: pageMocks.dispatchHasReadyUnit ? [{ state: 'ready' }] : [],
+  })
   const noMutation = { isPending: false, mutateAsync: vi.fn().mockResolvedValue({}) }
   return {
     useProjectQuery: () => ({ data: { owner_id: 'owner-1' } }),
     useMembersQuery: () => ({ data: [], isLoading: false, isError: false }),
     useAgentsInfiniteQuery: () => ({ data: { pages: [] }, isLoading: false, isError: false }),
     useDaemonsQuery: () => ({ data: { items: [] }, isLoading: false, isError: false }),
-    useTaskCoordinationQuery: () => ({ data: undefined, isError: false }),
+    useTaskCoordinationQuery: () => ({
+      data: pageMocks.coordination,
+      isError: false,
+      refetch: vi.fn().mockResolvedValue(undefined),
+    }),
+    useTaskQualityRequestsQuery: () => ({ data: { items: [] }, isError: false }),
+    useTaskInterventionsQuery: () => ({ data: { items: [] }, isError: false }),
+    useTaskReworkAutomationQuery: () => ({ data: { items: [] }, isError: false }),
     useTaskFallbackReceiptsQuery: emptyInfiniteQuery,
     useTaskMicroFixesQuery: emptyInfiniteQuery,
     useTaskCoordinatorReplansQuery: emptyInfiniteQuery,
@@ -77,6 +112,18 @@ vi.mock('@/api/hooks', async () => {
     useReviewsQuery: () => ({ data: [], isLoading: false }),
     useTaskReviewLinesQuery: () => ({
       data: [],
+      isLoading: false,
+      isError: false,
+      refetch: vi.fn(),
+    }),
+    useTaskReviewCoverageQuery: () => ({
+      data: { task_id: 'task-1', review_policy_revision: null, repositories: [] },
+      isLoading: false,
+      isError: false,
+      refetch: vi.fn(),
+    }),
+    useTaskReviewCheckpointsQuery: () => ({
+      data: { items: [], next_cursor: null },
       isLoading: false,
       isError: false,
       refetch: vi.fn(),
@@ -99,14 +146,30 @@ vi.mock('@/api/hooks', async () => {
         : [],
       isLoading: false,
     }),
-    useTaskWorkUnitsQuery: () => ({ data: [], refetch: vi.fn() }),
+    useTaskWorkUnitsQuery: () => ({
+      data: pageMocks.workUnitsState === 'loading' ? undefined : pageMocks.workUnits,
+      isError: pageMocks.workUnitsState === 'error',
+      refetch: vi.fn(),
+    }),
+    useTaskReviewFindingsQuery: () => ({
+      data: { items: [], next_cursor: null },
+      isError: false,
+      isFetching: false,
+      refetch: vi.fn(),
+    }),
+    useTaskHumanDecisionsQuery: () => ({
+      data: { items: [], next_cursor: null },
+      isError: false,
+      isFetching: false,
+      refetch: vi.fn(),
+    }),
     useTaskDispatchQuery: () => {
-      const [isReady, setIsReady] = React.useState(false)
+      const [isReady, setIsReady] = React.useState(pageMocks.initialDispatchReady)
       return {
-        data: isReady ? readyDispatch : staleDispatch,
+        data: isReady ? readyDispatch() : staleDispatch,
         refetch: async () => {
           setIsReady(true)
-          return { data: readyDispatch }
+          return { data: readyDispatch() }
         },
       }
     },
@@ -136,8 +199,18 @@ vi.mock('@/api/hooks', async () => {
   }
 })
 
+vi.mock('@/components/task-detail/task-autonomy-limits', () => ({
+  TaskAutonomyLimitsPanel: () => <section>Coordinator budget action</section>,
+}))
+
 vi.mock('@/components/task-detail/task-coordination-panel', () => ({
-  TaskCoordinationPanel: () => <section>Task coordination</section>,
+  TaskCoordinationPanel: ({ showAutonomyLimits = true }: { showAutonomyLimits?: boolean }) => (
+    <section data-autonomy-limits={String(showAutonomyLimits)}>Task coordination</section>
+  ),
+}))
+
+vi.mock('@/components/task-detail/task-human-decisions-panel', () => ({
+  TaskHumanDecisionsPanel: () => <section>Human decisions</section>,
 }))
 
 vi.mock('@/components/task-detail/task-work-management', () => ({
@@ -153,6 +226,15 @@ vi.mock('@tanstack/react-router', () => ({
 }))
 
 import { TaskDetailPage, ReviewExecutionCard } from './TaskDetailPage'
+
+afterEach(() => {
+  pageMocks.coordination = null
+  pageMocks.workUnits = []
+  pageMocks.workUnitsState = 'loaded'
+  pageMocks.initialDispatchReady = false
+  pageMocks.dispatchState = 'idle'
+  pageMocks.dispatchHasReadyUnit = true
+})
 
 function makeReview(
   actor_ref: ReviewExecutionResponse['execution']['actor_ref'],
@@ -255,8 +337,248 @@ describe('ReviewExecutionCard authorization', () => {
 })
 
 describe('Task WorkUnit preparation and launch', () => {
+  it('guides to plan execution instead of Start when the plan is not executed yet', async () => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.workUnits = [
+      {
+        id: 'unit-1',
+        status: 'open',
+        assigned_actor: { kind: 'agent', id: 'agent-1' },
+      },
+    ]
+    pageMocks.coordination = {
+      task_version: 3,
+      lifecycle: { state: 'active' },
+      dispatch: { state: 'idle' },
+      authorization_version: 2,
+      revoked_at: null,
+      blockers: [],
+      can_request: true,
+      project_plan_batch_scope: null,
+      latest_plan: { state: 'proposed', proposal_id: 'proposal-1', materialization: null },
+    }
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    await screen.findByRole('button', { name: 'Review plan to approve and execute' })
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it('does not offer Start when only cancelled WorkUnits remain in history', () => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.workUnits = [{ id: 'cancelled-1', status: 'cancelled' }]
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    expect(screen.getByText(/Only cancelled WorkUnits remain in history/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it.each([
+    [
+      'open Human work',
+      [{ id: 'unit-1', status: 'open', assigned_actor: { kind: 'human' as const, id: 'user-1' } }],
+      'loaded' as const,
+    ],
+    [
+      'completed Agent work',
+      [
+        {
+          id: 'unit-1',
+          status: 'completed',
+          assigned_actor: { kind: 'agent' as const, id: 'agent-1' },
+        },
+      ],
+      'loaded' as const,
+    ],
+    [
+      'open unassigned work',
+      [{ id: 'unit-1', status: 'open', assigned_actor: null }],
+      'loaded' as const,
+    ],
+    ['unresolved loading data', [], 'loading' as const],
+    ['unresolved errored data', [], 'error' as const],
+  ] as const)('does not offer Start for %s', (_label, units, workUnitsState) => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.workUnits = [...units]
+    pageMocks.workUnitsState = workUnitsState
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it('does not offer Start for a batch-owned coordination authorization', () => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.workUnits = [
+      {
+        id: 'unit-1',
+        status: 'open',
+        assigned_actor: { kind: 'agent', id: 'agent-1' },
+      },
+    ]
+    pageMocks.coordination = {
+      task_version: 3,
+      lifecycle: { state: 'active' },
+      dispatch: { state: 'idle' },
+      authorization_version: 2,
+      revoked_at: null,
+      blockers: [],
+      can_request: false,
+      project_plan_batch_scope: {
+        batch_id: 'batch-1',
+        batch_state: 'running',
+        task_state: 'blocked',
+        blocker: null,
+      },
+      latest_plan: null,
+    }
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it('does not offer Start when dispatch is already running', () => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.dispatchState = 'running'
+    pageMocks.workUnits = [
+      {
+        id: 'unit-1',
+        status: 'open',
+        assigned_actor: { kind: 'agent', id: 'agent-1' },
+      },
+    ]
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it('does not offer Start when the dispatch preflight has no ready WorkUnit', () => {
+    pageMocks.initialDispatchReady = true
+    pageMocks.dispatchHasReadyUnit = false
+    pageMocks.workUnits = [
+      {
+        id: 'unit-1',
+        status: 'open',
+        assigned_actor: { kind: 'agent', id: 'agent-1' },
+      },
+    ]
+    render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+
+    expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()
+  })
+
+  it('keeps WorkUnits loading distinct from an empty Task', () => {
+    pageMocks.workUnitsState = 'loading'
+    render(<TaskDetailPage taskId="task-1" />)
+
+    expect(screen.getByText('Loading work items…')).toBeTruthy()
+    expect(screen.queryByText('No work items prepared')).toBeNull()
+    expect(screen.queryByText(/valid empty Task/)).toBeNull()
+    expect(screen.queryByText('No completed work item is recorded yet.')).toBeNull()
+  })
+
+  it.each(['loading', 'error'] as const)(
+    'does not open a fresh setup form while existing WorkUnits are %s',
+    (state) => {
+      pageMocks.workUnitsState = state
+      render(<TaskDetailPage taskId="task-1" initialTab="work" />)
+      expect(screen.queryByRole('button', { name: 'Create prepared WorkUnit' })).toBeNull()
+      expect(
+        screen.getAllByText(
+          state === 'loading' ? 'Loading work items…' : 'Work items could not be loaded',
+        ).length,
+      ).toBeGreaterThan(0)
+      if (state === 'error')
+        expect(screen.getByRole('button', { name: 'Retry WorkUnits' })).toBeTruthy()
+    },
+  )
+
+  it('keeps WorkUnit error and retry distinct from an empty Task', () => {
+    pageMocks.workUnitsState = 'error'
+    render(<TaskDetailPage taskId="task-1" />)
+
+    expect(screen.getByText('Work items could not be loaded')).toBeTruthy()
+    fireEvent.click(screen.getByText('Task details and history'))
+    expect(screen.getAllByRole('button', { name: 'Retry WorkUnits' }).length).toBeGreaterThan(0)
+    expect(screen.queryByText('No work items prepared')).toBeNull()
+    expect(screen.queryByText('No completed work item is recorded yet.')).toBeNull()
+  })
+
+  it('keeps technical status, full work history and team behind a closed disclosure', () => {
+    render(<TaskDetailPage taskId="task-1" />)
+    const disclosure = screen.getByText('Task details and history').closest('details')
+    expect(disclosure?.open).toBe(false)
+    expect(screen.getByText('Work and next step').closest('details')).toBe(disclosure)
+    expect(screen.getByText('Task status').closest('details')).toBe(disclosure)
+    expect(screen.getByText('Team').closest('details')).toBe(disclosure)
+    expect(screen.getByText('Human decisions').closest('details')).toBeNull()
+  })
+
+  it.each([
+    [false, 1],
+    [true, 1],
+    [false, 32],
+    [true, 32],
+  ] as const)(
+    'keeps materialized controls focused with stale authorization=%s and used turns=%s',
+    (stale, usedTurns) => {
+      pageMocks.coordination = {
+        task_id: 'task-1',
+        task_version: 3,
+        lifecycle: { state: 'active' },
+        dispatch: { state: 'running' },
+        mode: 'prepare_and_execute',
+        authorization_version: 2,
+        revoked_at: null,
+        can_request: false,
+        can_authorize: true,
+        coordinator: null,
+        team: [],
+        team_digest: 'team',
+        envelope: {},
+        envelope_digest: 'envelope',
+        turn_count: usedTurns,
+        max_turns: 32,
+        project_plan_batch_scope: null,
+        latest_request: null,
+        blockers: stale
+          ? [{ code: 'coordination.authorization_stale', message: 'Team changed' }]
+          : [],
+        latest_plan: {
+          state: 'materialized',
+          materialization: { work_unit_ids: [] },
+          work_units: [],
+        },
+      }
+      render(<TaskDetailPage taskId="task-1" />)
+      const controls = screen.getByText('Task coordination')
+      expect(controls.getAttribute('data-autonomy-limits')).toBe('false')
+      expect(screen.queryAllByText('Coordinator budget action')).toHaveLength(1)
+      if (stale) expect(controls.closest('details')).toBeNull()
+      else
+        expect(controls.closest('details')).toBe(
+          screen.getByText('Task details and history').closest('details'),
+        )
+    },
+  )
+
+  it('renders the Human decision panel before the plan and coordination history', () => {
+    render(<TaskDetailPage taskId="task-1" />)
+
+    const decisions = screen.getByText('Human decisions')
+    const coordination = screen.getByText('Task coordination')
+    expect(
+      decisions.compareDocumentPosition(coordination) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
   it('refreshes dispatch after WorkUnit setup so ready work can be started', async () => {
     pageMocks.launch.mockClear()
+    pageMocks.workUnits = [
+      {
+        id: 'unit-1',
+        status: 'open',
+        assigned_actor: { kind: 'agent', id: 'agent-1' },
+      },
+    ]
     render(<TaskDetailPage taskId="task-1" initialTab="work" />)
 
     expect(screen.queryByRole('button', { name: 'Start ready work' })).toBeNull()

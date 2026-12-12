@@ -161,6 +161,11 @@ pub fn api_router(state: AppState) -> Router {
             get(routes::project_copilot::get).put(routes::project_copilot::update),
         )
         .route(
+            "/api/v1/projects/{id}/autonomy-defaults",
+            get(routes::projects::get_autonomy_defaults)
+                .put(routes::projects::update_autonomy_defaults),
+        )
+        .route(
             "/api/v1/projects/{id}/copilot/messages",
             get(routes::project_copilot::messages).post(routes::project_copilot::send),
         )
@@ -740,6 +745,37 @@ pub fn api_router(state: AppState) -> Router {
                 .put(routes::task_coordination::update_autonomy_limits),
         )
         .route(
+            "/api/v1/tasks/{id}/pr-actions/{action_id}/preview",
+            get(routes::pr_feedback::preview_task_action),
+        )
+        .route(
+            "/api/v1/tasks/{id}/retry-exhaustions",
+            get(routes::task_coordination::get_retry_exhaustions),
+        )
+        .route(
+            "/api/v1/tasks/{id}/retry-exhaustions/{receipt_id}/apply",
+            post(routes::task_coordination::apply_retry_override),
+        )
+        .route(
+            "/api/v1/tasks/{id}/review-context",
+            get(routes::task_coordination::get_review_context)
+                .put(routes::task_coordination::update_review_context),
+        )
+        .route(
+            "/api/v1/tasks/{id}/coordination/usage",
+            get(routes::task_coordination::get_autonomy_usage),
+        )
+        .route(
+            "/api/v1/tasks/{id}/coordination/availability-retry",
+            get(routes::task_coordination::get_coordinator_availability)
+                .post(routes::task_coordination::retry_coordinator_availability),
+        )
+        .route(
+            "/api/v1/tasks/{id}/coordination/requests/{request_id}/saved-effects",
+            get(routes::task_coordination::get_saved_triage_recovery)
+                .post(routes::task_coordination::retry_saved_triage),
+        )
+        .route(
             "/api/v1/tasks/{id}/coordination/authorize",
             post(routes::task_coordination::authorize),
         )
@@ -766,6 +802,10 @@ pub fn api_router(state: AppState) -> Router {
         .route(
             "/api/v1/tasks/{id}/coordination/plans/{artifact_id}/materialize",
             post(routes::task_coordination::materialize_plan),
+        )
+        .route(
+            "/api/v1/tasks/{id}/coordination/plans/{artifact_id}/execute",
+            post(routes::task_coordination::execute_plan),
         )
         .route(
             "/api/v1/tasks/{id}/coordination/quality-requests",
@@ -804,6 +844,11 @@ pub fn api_router(state: AppState) -> Router {
         .route(
             "/api/v1/executions/{id}/hook-logs",
             get(routes::executions::get_hook_logs),
+        )
+        .route(
+            "/api/v1/executions/{id}/availability-retry",
+            get(routes::execution_availability::get_retry)
+                .post(routes::execution_availability::retry),
         )
         .route(
             "/api/v1/executions/{id}/follow-up",

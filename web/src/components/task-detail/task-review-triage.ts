@@ -1,4 +1,6 @@
 import type {
+  HumanDecisionResponse,
+  ReviewFindingResponse,
   TaskCoordinationOverviewResponse,
   TaskCoordinationRequestResponse,
   TaskReviewTriageResponse,
@@ -16,6 +18,16 @@ export type ReviewFindingsAction = {
 
 export type ReviewFindingsDataState = 'loading' | 'error' | 'loaded'
 
+export type ReviewFindingProgressState = 'held' | 'actionable' | 'correction' | 'open'
+
+export type ReviewFindingProgress = {
+  finding: ReviewFindingResponse
+  state: ReviewFindingProgressState
+  statusLabel: string
+  blocking: boolean
+  correctionWorkUnitIds: string[]
+}
+
 export type ReviewFindingsProjection = {
   request: TaskCoordinationRequestResponse
   reportId: string | null
@@ -29,6 +41,13 @@ export type ReviewFindingsProjection = {
   action: ReviewFindingsAction
   blockers: string[]
   escalatedToHuman: boolean
+  reviewFindingsState: ReviewFindingsDataState
+  humanDecisionState: ReviewFindingsDataState
+  pendingHumanDecision: HumanDecisionResponse | null
+  findingProgress: ReviewFindingProgress[]
+  correctionWorkUnits: WorkUnitResponse[]
+  heldFindings: ReviewFindingResponse[]
+  actionableHumanFindings: ReviewFindingResponse[]
 }
 
 type ReviewFindingsProjectionInput = {
@@ -38,6 +57,22 @@ type ReviewFindingsProjectionInput = {
   automationIntentsState?: ReviewFindingsDataState
   workUnits?: WorkUnitResponse[]
   workUnitsState?: ReviewFindingsDataState
+  reviewFindings?: ReviewFindingResponse[]
+  reviewFindingsState?: ReviewFindingsDataState
+  humanDecisions?: HumanDecisionResponse[]
+  humanDecisionsState?: ReviewFindingsDataState
+}
+
+type ReviewFindingContext = {
+  reviewFindingsState: ReviewFindingsDataState
+  humanDecisionState: ReviewFindingsDataState
+  humanFindings: ReviewFindingResponse[]
+  heldFindings: ReviewFindingResponse[]
+  actionableFindings: ReviewFindingResponse[]
+  pendingDecision: HumanDecisionResponse | null
+  correctionWorkUnits: WorkUnitResponse[]
+  findingProgress: ReviewFindingProgress[]
+  hasCorrectionLinks: boolean
 }
 
 export function isReviewFindingsRequest(
@@ -56,11 +91,7 @@ function exactTriage(
   request: TaskCoordinationRequestResponse,
   overview: TaskCoordinationOverviewResponse,
 ): TaskReviewTriageResponse | null {
-  if (
-    request.state !== 'triaged' ||
-    !request.review_report_artifact_id ||
-    !request.execution_id
-  ) {
+  if (request.state !== 'triaged' || !request.review_report_artifact_id || !request.execution_id) {
     return null
   }
 
@@ -84,6 +115,191 @@ function action(
   detail: string,
 ): ReviewFindingsAction {
   return { kind, tone, owner, summary, detail }
+}
+
+function decisionReportIds(decision: HumanDecisionResponse): Set<string> {
+  return new Set(
+    decision.evidence_links
+      .filter((link) => link.kind === 'review_report' || link.kind === 'artifact')
+      .map((link) => link.id),
+  )
+}
+
+function decisionCoversReviewSource(
+  decision: HumanDecisionResponse,
+  request: TaskCoordinationRequestResponse,
+  findings: ReviewFindingResponse[],
+): boolean {
+  if (decision.source_kind === 'coordination_request' && decision.source_id === request.id) {
+    return true
+  }
+  const reportIds = decisionReportIds(decision)
+  if (request.review_report_artifact_id && reportIds.has(request.review_report_artifact_id)) {
+    return true
+  }
+  return findings.some((finding) => reportIds.has(finding.report_artifact_id))
+}
+
+function hasActiveExecution(unit: WorkUnitResponse): boolean {
+  return unit.status === 'open' && unit.readiness.active_execution_ids.length > 0
+}
+
+function correctionOwner(units: WorkUnitResponse[]): string {
+  const unit = units.find((candidate) => candidate.status === 'open') ?? units[0]
+  if (!unit) return 'Forge'
+  if (unit.assigned_actor?.kind === 'human') return 'Assigned implementer'
+  if (hasActiveExecution(unit)) return 'Implementer Agent'
+  return 'Forge dispatcher'
+}
+
+function correctionProgressText(units: WorkUnitResponse[]): string {
+  if (!units.length) return ''
+  const active = units.filter(hasActiveExecution)
+  const open = units.filter((unit) => unit.status === 'open' && !hasActiveExecution(unit))
+  const completed = units.filter((unit) => unit.status === 'completed')
+  const cancelled = units.filter((unit) => unit.status === 'cancelled')
+  const parts = [
+    active.length
+      ? `${active.length} exact correction WorkUnit${active.length === 1 ? ' has' : 's have'} an active Execution.`
+      : '',
+    open.length
+      ? `${open.length} exact correction WorkUnit${open.length === 1 ? ' remains' : 's remain'} open without an active Execution.`
+      : '',
+    completed.length
+      ? `${completed.length} exact correction WorkUnit${completed.length === 1 ? ' is' : 's are'} complete.`
+      : '',
+    cancelled.length
+      ? `${cancelled.length} exact correction WorkUnit${cancelled.length === 1 ? ' was' : 's were'} cancelled.`
+      : '',
+  ].filter(Boolean)
+  return parts.join(' ')
+}
+
+function findingBlockerLabels(context: ReviewFindingContext): string[] {
+  return context.findingProgress
+    .filter(
+      ({ finding, state }) =>
+        finding.open &&
+        (finding.severity === 'P0' ||
+          finding.severity === 'P1' ||
+          state === 'held' ||
+          state === 'actionable'),
+    )
+    .map(({ finding, state }) => {
+      const status =
+        state === 'held'
+          ? 'held open by a recorded Human decision'
+          : state === 'actionable'
+            ? 'no applicable Human decision'
+            : state === 'correction'
+              ? 'correction work is recorded'
+              : 'remains open'
+      const impact =
+        finding.severity === 'P0' || finding.severity === 'P1'
+          ? 'still blocks review coverage and dependent work'
+          : 'remains open'
+      return `${finding.severity} finding ${finding.id} is open (${status}) and ${impact}.`
+    })
+}
+
+function projectReviewFindingContext({
+  request,
+  workUnits,
+  reviewFindings,
+  reviewFindingsState,
+  humanDecisions,
+  humanDecisionsState,
+  retainedHoldIds,
+}: {
+  request: TaskCoordinationRequestResponse
+  workUnits: WorkUnitResponse[]
+  reviewFindings: ReviewFindingResponse[]
+  reviewFindingsState: ReviewFindingsDataState
+  humanDecisions: HumanDecisionResponse[]
+  humanDecisionsState: ReviewFindingsDataState
+  retainedHoldIds: string[]
+}): ReviewFindingContext {
+  const humanFindings = reviewFindings.filter(
+    (finding) => finding.open && finding.disposition === 'human',
+  )
+  const pendingDecision =
+    humanDecisions.find(
+      (decision) =>
+        decision.state === 'open' && decisionCoversReviewSource(decision, request, humanFindings),
+    ) ?? null
+  // Only the server can decide whether a prior answer still applies to the
+  // current authority and policy. Old Human answers remain historical evidence.
+  const heldIds = new Set(retainedHoldIds)
+  const heldFindings = humanFindings.filter((finding) => heldIds.has(finding.id))
+  const actionableFindings = humanFindings.filter((finding) => !heldIds.has(finding.id))
+
+  const correctionIds = new Set(
+    reviewFindings.flatMap((finding) => finding.correction_work_unit_ids),
+  )
+  const correctionWorkUnits = workUnits.filter(
+    (unit) =>
+      correctionIds.has(unit.id) &&
+      unit.provenance?.kind === 'artifact' &&
+      unit.provenance.id === request.review_report_artifact_id,
+  )
+  const correctionUnitById = new Map(correctionWorkUnits.map((unit) => [unit.id, unit]))
+  const findingProgress = reviewFindings
+    .filter((finding) => finding.open)
+    .map((finding): ReviewFindingProgress => {
+      const units = finding.correction_work_unit_ids
+        .map((id) => correctionUnitById.get(id))
+        .filter((unit): unit is WorkUnitResponse => Boolean(unit))
+      const blocking = finding.severity === 'P0' || finding.severity === 'P1'
+      if (units.length) {
+        const active = units.some(hasActiveExecution)
+        const completed = units.every((unit) => unit.status === 'completed')
+        const cancelled = units.some((unit) => unit.status === 'cancelled')
+        return {
+          finding,
+          state: 'correction',
+          statusLabel: cancelled
+            ? 'Open · correction WorkUnit was cancelled'
+            : active
+              ? 'Open · correction WorkUnit has an active Execution'
+              : completed
+                ? 'Open · correction WorkUnit is complete'
+                : 'Open · correction WorkUnit is recorded',
+          blocking,
+          correctionWorkUnitIds: units.map((unit) => unit.id),
+        }
+      }
+      if (finding.disposition === 'human') {
+        const held = heldIds.has(finding.id)
+        return {
+          finding,
+          state: held ? 'held' : 'actionable',
+          statusLabel: held
+            ? 'Open · held by a recorded Human decision'
+            : 'Open · awaiting a decision for this review',
+          blocking,
+          correctionWorkUnitIds: [],
+        }
+      }
+      return {
+        finding,
+        state: 'open',
+        statusLabel: 'Open',
+        blocking,
+        correctionWorkUnitIds: [],
+      }
+    })
+
+  return {
+    reviewFindingsState,
+    humanDecisionState: humanDecisionsState,
+    humanFindings,
+    heldFindings,
+    actionableFindings,
+    pendingDecision,
+    correctionWorkUnits,
+    findingProgress,
+    hasCorrectionLinks: correctionIds.size > 0,
+  }
 }
 
 function unavailableContinuationData(
@@ -129,6 +345,7 @@ function projectReviewFindingsAction(
   automationIntentsState: ReviewFindingsDataState,
   workUnits: WorkUnitResponse[],
   workUnitsState: ReviewFindingsDataState,
+  findingContext: ReviewFindingContext | null,
 ): { action: ReviewFindingsAction; blockers: string[]; escalatedToHuman: boolean } {
   if (overview.lifecycle.state === 'done') {
     return {
@@ -278,6 +495,26 @@ function projectReviewFindingsAction(
     }
   }
 
+  if (
+    request.state === 'failed' &&
+    (request.failure_code === 'coordination.rework_budget_exhausted' ||
+      (request.failure_code === 'coordination.plan_invalid' &&
+        request.failure_message ===
+          'conflict: range correction and recheck round budget is exhausted'))
+  ) {
+    return {
+      action: action(
+        'blocked',
+        'blocked',
+        'You',
+        'Se ha agotado el presupuesto de corrección.',
+        'Revisa las rondas de corrección y aplica después la decisión ya guardada del coordinador desde el control de recuperación. No hace falta otra llamada al modelo.',
+      ),
+      blockers: ['El resultado del coordinador está guardado y pendiente de aplicación.'],
+      escalatedToHuman: false,
+    }
+  }
+
   if (request.state === 'failed') {
     return {
       action: action(
@@ -337,16 +574,210 @@ function projectReviewFindingsAction(
   }
 
   if (triage.disposition === 'human') {
+    if (!findingContext) {
+      return {
+        action: action(
+          'blocked',
+          'blocked',
+          'You',
+          'The coordinator requested a human decision.',
+          'No correction or fresh review WorkUnit is created by this disposition. Review the exact report and recorded rationale before deciding how to continue.',
+        ),
+        blockers: ['The coordinator disposition requires a human decision.'],
+        escalatedToHuman: true,
+      }
+    }
+
+    if (overview.project_plan_batch_scope?.batch_state === 'paused') {
+      return {
+        action: action(
+          'blocked',
+          'blocked',
+          'You',
+          'The Project batch is paused after review findings were triaged.',
+          'The exact disposition and any correction WorkUnits are recorded. Resume this Project batch before more correction or review work can continue.',
+        ),
+        blockers: ['The Project batch is paused.', ...findingBlockerLabels(findingContext)],
+        escalatedToHuman: false,
+      }
+    }
+
+    if (overview.dispatch.state === 'paused') {
+      return {
+        action: action(
+          'resume',
+          'blocked',
+          'You',
+          'The Task is paused after review findings were triaged.',
+          'The disposition and any exact correction WorkUnits are recorded. Running Executions may finish, but new work waits until the Task is resumed.',
+        ),
+        blockers: ['The Task dispatch is paused.', ...findingBlockerLabels(findingContext)],
+        escalatedToHuman: false,
+      }
+    }
+
+    if (findingContext.reviewFindingsState === 'loading') {
+      return {
+        action: action(
+          'wait',
+          'wait',
+          'Forge',
+          'Loading the exact review findings.',
+          'Forge will not claim that findings are held, actionable, corrected, or missing until the current review ledger is loaded.',
+        ),
+        blockers: [],
+        escalatedToHuman: false,
+      }
+    }
+
+    if (findingContext.reviewFindingsState === 'error') {
+      return {
+        action: action(
+          'blocked',
+          'blocked',
+          'You',
+          'Exact review findings could not be loaded.',
+          'Retry the review-findings query. The recorded Human disposition is not evidence that a correction WorkUnit, hold, or Human question is missing.',
+        ),
+        blockers: ['The exact review-findings ledger could not be loaded.'],
+        escalatedToHuman: false,
+      }
+    }
+
+    if (findingContext.humanDecisionState === 'loading') {
+      return {
+        action: action(
+          'wait',
+          'wait',
+          'Forge',
+          'Loading the exact Human decision records.',
+          'Forge will not call Human-routed findings held or pending until the canonical decision records are loaded.',
+        ),
+        blockers: [],
+        escalatedToHuman: false,
+      }
+    }
+
+    if (findingContext.humanDecisionState === 'error') {
+      return {
+        action: action(
+          'blocked',
+          'blocked',
+          'You',
+          'Exact Human decision records could not be loaded.',
+          'Retry the decisions query. Loading failure is not proof that a question is pending, answered, or held.',
+        ),
+        blockers: ['The exact Human decision records could not be loaded.'],
+        escalatedToHuman: false,
+      }
+    }
+
+    if (findingContext.hasCorrectionLinks && workUnitsState !== 'loaded') {
+      const unavailable = unavailableContinuationData(
+        workUnitsState,
+        'the exact correction WorkUnits',
+      )
+      if (unavailable) {
+        return {
+          ...unavailable,
+          blockers: [...unavailable.blockers, ...findingBlockerLabels(findingContext)],
+        }
+      }
+    }
+
+    const blockers = findingBlockerLabels(findingContext)
+    const correctionProgress = correctionProgressText(findingContext.correctionWorkUnits)
+    const activeCorrection = findingContext.correctionWorkUnits.some(hasActiveExecution)
+    const openCorrection = findingContext.correctionWorkUnits.some((unit) => unit.status === 'open')
+    const completedCorrection =
+      findingContext.correctionWorkUnits.length > 0 &&
+      findingContext.correctionWorkUnits.every((unit) => unit.status === 'completed')
+    const pending = findingContext.pendingDecision
+
+    if (pending) {
+      return {
+        action: action(
+          activeCorrection ? 'wait' : 'blocked',
+          activeCorrection ? 'wait' : 'blocked',
+          activeCorrection ? 'Team and You' : 'You',
+          activeCorrection
+            ? 'Local correction work is running; a Human decision is also open.'
+            : 'The coordinator requested a Human decision.',
+          `Human decision ${pending.id} is open: ${pending.question} ${correctionProgress} ${findingContext.heldFindings.length ? `${findingContext.heldFindings.length} Human-routed finding${findingContext.heldFindings.length === 1 ? ' is' : 's are'} held open by a recorded decision.` : ''} The open question does not create, pass, or replace correction, review, or Gate evidence.`.trim(),
+        ),
+        blockers: [`Human decision ${pending.id} is open for this review source.`, ...blockers],
+        escalatedToHuman: true,
+      }
+    }
+
+    if (findingContext.actionableFindings.length) {
+      return {
+        action: action(
+          activeCorrection ? 'wait' : 'blocked',
+          activeCorrection ? 'wait' : 'blocked',
+          activeCorrection ? 'Team and You' : 'You',
+          activeCorrection
+            ? 'Local correction work is running; Human-routed findings still need a decision.'
+            : 'Human-routed review findings need a decision.',
+          `${findingContext.actionableFindings.length} open Human-routed finding${findingContext.actionableFindings.length === 1 ? ' has' : 's have'} no applicable Human decision at the current authority. ${correctionProgress} ${findingContext.heldFindings.length ? `${findingContext.heldFindings.length} other Human-routed finding${findingContext.heldFindings.length === 1 ? ' is' : 's are'} held open.` : ''} A missing decision is not treated as a hold, and no correction or review result is inferred from it.`.trim(),
+        ),
+        blockers: [
+          ...blockers,
+          ...findingContext.actionableFindings.map(
+            (finding) =>
+              `${finding.severity} finding ${finding.id} has no applicable Human decision.`,
+          ),
+        ],
+        escalatedToHuman: true,
+      }
+    }
+
+    if (findingContext.heldFindings.length) {
+      return {
+        action: action(
+          'wait',
+          'wait',
+          correctionOwner(findingContext.correctionWorkUnits),
+          activeCorrection
+            ? 'Local correction work is running while held findings remain open.'
+            : openCorrection
+              ? 'Correction work is recorded while held findings remain open.'
+              : completedCorrection
+                ? 'Correction work is complete; held findings remain open.'
+                : 'Human-routed findings are held open.',
+          `${findingContext.heldFindings.length} open Human-routed finding${findingContext.heldFindings.length === 1 ? ' is' : 's are'} held by answered keep_open decision${findingContext.heldFindings.length === 1 ? '' : 's'} at the current authorization. No Human question is pending now. ${correctionProgress} Held findings are not resolved; open P0/P1 findings still block review coverage and dependent work.`.trim(),
+        ),
+        blockers,
+        escalatedToHuman: false,
+      }
+    }
+
+    if (findingContext.correctionWorkUnits.length) {
+      return {
+        action: action(
+          'wait',
+          'wait',
+          correctionOwner(findingContext.correctionWorkUnits),
+          activeCorrection
+            ? 'Local correction work is running for the exact ReviewReport.'
+            : 'Exact correction work is recorded for the current ReviewReport.',
+          `${correctionProgress} The recorded Human disposition is historical for the current review ledger; no open Human-routed finding or pending question is visible. Completion is not a review PASS or Gate result.`,
+        ),
+        blockers,
+        escalatedToHuman: false,
+      }
+    }
+
     return {
       action: action(
-        'blocked',
-        'blocked',
-        'You',
-        'The coordinator requested a human decision.',
-        'No correction or fresh review WorkUnit is created by this disposition. Review the exact report and recorded rationale before deciding how to continue.',
+        'manual',
+        'info',
+        'Forge',
+        'The recorded Human triage has no open Human-routed finding.',
+        'No current Human question is inferred from the historical disposition. Open P1 warnings, correction work, and the current review and Gate projections still govern the Task.',
       ),
-      blockers: ['The coordinator disposition requires a human decision.'],
-      escalatedToHuman: true,
+      blockers,
+      escalatedToHuman: false,
     }
   }
 
@@ -560,10 +991,10 @@ function projectReviewFindingsAction(
   if (unavailableWorkUnits) return unavailableWorkUnits
 
   const correctionWorkUnit = reworkIntent.correction_work_unit_id
-    ? workUnits.find((unit) => unit.id === reworkIntent.correction_work_unit_id) ?? null
+    ? (workUnits.find((unit) => unit.id === reworkIntent.correction_work_unit_id) ?? null)
     : null
   const reviewWorkUnit = reworkIntent.review_work_unit_id
-    ? workUnits.find((unit) => unit.id === reworkIntent.review_work_unit_id) ?? null
+    ? (workUnits.find((unit) => unit.id === reworkIntent.review_work_unit_id) ?? null)
     : null
   if (!correctionWorkUnit || !reviewWorkUnit) {
     return {
@@ -574,7 +1005,9 @@ function projectReviewFindingsAction(
         'The correction receipt is complete, but its WorkUnits are missing from the current Task view.',
         'Refresh Work and inspect the exact correction and review WorkUnits recorded by the receipt.',
       ),
-      blockers: ['The correction receipt references WorkUnits missing from the current Task projection.'],
+      blockers: [
+        'The correction receipt references WorkUnits missing from the current Task projection.',
+      ],
       escalatedToHuman: false,
     }
   }
@@ -651,11 +1084,29 @@ export function deriveReviewFindingsProjection({
   automationIntentsState = 'loaded',
   workUnits = [],
   workUnitsState = 'loaded',
+  reviewFindings,
+  reviewFindingsState = 'loaded',
+  humanDecisions = [],
+  humanDecisionsState = 'loaded',
 }: ReviewFindingsProjectionInput): ReviewFindingsProjection | null {
   if (!request) return null
   if (request.kind !== 'review_findings') return null
 
   const triage = exactTriage(request, overview)
+  const findingContext =
+    reviewFindings === undefined || !triage?.reviewed_repo_id
+      ? null
+      : projectReviewFindingContext({
+          request,
+          workUnits,
+          reviewFindings: reviewFindings.filter(
+            (finding) => finding.repo_id === triage.reviewed_repo_id,
+          ),
+          reviewFindingsState,
+          humanDecisions,
+          humanDecisionsState,
+          retainedHoldIds: triage?.retained_hold_finding_ids ?? [],
+        })
   const projected = projectReviewFindingsAction(
     overview,
     request,
@@ -664,6 +1115,7 @@ export function deriveReviewFindingsProjection({
     automationIntentsState,
     workUnits,
     workUnitsState,
+    findingContext,
   )
 
   return {
@@ -675,27 +1127,35 @@ export function deriveReviewFindingsProjection({
     triage,
     reworkIntent:
       triage?.disposition === 'correct'
-        ? automationIntents.find(
+        ? (automationIntents.find(
             (intent) => intent.review_report_artifact_id === triage.review_report_artifact_id,
-          ) ?? null
+          ) ?? null)
         : null,
     reviewWorkUnit:
       triage?.disposition === 'recheck' && triage.review_work_unit_id
-        ? workUnits.find((unit) => unit.id === triage.review_work_unit_id) ?? null
+        ? (workUnits.find((unit) => unit.id === triage.review_work_unit_id) ?? null)
         : null,
     correctionWorkUnit:
       triage?.disposition === 'correct'
         ? (() => {
             const intent = automationIntents.find(
-              (candidate) => candidate.review_report_artifact_id === triage.review_report_artifact_id,
+              (candidate) =>
+                candidate.review_report_artifact_id === triage.review_report_artifact_id,
             )
             return intent?.correction_work_unit_id
-              ? workUnits.find((unit) => unit.id === intent.correction_work_unit_id) ?? null
+              ? (workUnits.find((unit) => unit.id === intent.correction_work_unit_id) ?? null)
               : null
           })()
         : null,
     action: projected.action,
     blockers: projected.blockers,
     escalatedToHuman: projected.escalatedToHuman,
+    reviewFindingsState,
+    humanDecisionState: humanDecisionsState,
+    pendingHumanDecision: findingContext?.pendingDecision ?? null,
+    findingProgress: findingContext?.findingProgress ?? [],
+    correctionWorkUnits: findingContext?.correctionWorkUnits ?? [],
+    heldFindings: findingContext?.heldFindings ?? [],
+    actionableHumanFindings: findingContext?.actionableFindings ?? [],
   }
 }

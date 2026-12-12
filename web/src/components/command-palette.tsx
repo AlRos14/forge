@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 import { Command } from 'cmdk'
 import { MagnifyingGlass } from '@phosphor-icons/react'
@@ -42,10 +42,12 @@ export function CommandPalette({ projectId }: { projectId: string }) {
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
   const [createOpen, setCreateOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const deferredSearch = useDeferredValue(search.trim())
   const [recentTasks, setRecentTasks] = useState<RecentTask[]>(() => readRecentTasks())
   const theme = useLayoutStore((s) => s.theme)
   const setTheme = useLayoutStore((s) => s.setTheme)
-  const tasks = useTasksQuery(projectId, {})
+  const tasks = useTasksQuery(projectId, { q: deferredSearch || undefined, limit: 50 })
   const taskItems = useMemo(() => tasks.data?.pages.flatMap((p) => p.items) ?? [], [tasks.data])
 
   useEffect(() => {
@@ -91,11 +93,22 @@ export function CommandPalette({ projectId }: { projectId: string }) {
         />
         <div className="fixed left-1/2 top-20 z-50 w-full max-w-xl -translate-x-1/2 rounded-md border bg-card p-2 shadow-lg">
           <Command.Input
+            value={search}
+            onValueChange={setSearch}
             className="w-full rounded-md border px-3 py-2 text-sm outline-none"
             placeholder="Type a command or search task..."
           />
           <Command.List className="mt-2 max-h-80 overflow-auto">
-            <Command.Empty className="p-2 text-sm text-muted-foreground">No results</Command.Empty>
+            {tasks.isLoading || search.trim() !== deferredSearch ? (
+              <p role="status" className="p-2 text-sm text-muted-foreground">Searching Tasks…</p>
+            ) : tasks.isError ? (
+              <div role="alert" className="p-2 text-sm text-destructive">
+                Task search could not be loaded.{' '}
+                <button type="button" onClick={() => void tasks.refetch()}>Retry search</button>
+              </div>
+            ) : (
+              <Command.Empty className="p-2 text-sm text-muted-foreground">No results</Command.Empty>
+            )}
             {recentTasks.length > 0 ? (
               <>
                 <Command.Group heading="Recent tasks">
@@ -174,15 +187,25 @@ export function CommandPalette({ projectId }: { projectId: string }) {
             </Command.Group>
             <Command.Separator className="my-2 h-px bg-border" />
             <Command.Group heading="Tasks">
-              {taskItems.slice(0, 50).map((task) => (
+              {taskItems.map((task) => (
                 <Command.Item
                   key={task.id}
+                  value={`${search} ${task.title} ${task.id}`}
                   className="cursor-pointer rounded p-2 text-sm aria-selected:bg-muted"
                   onSelect={() => navigateToTask(task)}
                 >
                   {task.title}
                 </Command.Item>
               ))}
+              {tasks.hasNextPage ? (
+                <Command.Item
+                  value={`${search} load more tasks`}
+                  disabled={tasks.isFetchingNextPage}
+                  onSelect={() => void tasks.fetchNextPage()}
+                >
+                  {tasks.isFetchingNextPage ? 'Loading…' : 'Load more matching Tasks'}
+                </Command.Item>
+              ) : null}
             </Command.Group>
           </Command.List>
         </div>

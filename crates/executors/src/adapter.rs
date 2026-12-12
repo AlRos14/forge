@@ -595,12 +595,32 @@ impl FallbackExecutor {
         }
     }
 
-    fn note_exhausted(&self, account_key: &str, retry_after: Option<std::time::Duration>) {
-        let cooldown = retry_after.unwrap_or(DEFAULT_ACCOUNT_COOLDOWN);
+    fn note_exhausted(
+        &self,
+        account_key: &str,
+        retry_after: Option<std::time::Duration>,
+    ) -> std::time::Duration {
+        // A fresh quota rejection cannot authorize an immediate hot retry.
+        // Missing/zero reset hints share the existing bounded default across
+        // every adapter; positive provider deadlines remain unchanged.
+        let cooldown = retry_after
+            .filter(|delay| !delay.is_zero())
+            .unwrap_or(DEFAULT_ACCOUNT_COOLDOWN);
         self.cooldowns
             .lock()
             .expect("cooldown lock poisoned")
             .insert(account_key.to_owned(), std::time::Instant::now() + cooldown);
+        cooldown
+    }
+
+    /// A successful explicit probe observed that the account can accept work
+    /// again, so this exact account's advisory cache entry is stale. Other
+    /// accounts keep their own cooldowns.
+    fn clear_available(&self, account_key: &str) {
+        self.cooldowns
+            .lock()
+            .expect("cooldown lock poisoned")
+            .remove(account_key);
     }
 
     fn cancellation_state(&self, execution_id: &str) -> Arc<CancellationState> {
@@ -698,6 +718,8 @@ impl TaskExecutor for FallbackExecutor {
         let candidates = self.route(&ctx, !is_resume)?;
         let cancelled = Arc::clone(&cancellation.cancelled);
         let single_candidate = candidates.len() == 1;
+        let availability_probe = ctx.availability_probe;
+        let mut rejected_probe_accounts = std::collections::HashSet::new();
 
         let mut writer = crate::LogWriter::new(
             std::path::Path::new(&ctx.logs_path),
@@ -735,24 +757,36 @@ impl TaskExecutor for FallbackExecutor {
                 }
 
                 if let Some(remaining) = self.cooldown_remaining(&candidate.account_key) {
-                    attempts.push(crate::config::RouteAttempt {
-                        candidate_key: candidate.candidate_key.clone(),
-                        outcome: crate::config::RouteAttemptOutcome::SkippedCooldown,
-                    });
-                    earliest_retry = Some(earliest_retry.map_or(remaining, |e| e.min(remaining)));
-                    skip_reasons.push(format!(
-                        "{} (cooldown {}s)",
-                        candidate.candidate_key,
-                        remaining.as_secs()
-                    ));
+                    if !availability_probe
+                        || rejected_probe_accounts.contains(&candidate.account_key)
+                    {
+                        attempts.push(crate::config::RouteAttempt {
+                            candidate_key: candidate.candidate_key.clone(),
+                            outcome: crate::config::RouteAttemptOutcome::SkippedCooldown,
+                        });
+                        earliest_retry =
+                            Some(earliest_retry.map_or(remaining, |e| e.min(remaining)));
+                        skip_reasons.push(format!(
+                            "{} (cooldown {}s)",
+                            candidate.candidate_key,
+                            remaining.as_secs()
+                        ));
+                        Self::log_hop(
+                            &mut writer,
+                            "candidate_skipped_cooldown",
+                            candidate,
+                            serde_json::json!({"cooldown_remaining_seconds": remaining.as_secs()}),
+                        )
+                        .await;
+                        continue;
+                    }
                     Self::log_hop(
                         &mut writer,
-                        "candidate_skipped_cooldown",
+                        "candidate_probe_bypassed_cooldown",
                         candidate,
                         serde_json::json!({"cooldown_remaining_seconds": remaining.as_secs()}),
                     )
                     .await;
-                    continue;
                 }
 
                 let Some(adapter) = self.registry.get(&candidate.kind) else {
@@ -852,6 +886,10 @@ impl TaskExecutor for FallbackExecutor {
                             result.status = crate::ExecutionOutcome::Cancelled;
                         } else if result.status == crate::ExecutionOutcome::Failed {
                             result.failure_class = Some(crate::ExecutionFailureClass::TaskFailed);
+                        } else if availability_probe {
+                            // The real attempt succeeded, so only this exact
+                            // account's stale advisory cooldown is cleared.
+                            self.clear_available(&candidate.account_key);
                         }
                         result.usage = aggregated_usage.take();
                         result.resolved_candidate = Some(crate::ResolvedExecutorCandidate {
@@ -867,11 +905,15 @@ impl TaskExecutor for FallbackExecutor {
                     Err(error) if error.is_availability() => {
                         let (outcome, retry_after, reason) = match &error {
                             ExecutorError::UsageExhausted { retry_after, usage } => {
-                                self.note_exhausted(&candidate.account_key, *retry_after);
+                                let retry_after =
+                                    self.note_exhausted(&candidate.account_key, *retry_after);
+                                if availability_probe {
+                                    rejected_probe_accounts.insert(candidate.account_key.clone());
+                                }
                                 absorb(&mut aggregated_usage, usage);
                                 (
                                     crate::config::RouteAttemptOutcome::UsageExhausted,
-                                    retry_after.unwrap_or(DEFAULT_ACCOUNT_COOLDOWN),
+                                    retry_after,
                                     "usage exhausted".to_owned(),
                                 )
                             }
@@ -1162,6 +1204,7 @@ mod tests {
                 logs_path: "logs.jsonl".to_owned(),
                 heartbeat_interval_seconds: 1,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await
@@ -1465,6 +1508,7 @@ mod tests {
                 .into_owned(),
             heartbeat_interval_seconds: 1,
             max_turns: None,
+            availability_probe: false,
             log_sender: None,
         }
     }
@@ -1477,6 +1521,19 @@ mod tests {
         let mut registry = HarnessAdapterRegistry::new();
         registry.register(Box::new(adapter));
         (FallbackExecutor::new(Arc::new(registry)), calls)
+    }
+
+    fn single_candidate_ctx(
+        execution_id: &str,
+        logs_dir: &std::path::Path,
+        profile: &str,
+    ) -> ExecutionContext {
+        let mut ctx = routed_ctx(execution_id, logs_dir);
+        ctx.agent_config = serde_json::json!({
+            "executor_type": "smith",
+            "config": {"profile": profile, "model": "model-a"}
+        });
+        ctx
     }
 
     #[tokio::test]
@@ -1574,6 +1631,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_quota_retry_hint_uses_bounded_default_without_respawning() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) = fallback_executor(&[(
+            "model-a",
+            ScriptedBehavior::Exhausted {
+                retry_after_ms: 0,
+                usage_output_tokens: 0,
+            },
+        )]);
+        let first = executor
+            .execute(routed_ctx("exec-zero-1", dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.failure_class,
+            Some(crate::ExecutionFailureClass::ExecutorUnavailable)
+        );
+        assert!(first.retry_after.unwrap() > std::time::Duration::from_secs(60));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let second = executor
+            .execute(routed_ctx("exec-zero-2", dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert!(second.route_attempts.iter().all(|attempt| {
+            attempt.outcome == crate::config::RouteAttemptOutcome::SkippedCooldown
+        }));
+    }
+
+    #[tokio::test]
     async fn same_agent_candidates_share_account_cooldown() {
         let dir = tempfile::tempdir().unwrap();
         let (executor, calls) = fallback_executor(&[
@@ -1628,6 +1715,206 @@ mod tests {
                 crate::config::RouteAttemptOutcome::SkippedCooldown
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn ordinary_execution_respects_cached_account_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) = fallback_executor(&[(
+            "model-a",
+            ScriptedBehavior::Complete {
+                usage_output_tokens: 1,
+            },
+        )]);
+        executor.note_exhausted("smith:acct-1", Some(std::time::Duration::from_secs(60)));
+
+        let result = executor
+            .execute(single_candidate_ctx(
+                "ordinary-cooled",
+                dir.path(),
+                "acct-1",
+            ))
+            .await
+            .expect("terminal result");
+
+        assert_eq!(
+            result.failure_class,
+            Some(crate::ExecutionFailureClass::ExecutorUnavailable)
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(result
+            .route_attempts
+            .iter()
+            .all(|attempt| attempt.outcome == crate::config::RouteAttemptOutcome::SkippedCooldown));
+    }
+
+    #[tokio::test]
+    async fn explicit_start_probe_reaches_adapter_despite_cached_account_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) = fallback_executor(&[(
+            "model-a",
+            ScriptedBehavior::Complete {
+                usage_output_tokens: 1,
+            },
+        )]);
+        executor.note_exhausted("smith:acct-1", Some(std::time::Duration::from_secs(60)));
+        let mut ctx = single_candidate_ctx("probe-cooled", dir.path(), "acct-1");
+        ctx.availability_probe = true;
+        ctx.invocation = crate::HarnessInvocation::Start;
+
+        let result = executor.execute(ctx).await.expect("probe completes");
+
+        assert_eq!(result.status, ExecutionOutcome::Completed);
+        assert_eq!(*calls.lock().unwrap(), vec!["model-a"]);
+        assert!(executor.cooldown_remaining("smith:acct-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_does_not_bypass_missing_harness_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) =
+            fallback_executor(&[("model-a", ScriptedBehavior::UnavailableAtDetect)]);
+        executor.note_exhausted("smith:acct-1", Some(std::time::Duration::from_secs(60)));
+        let mut probe = single_candidate_ctx("probe-missing-harness", dir.path(), "acct-1");
+        probe.availability_probe = true;
+
+        let result = executor.execute(probe).await.expect("terminal result");
+
+        assert_eq!(
+            result.failure_class,
+            Some(crate::ExecutionFailureClass::ExecutorUnavailable)
+        );
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(
+            result.route_attempts[0].outcome,
+            crate::config::RouteAttemptOutcome::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_rejection_of_probe_renews_cooldown_and_skips_next_ordinary_execution() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) = fallback_executor(&[(
+            "model-a",
+            ScriptedBehavior::Exhausted {
+                retry_after_ms: 30_000,
+                usage_output_tokens: 0,
+            },
+        )]);
+        executor.note_exhausted("smith:acct-1", Some(std::time::Duration::from_secs(60)));
+        let mut probe = single_candidate_ctx("probe-exhausted", dir.path(), "acct-1");
+        probe.availability_probe = true;
+
+        let result = executor.execute(probe).await.expect("terminal result");
+
+        assert_eq!(
+            result.failure_class,
+            Some(crate::ExecutionFailureClass::ExecutorUnavailable)
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["model-a"]);
+        let renewed = executor
+            .cooldown_remaining("smith:acct-1")
+            .expect("quota rejection renews the account cooldown");
+        assert!(renewed <= std::time::Duration::from_secs(30));
+
+        let ordinary = executor
+            .execute(single_candidate_ctx(
+                "ordinary-after-probe",
+                dir.path(),
+                "acct-1",
+            ))
+            .await
+            .expect("terminal result");
+        assert_eq!(
+            ordinary.failure_class,
+            Some(crate::ExecutionFailureClass::ExecutorUnavailable)
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "ordinary execution stays skipped after the failed probe"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_probe_does_not_retry_other_models_in_the_same_exhausted_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) = fallback_executor(&[
+            (
+                "model-a",
+                ScriptedBehavior::Exhausted {
+                    retry_after_ms: 60_000,
+                    usage_output_tokens: 0,
+                },
+            ),
+            (
+                "model-b",
+                ScriptedBehavior::Complete {
+                    usage_output_tokens: 1,
+                },
+            ),
+        ]);
+        let mut probe = routed_ctx("one-account-probe", dir.path());
+        probe.availability_probe = true;
+        let result = executor.execute(probe).await.unwrap();
+        assert_eq!(
+            result.failure_class,
+            Some(crate::ExecutionFailureClass::ExecutorUnavailable)
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["model-a"]);
+        assert!(result
+            .route_attempts
+            .iter()
+            .any(|attempt| attempt.outcome == crate::config::RouteAttemptOutcome::SkippedCooldown));
+    }
+
+    #[tokio::test]
+    async fn successful_probe_clears_only_its_exact_account_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) = fallback_executor(&[(
+            "model-a",
+            ScriptedBehavior::Complete {
+                usage_output_tokens: 1,
+            },
+        )]);
+        executor.note_exhausted("smith:acct-1", Some(std::time::Duration::from_secs(60)));
+        executor.note_exhausted("smith:acct-2", Some(std::time::Duration::from_secs(60)));
+        let mut probe = single_candidate_ctx("probe-acct-1", dir.path(), "acct-1");
+        probe.availability_probe = true;
+
+        let result = executor.execute(probe).await.expect("probe completes");
+
+        assert_eq!(result.status, ExecutionOutcome::Completed);
+        assert_eq!(*calls.lock().unwrap(), vec!["model-a"]);
+        assert!(executor.cooldown_remaining("smith:acct-1").is_none());
+        assert!(executor.cooldown_remaining("smith:acct-2").is_some());
+    }
+
+    #[tokio::test]
+    async fn probe_cognitive_failure_does_not_advance_fallback_or_clear_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let (executor, calls) = fallback_executor(&[
+            ("model-a", ScriptedBehavior::FailTask),
+            (
+                "model-b",
+                ScriptedBehavior::Complete {
+                    usage_output_tokens: 2,
+                },
+            ),
+        ]);
+        executor.note_exhausted("smith:acct-1", Some(std::time::Duration::from_secs(60)));
+        let mut probe = routed_ctx("probe-task-failed", dir.path());
+        probe.availability_probe = true;
+
+        let result = executor.execute(probe).await.expect("terminal result");
+
+        assert_eq!(result.status, ExecutionOutcome::Failed);
+        assert_eq!(
+            result.failure_class,
+            Some(crate::ExecutionFailureClass::TaskFailed)
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["model-a"]);
+        assert!(executor.cooldown_remaining("smith:acct-1").is_some());
     }
 
     #[tokio::test]

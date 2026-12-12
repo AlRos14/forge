@@ -959,6 +959,28 @@ async fn schema_names(pool: &sqlx::SqlitePool) -> std::collections::BTreeSet<(St
     .collect()
 }
 
+fn assert_schema_preserved(
+    before: &std::collections::BTreeSet<(String, String)>,
+    after: &std::collections::BTreeSet<(String, String)>,
+) {
+    // These upgrades run through the current migration set. V192 deliberately
+    // replaces the historical all-state unique index with its active-source
+    // index so the bounded retry ledger can retain the original failed row.
+    let retired = (
+        "index".to_owned(),
+        "idx_task_coordination_exact_review_source".to_owned(),
+    );
+    let replacement = (
+        "index".to_owned(),
+        "idx_task_coordination_exact_review_source_active".to_owned(),
+    );
+    let lost = before.difference(after).collect::<Vec<_>>();
+    assert!(
+        lost.iter().all(|object| **object == retired) && after.contains(&replacement),
+        "only the V192 index replacement is permitted; lost objects: {lost:?}"
+    );
+}
+
 #[tokio::test]
 async fn v171_migration_preserves_legacy_validation_runs_as_legacy_command() {
     let (pool, db, _migrations) = legacy_baseline_db(170).await;
@@ -1013,11 +1035,7 @@ async fn v171_migration_preserves_legacy_validation_runs_as_legacy_command() {
     run_migrations(&pool).await.expect("idempotent upgrade");
 
     let after = schema_names(&pool).await;
-    assert!(
-        before.is_subset(&after),
-        "no schema object is lost: {:?}",
-        before.difference(&after).collect::<Vec<_>>()
-    );
+    assert_schema_preserved(&before, &after);
     let run = ValidationRunRepo::get_validation_run(&db, &run_id)
         .await
         .expect("run query")
@@ -1106,11 +1124,7 @@ async fn v172_migration_preserves_coordination_history_dependents_and_guards() {
 
     // Every previous trigger/index/view/table name survives the single rebuild.
     let after = schema_names(&pool).await;
-    assert!(
-        before.is_subset(&after),
-        "no schema object is lost: {:?}",
-        before.difference(&after).collect::<Vec<_>>()
-    );
+    assert_schema_preserved(&before, &after);
     let after_rows: Vec<(String, String, i64, String, String)> = sqlx::query_as(
         "SELECT id, task_id, version, state, kind FROM task_coordination_request ORDER BY id",
     )
@@ -2033,7 +2047,7 @@ async fn v174_migration_adds_phase_one_storage_additively() {
     let before = schema_names(&pool).await;
     run_migrations(&pool).await.expect("V171-V174 upgrade");
     let after = schema_names(&pool).await;
-    assert!(before.is_subset(&after));
+    assert_schema_preserved(&before, &after);
     for table in [
         "validation_check_definition",
         "validation_check_request",

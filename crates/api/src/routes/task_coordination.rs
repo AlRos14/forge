@@ -60,6 +60,51 @@ pub async fn get_autonomy_limits(
     ))
 }
 
+pub async fn get_autonomy_usage(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<api_types::TaskAutonomyUsage>> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(
+        services::task_autonomy::TaskAutonomyService::new(
+            state.db.clone(),
+            state.event_bus.clone(),
+        )
+        .usage(&task_id, &user.user_id)
+        .await?,
+    ))
+}
+
+pub async fn get_saved_triage_recovery(
+    State(state): State<AppState>,
+    Path((task_id, request_id)): Path<(String, String)>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<api_types::SavedTriageRecovery>> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(
+        service(&state)
+            .saved_triage_recovery(&task_id, &request_id, &user.user_id)
+            .await?,
+    ))
+}
+
+pub async fn retry_saved_triage(
+    State(state): State<AppState>,
+    Path((task_id, request_id)): Path<(String, String)>,
+    user: AuthenticatedUser,
+    Json(input): Json<api_types::RetrySavedTriageRequest>,
+) -> ApiResult<Json<TaskCoordinationRequestResponse>> {
+    tasks::require_task_mutable(&state, &task_id, &user).await?;
+    service(&state)
+        .retry_saved_triage(&task_id, &request_id, &user.user_id, input)
+        .await?;
+    let (request, brief) = service(&state)
+        .get_request(&task_id, &request_id, &user.user_id)
+        .await?;
+    Ok(Json(request_response(request, brief)))
+}
+
 pub async fn update_autonomy_limits(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
@@ -599,6 +644,43 @@ pub async fn materialize_plan(
     }))
 }
 
+pub async fn execute_plan(
+    State(state): State<AppState>,
+    Path((task_id, artifact_id)): Path<(String, String)>,
+    user: AuthenticatedUser,
+    Json(request): Json<MaterializeTaskCoordinationPlanRequest>,
+) -> ApiResult<Json<MaterializeTaskCoordinationPlanResponse>> {
+    tasks::require_task_mutable(&state, &task_id, &user).await?;
+    let outcome: MaterializeOutcome = service(&state)
+        .execute_plan(
+            &task_id,
+            &artifact_id,
+            &user.user_id,
+            MaterializeInput {
+                expected_task_version: request.expected_task_version,
+                expected_coordination_version: request.expected_coordination_version,
+                expected_plan_digest: request.expected_plan_digest,
+                expected_plan_version: request.expected_plan_version,
+                expected_request_version: request.expected_request_version,
+                idempotency_key: request.idempotency_key,
+            },
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let (request, brief) = service(&state)
+        .get_request(&task_id, &outcome.request.id, &user.user_id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(MaterializeTaskCoordinationPlanResponse {
+        plan: plan_response(outcome.plan)?,
+        request: request_response(request, brief),
+        materialization: materialization_response(outcome.materialization)?,
+        replayed: outcome.replayed,
+        launch_intent_accepted: outcome.launch_intent_accepted,
+        launch_blockers: outcome.launch_blockers,
+    }))
+}
+
 fn quality_response(request: db::TaskQualityRequest) -> ApiResult<TaskQualityRequestResponse> {
     let findings =
         serde_json::from_str::<Vec<String>>(&request.findings_json).map_err(|error| {
@@ -873,4 +955,92 @@ pub async fn create_intervention(
         .await
         .map_err(ApiError::from)?;
     Ok(Json(intervention_response(intervention)))
+}
+
+pub async fn get_review_context(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<api_types::ReviewContextResponse>> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(
+        services::review_context::current(&state.db, &task_id).await?,
+    ))
+}
+pub async fn update_review_context(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
+    Json(input): Json<api_types::UpdateReviewContextRequest>,
+) -> ApiResult<Json<api_types::ReviewContextResponse>> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(
+        services::review_context::update(
+            state.db.clone(),
+            state.event_bus.clone(),
+            &task_id,
+            &user.user_id,
+            input,
+        )
+        .await?,
+    ))
+}
+
+pub async fn get_retry_exhaustions(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<Vec<api_types::RetryExhaustionResponse>>> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(
+        services::task_failure_retry::TaskFailureRetryService::new(
+            state.db.clone(),
+            state.event_bus.clone(),
+        )
+        .pending_exhaustions(&task_id)
+        .await?,
+    ))
+}
+pub async fn apply_retry_override(
+    State(state): State<AppState>,
+    Path((task_id, receipt_id)): Path<(String, String)>,
+    user: AuthenticatedUser,
+    Json(input): Json<api_types::ApplyRetryOverrideRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    services::task_failure_retry::TaskFailureRetryService::new(
+        state.db.clone(),
+        state.event_bus.clone(),
+    )
+    .authorize_human_retry_override(&task_id, &receipt_id, &input.decision_id, &user.user_id)
+    .await?;
+    Ok(Json(
+        serde_json::json!({"task_id":task_id,"exhaustion_receipt_id":receipt_id,"decision_id":input.decision_id}),
+    ))
+}
+
+pub async fn get_coordinator_availability(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<Option<api_types::CoordinatorAvailabilityRetryResponse>>> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(
+        service(&state)
+            .coordinator_availability_recovery(&task_id, &user.user_id)
+            .await?,
+    ))
+}
+
+pub async fn retry_coordinator_availability(
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
+    Json(body): Json<api_types::RetryCoordinatorAvailabilityRequest>,
+) -> ApiResult<axum::http::StatusCode> {
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    service(&state)
+        .retry_coordinator_availability(&task_id, &user.user_id, body)
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
