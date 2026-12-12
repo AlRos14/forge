@@ -78,6 +78,56 @@ SELECT report.id, report.task_id, report.digest, producer.execution_id, c.author
        AND newer.attempt > cp.attempt AND newer.state = 'reviewed');
 
 
+-- Question retirement does not admit work. A completed independent review
+-- retains its findings after later work integrates; that later unreviewed work
+-- must not revive obsolete Human questions. Keep current authorization, frozen
+-- team/envelope, policy, repository-set and exact coordinator/report pins.
+CREATE VIEW review_range_question_reconciliation_source AS
+SELECT request.id AS request_id, request.task_id, request.execution_id,
+       request.authorization_version, report.report_artifact_id, report.repo_id,
+       report.report_digest, coordination.coordinator_actor_kind,
+       coordination.coordinator_actor_id
+FROM task_coordination_request request
+JOIN task task ON task.id = request.task_id AND task.deleted_at IS NULL
+JOIN task_coordination coordination ON coordination.task_id = request.task_id
+JOIN review_finding_hold_current_scope scope ON scope.task_id = request.task_id
+JOIN review_brief_historical_scope frozen ON frozen.request_id = request.id
+JOIN review_range_report report
+  ON report.report_artifact_id = request.review_report_artifact_id
+ AND report.task_id = request.task_id AND report.report_digest = request.review_report_digest
+ AND report.execution_id = request.review_producer_execution_id
+JOIN review_checkpoint checkpoint
+  ON checkpoint.id = report.checkpoint_id AND checkpoint.task_id = report.task_id
+ AND checkpoint.repo_id = report.repo_id AND checkpoint.state = 'reviewed'
+JOIN review_range range
+  ON range.id = report.range_id AND range.task_id = report.task_id
+ AND range.repo_id = report.repo_id AND checkpoint.range_id = range.id
+JOIN task_repository_set_revision revision
+  ON revision.task_id = request.task_id AND revision.state = 'current'
+ AND revision.revision = range.repository_set_revision
+JOIN task_repository_set_revision_repo repository
+  ON repository.task_id = revision.task_id AND repository.revision = revision.revision
+ AND repository.repo_id = report.repo_id AND repository.role IN ('primary', 'affected')
+JOIN execution coordinator
+  ON coordinator.id = request.execution_id AND coordinator.task_id = request.task_id
+ AND coordinator.actor_kind = coordination.coordinator_actor_kind
+ AND coordinator.actor_id = coordination.coordinator_actor_id
+LEFT JOIN task_review_policy_revision policy
+  ON policy.task_id = request.task_id AND policy.revision = checkpoint.policy_revision
+WHERE request.kind = 'review_findings' AND request.state = 'triaged'
+  AND report.verdict = 'request_changes'
+  AND request.authorization_version = scope.authorization_version
+  AND frozen.context_authorization_version = request.authorization_version
+  AND frozen.team_digest = scope.team_digest AND frozen.envelope_digest = scope.envelope_digest
+  AND (frozen.context_task_version BETWEEN 1 AND task.version)
+  AND ((scope.review_policy_revision IS NULL AND checkpoint.policy_revision IS NULL)
+       OR (policy.revision = scope.review_policy_revision AND policy.digest = scope.review_policy_digest))
+  AND NOT EXISTS (
+      SELECT 1 FROM review_checkpoint newer
+      WHERE newer.range_id = checkpoint.range_id AND newer.attempt > checkpoint.attempt
+        AND newer.state = 'reviewed'
+  );
+
 -- A question created late from an old report may be retired only when every
 -- exact finding is independently resolved on the current reviewed head OR is
 -- retained in an exact, currently applicable Human question. Creation time of
@@ -93,10 +143,10 @@ JOIN review_range_report old_report ON old_report.report_artifact_id = old_reque
  AND old_report.task_id = obsolete.task_id AND old_report.report_digest = old_request.review_report_digest
  AND old_report.execution_id = old_request.review_producer_execution_id
 JOIN review_range old_range ON old_range.id = old_report.range_id
-JOIN review_range_correction_request_current current_request ON current_request.task_id = obsolete.task_id
+JOIN review_range_question_reconciliation_source current_request ON current_request.task_id = obsolete.task_id
  AND current_request.authorization_version = obsolete.authorization_version
  AND current_request.repo_id = old_report.repo_id
-JOIN review_range_report_current_head current_report ON current_report.report_artifact_id = current_request.report_artifact_id
+JOIN review_range_report current_report ON current_report.report_artifact_id = current_request.report_artifact_id
  AND current_report.task_id = obsolete.task_id AND current_report.repo_id = old_report.repo_id
 JOIN review_range current_range ON current_range.id = current_report.range_id
 WHERE obsolete.state = 'open' AND obsolete.source_kind = 'coordination_request'

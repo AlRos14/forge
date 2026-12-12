@@ -130,9 +130,11 @@ The successful response replaces the cached authorization before refresh.
 V204 excludes range reports for historical integration heads, repository sets
 and review policies from fresh triage after reauthorization. An unanswered
 question created from an older head can be superseded only when every exact
-finding is independently resolved on the current reviewed head or retained in
+finding is independently resolved by the newer applicable review or retained in
 an exact current Human question. This proof is checked in the same transaction
 as the state change and event. Answered questions remain immutable; no answer,
 external authorization, review verdict or budget is copied or granted. Missing
 resolution evidence, changed fingerprints or stale current authority retain the
-question for inspection. INV-016, INV-018, INV-030 and INV-038 remain enforced.
+question for inspection. Later unreviewed integration cannot revive an obsolete
+question: retirement retains the independent review evidence and the exact
+current question, while correction admission still requires the current HEAD. INV-016, INV-018, INV-030 and INV-038 remain enforced.

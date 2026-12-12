@@ -5286,7 +5286,7 @@ async fn current_range_triage_excludes_historical_heads_after_reauthorization() 
 #[tokio::test]
 async fn obsolete_range_question_retains_unresolved_question_and_never_copies_answer() {
     let w = world().await;
-    let (_, first, _, current) = supersession_reports(&w).await;
+    let (active, first, _, current) = supersession_reports(&w).await;
     for table in [
         "task_coordination_request",
         "human_decision_request",
@@ -5341,6 +5341,24 @@ async fn obsolete_range_question_retains_unresolved_question_and_never_copies_an
     .bind(new_uuid_v4()).bind(&first.p0.id).bind(&w.task).bind(&w.repo)
     .bind(&current.report_artifact).bind(&w.reviewer).bind(now_rfc3339())
     .execute(w.db.pool()).await.unwrap();
+    // Later accepted work moves HEAD before reconciliation. This must not
+    // erase independent resolutions or revive the historical Human question.
+    let later = integrate(&w, &active.producer_execution, "head4-sha").await;
+    ok(
+        w.db.pool(),
+        "UPDATE work_unit_repository_integration SET started_at = '9999-12-01T00:00:00Z' WHERE id = ?",
+        &[&later],
+    )
+    .await;
+    assert_eq!(
+        source_view_count(
+            &w,
+            "review_range_correction_request_current",
+            &current_request,
+        )
+        .await,
+        0
+    );
     let write = HumanDecisionRepo::supersede_obsolete_range_decision(
         &w.db,
         &old_decision,
