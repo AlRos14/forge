@@ -5260,6 +5260,14 @@ async fn review_range_human_context_is_pinned_at_activation_and_never_retrofitte
 async fn current_range_triage_excludes_historical_heads_after_reauthorization() {
     let w = world().await;
     let (_, first, _, current) = supersession_reports(&w).await;
+    sqlx::query(
+        "UPDATE execution SET status = 'completed' WHERE id IN
+         (SELECT execution_id FROM review_range_report WHERE task_id = ?)",
+    )
+    .bind(&w.task)
+    .execute(w.db.pool())
+    .await
+    .unwrap();
     for (report, expected) in [(&first, 0_i64), (&current, 1_i64)] {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM task_review_coordination_source_current WHERE report_id = ?",
