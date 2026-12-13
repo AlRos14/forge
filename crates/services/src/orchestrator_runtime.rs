@@ -47,6 +47,24 @@ const EVENT_LEASE_SECONDS: i64 = 60;
 const WAKE_LEASE_SECONDS: i64 = 60;
 const FALLBACK_POLL: StdDuration = StdDuration::from_secs(5);
 const REVIEW_RECOVERY_INTERVAL: StdDuration = StdDuration::from_secs(30);
+
+// SQLite must first select the small live wake set, rather than scan historical
+// Execution events on every recovery tick. CROSS JOIN fixes that join order;
+// the exact attempt, Task, terminal status and event predicates remain required.
+const TERMINAL_WAKE_RECOVERY_SQL: &str = "SELECT event.id FROM orchestrator_wake wake
+             CROSS JOIN orchestrator_wake_execution attempt ON attempt.wake_id=wake.id
+               AND attempt.attempt_number=wake.current_attempt
+             CROSS JOIN execution execution ON execution.id=attempt.execution_id
+               AND execution.task_id=wake.task_id
+             CROSS JOIN domain_event event ON event.entity_id=execution.id
+               AND event.entity_type='execution' AND event.scope_type='task'
+               AND event.scope_id=wake.task_id
+               AND ((execution.status='failed' AND event.event_type='execution.failed')
+                 OR (execution.status='completed' AND event.event_type='execution.completed')
+                 OR (execution.status='cancelled' AND event.event_type='execution.cancelled'))
+             WHERE wake.state IN ('leased','start_requested','running','uncertain')
+               AND attempt.state IN ('reserved','start_requested','running','uncertain')
+             ORDER BY event.sequence LIMIT ?";
 const RETRY_DELAY: Duration = Duration::seconds(15);
 // A typed executor-unavailable failure without a usable provider retry_at
 // still parks instead of spinning. The bound is a scheduling delay, not a
@@ -606,22 +624,7 @@ impl OrchestratorRuntime {
     }
 
     async fn recover_terminal_wakes(&self, limit: i64) -> Result<()> {
-        let event_ids: Vec<String> = sqlx::query_scalar(
-            "SELECT event.id FROM orchestrator_wake wake
-             JOIN orchestrator_wake_execution attempt ON attempt.wake_id=wake.id
-               AND attempt.attempt_number=wake.current_attempt
-             JOIN execution execution ON execution.id=attempt.execution_id
-               AND execution.task_id=wake.task_id
-             JOIN domain_event event ON event.entity_id=execution.id
-               AND event.entity_type='execution' AND event.scope_type='task'
-               AND event.scope_id=wake.task_id
-               AND ((execution.status='failed' AND event.event_type='execution.failed')
-                 OR (execution.status='completed' AND event.event_type='execution.completed')
-                 OR (execution.status='cancelled' AND event.event_type='execution.cancelled'))
-             WHERE wake.state IN ('leased','start_requested','running','uncertain')
-               AND attempt.state IN ('reserved','start_requested','running','uncertain')
-             ORDER BY event.sequence LIMIT ?",
-        )
+        let event_ids: Vec<String> = sqlx::query_scalar(TERMINAL_WAKE_RECOVERY_SQL)
         .bind(limit.clamp(1, 100))
         .fetch_all(self.db.pool())
         .await?;

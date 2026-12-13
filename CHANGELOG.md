@@ -8,6 +8,9 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Coordinator terminal recovery starts with indexed live wakes (V206), retaining
+  exact current-attempt, Task and terminal-event bindings instead of scanning
+  historical Execution events on every recovery tick.
 - Unchanged review coverage no longer republishes old committed wakeups. The
   browser ignores duplicate durable event IDs and resynchronizes on SSE connection.
 - Browser API requests reuse a concurrently refreshed token instead of rotating

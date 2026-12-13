@@ -176,3 +176,8 @@ Periodic reconciliation of the same revision preserves its durable event without
 re-announcing it. Browser streams ignore repeated immutable event IDs with a
 bounded per-connection cache; runtime hints remain live. A successful SSE
 connection refreshes active snapshots to recover changes missed across reconnects.
+
+Terminal coordinator recovery begins with the indexed live wake set (V206), then
+resolves only its exact current attempt, Task, Execution status and immutable
+terminal event. Historical events do not need to be traversed during idle polls;
+durable recovery and original-event replay retain their existing authority.

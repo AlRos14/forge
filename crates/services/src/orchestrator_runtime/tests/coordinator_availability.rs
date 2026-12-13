@@ -87,6 +87,35 @@ async fn quota_fixture() -> (Pr6CompletedExecutionFixture, String) {
 }
 
 #[tokio::test]
+async fn coordinator_availability_recovery_uses_live_wakes_and_the_exact_current_attempt() {
+    let (fixture, _) = quota_fixture().await;
+    let plan = sqlx::query(&format!("EXPLAIN QUERY PLAN {TERMINAL_WAKE_RECOVERY_SQL}"))
+        .bind(10_i64)
+        .fetch_all(fixture.database.pool())
+        .await
+        .unwrap();
+    let first: String = plan[0].get("detail");
+    assert!(first.contains("wake") && first.contains("idx_orchestrator_wake_active_recovery"), "{first}");
+    let matching: Vec<String> = sqlx::query_scalar(TERMINAL_WAKE_RECOVERY_SQL)
+        .bind(10_i64)
+        .fetch_all(fixture.database.pool())
+        .await
+        .unwrap();
+    assert_eq!(matching.len(), 1, "the exact terminal attempt remains recoverable");
+    sqlx::query("UPDATE orchestrator_wake SET current_attempt=current_attempt+1 WHERE id=?")
+        .bind(&fixture.wake.id)
+        .execute(fixture.database.pool())
+        .await
+        .unwrap();
+    let stale: Vec<String> = sqlx::query_scalar(TERMINAL_WAKE_RECOVERY_SQL)
+        .bind(10_i64)
+        .fetch_all(fixture.database.pool())
+        .await
+        .unwrap();
+    assert!(stale.is_empty(), "a historical attempt cannot be recovered as current");
+}
+
+#[tokio::test]
 async fn coordinator_availability_recovers_a_terminal_wake_without_redelivering_its_event() {
     let (fixture, _) = quota_fixture().await;
     fixture.runtime.recover_terminal_wakes(10).await.unwrap();
