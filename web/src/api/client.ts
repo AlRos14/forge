@@ -119,8 +119,11 @@ async function apiResponse(path: string, init?: ApiFetchInit): Promise<Response>
 }
 
 export async function apiFetch<T>(path: string, init?: ApiFetchInit): Promise<T> {
+  const sessionEpoch = useAuthStore.getState().sessionEpoch
   const response = await apiResponse(path, init)
   const text = await response.text()
+  if (useAuthStore.getState().sessionEpoch !== sessionEpoch)
+    throw new ApiError('Authentication session changed', 401)
   if (response.status === 204 || text.length === 0) {
     return undefined as T
   }
@@ -129,8 +132,12 @@ export async function apiFetch<T>(path: string, init?: ApiFetchInit): Promise<T>
 }
 
 export async function apiFetchBlob(path: string, init?: ApiFetchInit): Promise<Blob> {
+  const sessionEpoch = useAuthStore.getState().sessionEpoch
   const response = await apiResponse(path, init)
-  return response.blob()
+  const blob = await response.blob()
+  if (useAuthStore.getState().sessionEpoch !== sessionEpoch)
+    throw new ApiError('Authentication session changed', 401)
+  return blob
 }
 
 export function listFsEntries(path: string, daemonId: string): Promise<FsListResponse> {

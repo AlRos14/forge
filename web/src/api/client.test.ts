@@ -180,4 +180,22 @@ describe('API authentication recovery', () => {
     expect(fetch).toHaveBeenCalledTimes(1)
     expect(useAuthStore.getState().accessToken).toBe('expired')
   })
+  it('discards a delayed response body from the previous login', async () => {
+    login()
+    const body = deferred<string>()
+    const started = deferred<void>()
+    const response = new Response()
+    vi.spyOn(response, 'text').mockImplementation(() => {
+      started.resolve()
+      return body.promise
+    })
+    vi.spyOn(window, 'fetch').mockResolvedValue(response)
+    const previous = apiFetch('/slow-body')
+    const rejected = expect(previous).rejects.toMatchObject({ status: 401 })
+    await started.promise
+    useAuthStore.getState().setAuth(credentials('other-session'), { id: 'user-b' } as UserResponse)
+    body.resolve('{"private":"previous-user"}')
+    await rejected
+    expect(useAuthStore.getState().accessToken).toBe('other-session')
+  })
 })
