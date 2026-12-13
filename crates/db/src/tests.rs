@@ -10288,7 +10288,6 @@ async fn multirepo_task_rejects_cross_project_and_duplicate_repository_roles() {
     assert_eq!(unchanged.primary_repo_id, None);
 }
 
-
 #[tokio::test]
 async fn execution_task_history_pagination_uses_order_index() {
     let db = sqlite_db().await;
@@ -10296,9 +10295,21 @@ async fn execution_task_history_pagination_uses_order_index() {
         let sql = format!(
             "EXPLAIN QUERY PLAN SELECT * FROM execution WHERE task_id = ? ORDER BY created_at {direction}, id {direction} LIMIT 101 OFFSET 0"
         );
-        let plan = sqlx::query(&sql).bind("history-task").fetch_all(db.pool()).await.unwrap();
+        let plan = sqlx::query(&sql)
+            .bind("history-task")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
         let details: Vec<String> = plan.iter().map(|row| row.get("detail")).collect();
-        assert!(details.iter().any(|detail| detail.contains("idx_execution_task_created_id")), "{details:?}");
-        assert!(!details.iter().any(|detail| detail.contains("TEMP B-TREE")), "{details:?}");
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("idx_execution_task_created_id")),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|detail| detail.contains("TEMP B-TREE")),
+            "{details:?}"
+        );
     }
 }
