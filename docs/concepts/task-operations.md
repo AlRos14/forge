@@ -138,3 +138,20 @@ resolution evidence, changed fingerprints or stale current authority retain the
 question for inspection. Later unreviewed integration cannot revive an obsolete
 question: retirement retains the independent review evidence and the exact
 current question, while correction admission still requires the current HEAD. INV-016, INV-018, INV-030 and INV-038 remain enforced.
+
+
+### Current blockers and recorded continuations
+
+Current situation gives current recovery blockers priority over a completed
+Human-decision, validation or external-feedback continuation. Recording a
+continuation is a history fact; it does not show that an Agent is working or
+that the Task can advance. The banner marks the Task blocked when those
+continuations have unresolved reviewer configuration or integration failures,
+while still showing any other running work.
+
+Reviewer configuration, checkpoint-budget and integration recovery actions
+appear directly below Current situation. They open the exact Task role's
+member controls, review policy or existing WorkUnit. Prerequisite review waits
+are shown separately as dependent work. The evidence disclosure counts both
+individual records and grouped reasons. These UI actions navigate to current
+controls; they do not assign a reviewer, resolve a conflict or launch work.

@@ -17,6 +17,7 @@ import { Textarea } from '@/components/ui/textarea'
 import { TaskRoleConfigurationForm } from '@/features/task-roles/TaskRoleConfigurationForm'
 import { getApiErrorMessage } from '@/lib/api-error'
 import { WorkUnitNavigator } from './work-unit-navigator'
+import { openTaskControl } from './saved-triage-recovery-panel'
 import type {
   ActorRef,
   AddRoleMembershipRequest,
@@ -51,6 +52,7 @@ type Props = {
   executions: Execution[]
   onChanged: () => Promise<unknown>
   initialWorkUnitId?: string | null
+  initialTaskRoleId?: string | null
   dispatch?: TaskLaunchPreflightResponse
   teamStale?: boolean
   onOpenCoordination?: () => void
@@ -137,10 +139,23 @@ export function TaskWorkManagement({
   executions,
   onChanged,
   initialWorkUnitId,
+  initialTaskRoleId,
   dispatch,
   teamStale = false,
   onOpenCoordination,
 }: Props) {
+  useEffect(() => {
+    const target = initialTaskRoleId
+      ? initialTaskRoleId === 'team'
+        ? 'task-team-settings'
+        : `task-role-members-${initialTaskRoleId}`
+      : initialWorkUnitId
+        ? `work-unit-${initialWorkUnitId}`
+        : null
+    if (!target) return
+    const frame = requestAnimationFrame(() => openTaskControl(target))
+    return () => cancelAnimationFrame(frame)
+  }, [initialTaskRoleId, initialWorkUnitId])
   const [selectedId, setSelectedId] = useState(
     initialWorkUnitId ??
       workUnits.find((unit) => unit.readiness.active_execution_ids.length)?.id ??
@@ -780,7 +795,7 @@ export function TaskWorkManagement({
             />
           ))}
       </div>
-      <details className="space-y-3 rounded border p-3">
+      <details id="task-team-settings" className="space-y-3 rounded border p-3">
         <summary className="cursor-pointer font-medium">Team and role settings</summary>
         <p className="text-sm text-muted-foreground">
           These settings change this Task&apos;s team. Existing WorkUnits keep their exact
@@ -927,7 +942,7 @@ export function TaskWorkManagement({
                   }
                 />
               ) : null}
-              <div className="space-y-2">
+              <div id={`task-role-members-${role.id}`} className="space-y-2">
                 <h4 className="text-sm font-medium">Members</h4>
                 {role.members.map((member) => (
                   <div

@@ -1052,3 +1052,90 @@ it('shows actual running work after a Human continuation completes, with no infe
   })
   expect(idle.summary).not.toBe('The team is working.')
 })
+
+it.each(['human_decision_resume', 'validation_findings', 'external_feedback'] as const)(
+  'shows current blockers ahead of a recorded %s continuation',
+  (kind) => {
+    const resumed = request({ kind, state: 'triaged' })
+    const current = overview({
+      blockers: [
+        {
+          code: 'review.checkpoint.reviewer_unavailable',
+          message: 'Configure one eligible reviewer',
+          task_role_id: 'reviewer-role',
+          actor_ref: null,
+        },
+        {
+          code: 'integration.conflict',
+          message: 'WorkUnit unit-1 integration conflicted',
+          task_role_id: null,
+          actor_ref: null,
+        },
+      ],
+    })
+    const next = deriveCoordinationNextAction(current, resumed, null, {
+      workUnits: [],
+      workUnitsState: 'loaded',
+    })
+    expect(next.kind).toBe('blocked')
+    expect(next.tone).toBe('blocked')
+    expect(next.owner).toBe('You')
+    expect(next.summary).toMatch(/blocked.*attention/i)
+    expect(next.summary).not.toMatch(/continuation is recorded/i)
+  },
+)
+
+it('keeps ongoing work visible while a completed continuation also has blockers', () => {
+  const unit = workUnit()
+  unit.readiness!.active_execution_ids = ['execution-1']
+  const next = deriveCoordinationNextAction(
+    overview({
+      blockers: [
+        {
+          code: 'integration.conflict',
+          message: 'Another result conflicted',
+          task_role_id: null,
+          actor_ref: null,
+        },
+      ],
+    }),
+    request({ kind: 'human_decision_resume', state: 'triaged' }),
+    null,
+    { workUnits: [unit], workUnitsState: 'loaded' },
+  )
+  expect(next.kind).toBe('blocked')
+  expect(next.summary).toMatch(/work is running with blockers/i)
+  expect(next.owner).toBe('Team and You')
+})
+
+it('keeps a paused completed continuation waiting for Human resume', () => {
+  const current = overview()
+  current.dispatch.state = 'paused'
+  const next = deriveCoordinationNextAction(
+    current,
+    request({ kind: 'human_decision_resume', state: 'triaged' }),
+    null,
+  )
+  expect(next.kind).toBe('resume')
+  expect(next.owner).toBe('You')
+})
+
+it('shows actual review waiting after a completed Human continuation, rather than its historical disposition', () => {
+  const next = deriveCoordinationNextAction(
+    overview({
+      blockers: [
+        {
+          code: 'review.checkpoint.pending',
+          message: 'A prerequisite checkpoint is waiting',
+          task_role_id: null,
+          actor_ref: null,
+        },
+      ],
+    }),
+    request({ kind: 'human_decision_resume', state: 'triaged' }),
+    null,
+    { workUnits: [], workUnitsState: 'loaded' },
+  )
+  expect(next.summary).toMatch(/Waiting for the prerequisite checkpoint review/)
+  expect(next.owner).toBe('Forge review')
+})

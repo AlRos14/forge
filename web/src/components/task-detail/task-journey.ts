@@ -63,6 +63,7 @@ export type JourneyProjection = {
   nextOwner: string
   nextSummary: string
   nextDetail: string
+  nextTone: ReturnType<typeof deriveCoordinationNextAction>['tone']
   escalatedToHuman: boolean
   blockers: string[]
   blockerDetails: Array<{ summary: string; detail: string | null }>
@@ -808,6 +809,7 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
     nextOwner: humanEscalation?.nextOwner ?? next.owner,
     nextSummary: humanEscalation?.nextSummary ?? next.summary,
     nextDetail: humanEscalation?.nextDetail ?? next.detail,
+    nextTone: escalatedToHuman ? 'blocked' : next.tone,
     escalatedToHuman,
     blockers: uniqueBlockers,
     blockerDetails: uniqueBlockerDetails,

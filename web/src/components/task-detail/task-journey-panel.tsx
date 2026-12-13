@@ -35,6 +35,7 @@ import {
   conciseBlockerText,
   coordinationRequestKindLabel,
   deriveTypedCoordinationProjection,
+  coordinationRecoveryBlockers,
 } from './task-coordination-status'
 import { deriveReviewFindingsProjection, type ReviewFindingsDataState } from './task-review-triage'
 
@@ -163,6 +164,8 @@ export function TaskJourneyPanel({
   members,
   daemons,
   onOpenAdvancedWork,
+  onOpenWorkUnit,
+  onOpenTaskRole,
   onOpenReview,
   onOpenResults,
 }: {
@@ -182,6 +185,8 @@ export function TaskJourneyPanel({
   members: ProjectMemberResponse[]
   daemons: DaemonResponse[]
   onOpenAdvancedWork: () => void
+  onOpenWorkUnit?: (id: string) => void
+  onOpenTaskRole?: (id: string | null) => void
   onOpenReview: () => void
   onOpenResults: () => void
 }) {
@@ -249,6 +254,11 @@ export function TaskJourneyPanel({
     typedRequest?.stateLabel ??
     currentRequest?.state.replaceAll('_', ' ')
   const blockerGroups = groupBlockers(journey.blockerDetails)
+  const recoveryBlockers = coordinationRecoveryBlockers(coordination, workUnits)
+  const pendingReviews = coordination.blockers.filter(
+    (blocker) => blocker.code === 'review.checkpoint.pending',
+  )
+  const needsIntervention = journey.nextTone === 'blocked'
   const objectiveStage = journey.stages.find((stage) => stage.id === 'objective')
   const workStages = journey.stages.filter(
     (stage) => stage.id === 'execution' || stage.id === 'quality' || stage.id === 'delivery',
@@ -317,13 +327,17 @@ export function TaskJourneyPanel({
       <div
         role="status"
         aria-live="polite"
-        className={`rounded-md border p-3 ${journey.escalatedToHuman ? statusClasses.blocked : statusClasses.current}`}
+        className={`rounded-md border p-3 ${needsIntervention ? statusClasses.blocked : statusClasses.current}`}
       >
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs font-medium uppercase tracking-wide opacity-80">
             Next step · {journey.nextOwner}
           </p>
-          {journey.escalatedToHuman ? <Badge variant="destructive">Needs you</Badge> : null}
+          {needsIntervention ? (
+            <Badge variant="destructive">Blocked · needs intervention</Badge>
+          ) : journey.escalatedToHuman ? (
+            <Badge variant="destructive">Needs you</Badge>
+          ) : null}
         </div>
         <p className="mt-1 break-words text-base font-semibold sm:text-lg">{journey.nextSummary}</p>
         {activeActors.length ? (
@@ -363,6 +377,76 @@ export function TaskJourneyPanel({
           {workUnitsState === 'loaded' ? ` · ${activeExecutionCount} active executions` : ''}
         </p>
       </div>
+
+      {recoveryBlockers.length &&
+      !['done', 'cancelled', 'merging', 'ready_to_merge'].includes(task.lifecycle.state) ? (
+        <section
+          aria-label="Actions needed to continue"
+          className="space-y-3 rounded-md border border-amber-400/60 bg-amber-50/60 p-4 dark:bg-amber-950/20"
+        >
+          <h3 className="font-semibold">Needs intervention · {recoveryBlockers.length} items</h3>
+          <p className="text-sm">
+            {activeExecutionCount === 0 && workUnitsState === 'loaded'
+              ? 'No worker Execution is running. '
+              : ''}
+            These blockers require action before the affected work can continue.
+          </p>
+          <ul className="space-y-3">
+            {recoveryBlockers.map((blocker, index) => (
+              <li key={`${blocker.code}:${index}`} className="rounded border bg-background p-3">
+                <p className="text-sm font-medium">{blocker.summary}</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {blocker.target === 'team'
+                    ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
+                    : blocker.target === 'work'
+                      ? 'The result is complete. Its integration needs attention before delivery can continue.'
+                      : 'Review the Task checkpoint limit and its consumed budget.'}
+                </p>
+                <Button
+                  className="mt-2"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    if (blocker.target === 'team') {
+                      if (onOpenTaskRole) onOpenTaskRole(blocker.taskRoleId)
+                      else onOpenAdvancedWork()
+                    } else if (blocker.target === 'review') onOpenReview()
+                    else if (blocker.workUnitId && onOpenWorkUnit)
+                      onOpenWorkUnit(blocker.workUnitId)
+                    else onOpenAdvancedWork()
+                  }}
+                >
+                  {blocker.target === 'team'
+                    ? 'Review reviewer assignment'
+                    : blocker.target === 'review'
+                      ? 'Review checkpoint policy'
+                      : blocker.code === 'integration.conflict'
+                        ? 'Inspect integration conflict'
+                        : 'Inspect integration'}
+                </Button>
+                <details className="mt-2 text-xs text-muted-foreground">
+                  <summary className="cursor-pointer">Technical details</summary>
+                  <p className="mt-1 break-words">{blocker.detail}</p>
+                </details>
+              </li>
+            ))}
+          </ul>
+          {pendingReviews.length ? (
+            <p className="text-sm">
+              {pendingReviews.length} dependent work items are waiting for prerequisite reviews.{' '}
+              <button type="button" className="underline" onClick={onOpenReview}>
+                Open review checkpoints
+              </button>
+            </p>
+          ) : null}
+          {planRepositoryProgress ? (
+            <p className="text-xs text-muted-foreground">
+              The plan counter covers the original planned repository work. Corrections, reviews and
+              integration have separate progress.
+            </p>
+          ) : null}
+        </section>
+      ) : null}
 
       {continuationError ? (
         <div
@@ -512,7 +596,10 @@ export function TaskJourneyPanel({
 
           {blockerGroups.length ? (
             <details className={disclosureClass}>
-              <summary>Blockers ({blockerGroups.length})</summary>
+              <summary>
+                Blocker evidence ({journey.blockerDetails.length} records · {blockerGroups.length}{' '}
+                groups)
+              </summary>
               <ul className="mt-2 space-y-2">
                 {blockerGroups.map((group, index) => (
                   <li key={`${group.key}:${index}`} className="min-w-0">
@@ -527,10 +614,9 @@ export function TaskJourneyPanel({
                             key={`${blocker.summary}:${originalIndex}`}
                             className="min-w-0 break-words"
                           >
-                            <p>{blocker.summary}</p>
-                            {blocker.detail && blocker.detail !== blocker.summary ? (
-                              <p className="break-all opacity-90">{blocker.detail}</p>
-                            ) : null}
+                            <p className="break-words opacity-90">
+                              {blocker.detail ?? blocker.summary}
+                            </p>
                           </li>
                         ))}
                       </ul>

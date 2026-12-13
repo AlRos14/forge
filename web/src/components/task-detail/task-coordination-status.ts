@@ -437,6 +437,54 @@ function hasCoordinatorProblem(overview: TaskCoordinationOverviewResponse): bool
   )
 }
 
+export type CoordinationRecoveryBlocker = {
+  code: string
+  summary: string
+  detail: string
+  target: 'team' | 'work' | 'review'
+  taskRoleId: string | null
+  workUnitId: string | null
+}
+
+/** Navigation and presentation only; existing domain operations retain authority. */
+export function coordinationRecoveryBlockers(
+  overview: TaskCoordinationOverviewResponse,
+  units: WorkUnitResponse[] = [],
+): CoordinationRecoveryBlocker[] {
+  return overview.blockers.flatMap<CoordinationRecoveryBlocker>((blocker) => {
+    const referencedId = /^WorkUnit (\S+)/.exec(blocker.message)?.[1]
+    const unit = units.find((item) => item.id === referencedId)
+    const common = {
+      code: blocker.code,
+      detail: blocker.message,
+      taskRoleId: blocker.task_role_id,
+      workUnitId: unit?.id ?? null,
+    }
+    if (blocker.code === 'review.checkpoint.reviewer_unavailable') {
+      return [{ ...common, summary: 'Select one eligible reviewer', target: 'team' as const }]
+    }
+    if (blocker.code === 'review.checkpoint.limit_reached') {
+      return [
+        { ...common, summary: 'Review checkpoint budget is exhausted', target: 'review' as const },
+      ]
+    }
+    if (
+      ['integration.conflict', 'integration.failed', 'integration.rejected'].includes(blocker.code)
+    ) {
+      return [
+        {
+          ...common,
+          summary: unit
+            ? `Integration needs attention: ${unit.title}`
+            : 'Completed work needs integration attention',
+          target: 'work' as const,
+        },
+      ]
+    }
+    return []
+  })
+}
+
 function firstCoordinationBlocker(
   overview: TaskCoordinationOverviewResponse,
   codes: string[],
@@ -566,6 +614,46 @@ export function deriveCoordinationNextAction(
   }
 
   const typedRequest = deriveTypedCoordinationProjection(overview, request)
+  const recordedContinuation =
+    typedRequest &&
+    request &&
+    ['triaged', 'plan_ready', 'awaiting_approval', 'materialized'].includes(request.state)
+  if (recordedContinuation) {
+    const recovery = coordinationRecoveryBlockers(overview, reviewContext.workUnits)
+    if (recovery.length) {
+      const active =
+        reviewContext.workUnitsState === 'loaded' &&
+        (reviewContext.workUnits ?? []).some(
+          (unit) => unit.status === 'open' && unit.readiness.active_execution_ids.length > 0,
+        )
+      return {
+        summary: active
+          ? 'Work is running with blockers that need your attention.'
+          : 'The Task is blocked and needs your attention.',
+        detail: `${recovery.map((blocker) => blocker.summary).join('. ')}. The recorded continuation remains in history. Open the recovery controls below to continue.`,
+        owner: active ? 'Team and You' : 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+    }
+    if (overview.dispatch.state === 'paused')
+      return {
+        summary: 'The Task is paused.',
+        detail: 'The continuation is recorded. Resume dispatch before new work can start.',
+        owner: 'You',
+        kind: 'resume',
+        tone: 'action',
+      }
+    if (overview.lifecycle.state === 'blocked')
+      return {
+        summary: 'The Task lifecycle is blocked.',
+        detail:
+          'Resolve the recorded lifecycle blocker before expecting the continuation to progress.',
+        owner: 'You',
+        kind: 'blocked',
+        tone: 'blocked',
+      }
+  }
   if (request?.kind === 'human_decision_resume' && request.state === 'triaged') {
     const runningUnits =
       reviewContext.workUnitsState === 'loaded'
@@ -582,6 +670,38 @@ export function deriveCoordinationNextAction(
         kind: 'wait',
         tone: 'wait',
       }
+    }
+  }
+  if (
+    recordedContinuation &&
+    reviewContext.workUnitsState === 'loaded' &&
+    !(reviewContext.workUnits ?? []).some(
+      (unit) => unit.status === 'open' && unit.readiness.active_execution_ids.length > 0,
+    )
+  ) {
+    const integration = overview.blockers.find((blocker) =>
+      ['integration.running', 'integration.pending'].includes(blocker.code),
+    )
+    const review = overview.blockers.find((blocker) => blocker.code === 'review.checkpoint.pending')
+    if (integration || review)
+      return {
+        summary: integration
+          ? integration.code === 'integration.running'
+            ? 'Integration is in progress.'
+            : 'Completed work is waiting for integration.'
+          : 'Waiting for the prerequisite checkpoint review.',
+        detail: (integration ?? review)!.message,
+        owner: integration ? 'Forge integration' : 'Forge review',
+        kind: 'wait',
+        tone: 'wait',
+      }
+    return {
+      summary: 'No Agent work is running.',
+      detail:
+        'The continuation is recorded. Current work, review and delivery records determine what can happen next.',
+      owner: 'Forge',
+      kind: 'wait',
+      tone: 'info',
     }
   }
   if (typedRequest) return typedRequest.action

@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { TaskCreateDialog } from '@/components/task-create-dialog'
 import type { Execution, Task, WorkUnitResponse } from '@/types/generated'
 import { TaskWorkManagement } from './task-work-management'
@@ -135,7 +135,12 @@ function sourceUnit(): WorkUnitResponse {
 }
 
 describe('TaskWorkManagement reviewer setup', () => {
+  const originalScroll = HTMLElement.prototype.scrollIntoView
+  beforeEach(() => {
+    HTMLElement.prototype.scrollIntoView = vi.fn()
+  })
   afterEach(() => {
+    HTMLElement.prototype.scrollIntoView = originalScroll
     vi.restoreAllMocks()
     createTaskMutation.mockReset()
     eligibleAgents.length = 0
@@ -687,5 +692,50 @@ describe('TaskWorkManagement reviewer setup', () => {
       assigned_actor: { kind: 'agent', id: 'sonnet' },
     })
     client.clear()
+  })
+  it('opens the exact reviewer member controls without mutating the Task', async () => {
+    const scroll = vi.fn()
+    const scrollBefore = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scroll
+    const fetchMock = vi
+      .spyOn(window, 'fetch')
+      .mockImplementation(
+        async (input) =>
+          new Response(
+            new URL(input.toString()).pathname === '/api/v1/task-role-capabilities'
+              ? JSON.stringify({ schema_version: 1, capabilities: [], templates: [] })
+              : '[]',
+          ),
+      )
+    const task = {
+      id: 'task-1',
+      project_id: 'project-1',
+      repositories: [],
+      task_roles: [role('implementer-role', 'implementer'), role('reviewer-role', 'reviewer')],
+    } as unknown as Task
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    try {
+      render(
+        <QueryClientProvider client={client}>
+          <TaskWorkManagement
+            task={task}
+            workUnits={[sourceUnit()]}
+            executions={[]}
+            onChanged={vi.fn()}
+            initialTaskRoleId="reviewer-role"
+          />
+        </QueryClientProvider>,
+      )
+      await waitFor(() => expect(scroll).toHaveBeenCalled())
+      const members = document.getElementById('task-role-members-reviewer-role')!
+      expect(members.closest('details')?.open).toBe(true)
+      expect(scroll.mock.contexts).toContain(members)
+      expect(
+        fetchMock.mock.calls.every(([, options]) => !options?.method || options.method === 'GET'),
+      ).toBe(true)
+    } finally {
+      HTMLElement.prototype.scrollIntoView = scrollBefore
+      client.clear()
+    }
   })
 })

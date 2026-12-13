@@ -333,11 +333,13 @@ describe('TaskJourneyPanel', () => {
       }),
     })
 
-    expect(screen.getByText('Blockers (1)')).toBeTruthy()
+    expect(screen.getByText('Blocker evidence (2 records · 1 group)')).toBeTruthy()
     expect(screen.getByText('Same reason. First technical detail.')).toBeTruthy()
     expect(screen.getByText('Same reason. Second technical detail.')).toBeTruthy()
     expect(screen.getByText('Exact blocker records (2)')).toBeTruthy()
-    expect(screen.getByText('Blockers (1)').closest('details')?.open).toBe(false)
+    expect(
+      screen.getByText('Blocker evidence (2 records · 1 group)').closest('details')?.open,
+    ).toBe(false)
   })
 
   it('keeps loading and error states visible with a retry control', () => {
@@ -351,5 +353,68 @@ describe('TaskJourneyPanel', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry continuation evidence' }))
     expect(retryWorkUnits).toHaveBeenCalledTimes(1)
+  })
+  it('surfaces three recovery actions and four waiting dependencies ahead of recorded continuation history', () => {
+    const onWork = vi.fn()
+    const onRole = vi.fn()
+    const completed = (id: string, title: string) =>
+      ({
+        id,
+        title,
+        status: 'completed',
+        requires_integration: true,
+        role: 'implementer',
+        assigned_actor: null,
+        readiness: { active_execution_ids: [], awaiting_integration: true },
+      }) as unknown as WorkUnitResponse
+    const blockers = [
+      {
+        code: 'review.checkpoint.reviewer_unavailable',
+        message: 'Configure one eligible reviewer',
+        task_role_id: 'reviewer-role',
+        actor_ref: null,
+      },
+      ...['correction-a', 'correction-b'].map((id) => ({
+        code: 'integration.conflict',
+        message: `WorkUnit ${id} integration conflicted`,
+        task_role_id: null,
+        actor_ref: null,
+      })),
+      ...['dependent-a', 'dependent-b', 'dependent-c', 'dependent-d'].map((id) => ({
+        code: 'review.checkpoint.pending',
+        message: `WorkUnit ${id} waits for checkpoint review`,
+        task_role_id: null,
+        actor_ref: null,
+      })),
+    ]
+    renderPanel({
+      coordination: overview({
+        blockers,
+        latest_request: { ...request(), kind: 'human_decision_resume', state: 'triaged' },
+      }),
+      workUnits: [
+        completed('correction-a', 'Null claim correction'),
+        completed('correction-b', 'RSA correction'),
+      ],
+      onOpenWorkUnit: onWork,
+      onOpenTaskRole: onRole,
+    })
+    const status = screen.getByRole('status')
+    expect(within(status).getByText(/Task is blocked/i)).toBeTruthy()
+    expect(within(status).getByText('Blocked · needs intervention')).toBeTruthy()
+    const actions = screen.getByRole('region', { name: 'Actions needed to continue' })
+    expect(actions.closest('details')).toBeNull()
+    expect(within(actions).getByText('Needs intervention · 3 items')).toBeTruthy()
+    expect(within(actions).getByText(/4 dependent work items/)).toBeTruthy()
+    expect(within(actions).getByText(/No worker Execution is running/)).toBeTruthy()
+    fireEvent.click(within(actions).getByRole('button', { name: 'Review reviewer assignment' }))
+    expect(onRole).toHaveBeenCalledWith('reviewer-role')
+    const conflicts = within(actions).getAllByRole('button', {
+      name: 'Inspect integration conflict',
+    })
+    fireEvent.click(conflicts[0])
+    fireEvent.click(conflicts[1])
+    expect(onWork.mock.calls).toEqual([['correction-a'], ['correction-b']])
+    expect(screen.getByText('Blocker evidence (7 records · 3 groups)')).toBeTruthy()
   })
 })

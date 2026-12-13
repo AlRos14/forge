@@ -160,6 +160,7 @@ export function TaskDetailPage({
 }) {
   const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
   const [focusedWorkUnitId, setFocusedWorkUnitId] = useState<string | null>(null)
+  const [focusedTaskRoleId, setFocusedTaskRoleId] = useState<string | null>(null)
   const text = useOperabilityText()
   const taskQuery = useTaskQuery(taskId)
   const transitionsQuery = useTaskLifecycleTransitionsQuery(taskId)
@@ -778,6 +779,16 @@ export function TaskDetailPage({
                 members={members}
                 daemons={daemons}
                 onOpenAdvancedWork={() => setActiveTab('work')}
+                onOpenWorkUnit={(id) => {
+                  setFocusedTaskRoleId(null)
+                  setFocusedWorkUnitId(id)
+                  setActiveTab('work')
+                }}
+                onOpenTaskRole={(id) => {
+                  setFocusedWorkUnitId(null)
+                  setFocusedTaskRoleId(id ?? 'team')
+                  setActiveTab('work')
+                }}
                 onOpenReview={() => setActiveTab('review')}
                 onOpenResults={() => setActiveTab('artifacts')}
               />
@@ -1349,8 +1360,9 @@ export function TaskDetailPage({
           </section>
         ) : (
           <TaskWorkManagement
-            key={`${task.id}:${focusedWorkUnitId ?? ''}`}
+            key={`${task.id}:${focusedWorkUnitId ?? ''}:${focusedTaskRoleId ?? ''}`}
             task={task}
+            initialTaskRoleId={focusedTaskRoleId}
             initialWorkUnitId={focusedWorkUnitId}
             dispatch={dispatch}
             teamStale={coordinationQuery.data?.blockers.some(

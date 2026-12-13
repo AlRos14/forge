@@ -8,6 +8,11 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Current situation now shows reviewer and integration blockers ahead of recorded
+  continuation history, with visible recovery links to exact Task roles and
+  WorkUnits. Dependency waits and grouped blocker counts remain distinct.
+
+
 - Interactive CLI login hides terminal input before displaying its password prompt,
   preventing fast-input echo and the Ctrl-C readiness race.
 - Work now displays running Actors and their WorkUnits in a larger, expandable
