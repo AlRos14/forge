@@ -102,7 +102,7 @@ async fn coordinator_availability_recovery_uses_live_wakes_and_the_exact_current
         .await
         .unwrap();
     assert_eq!(matching.len(), 1, "the exact terminal attempt remains recoverable");
-    sqlx::query("UPDATE orchestrator_wake SET current_attempt=current_attempt+1 WHERE id=?")
+    sqlx::query("UPDATE orchestrator_wake SET current_attempt=NULL WHERE id=?")
         .bind(&fixture.wake.id)
         .execute(fixture.database.pool())
         .await
