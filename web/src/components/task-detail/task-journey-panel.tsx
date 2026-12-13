@@ -598,7 +598,7 @@ export function TaskJourneyPanel({
             <details className={disclosureClass}>
               <summary>
                 Blocker evidence ({journey.blockerDetails.length} records · {blockerGroups.length}{' '}
-                groups)
+                {blockerGroups.length === 1 ? 'group' : 'groups'})
               </summary>
               <ul className="mt-2 space-y-2">
                 {blockerGroups.map((group, index) => (
