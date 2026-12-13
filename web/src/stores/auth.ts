@@ -3,6 +3,7 @@ import { createJSONStorage, persist } from 'zustand/middleware'
 import type { AuthResponse, UserResponse } from '@/types/generated'
 
 type AuthState = {
+  sessionEpoch: number
   accessToken: string | null
   refreshToken: string | null
   user: UserResponse | null
@@ -15,15 +16,17 @@ type AuthState = {
 export const useAuthStore = create<AuthState>()(
   persist(
     (set) => ({
+      sessionEpoch: 0,
       accessToken: null,
       refreshToken: null,
       user: null,
       setAuth: (auth, user) =>
-        set({
+        set((state) => ({
+          sessionEpoch: state.sessionEpoch + 1,
           accessToken: auth.access_token,
           refreshToken: auth.refresh_token,
           user,
-        }),
+        })),
       updateTokens: (auth) =>
         set({
           accessToken: auth.access_token,
@@ -31,11 +34,12 @@ export const useAuthStore = create<AuthState>()(
         }),
       updateUser: (user) => set({ user }),
       clearAuth: () =>
-        set({
+        set((state) => ({
+          sessionEpoch: state.sessionEpoch + 1,
           accessToken: null,
           refreshToken: null,
           user: null,
-        }),
+        })),
     }),
     {
       name: 'forge-auth',
@@ -50,33 +54,36 @@ export const useAuthStore = create<AuthState>()(
 )
 
 // Module-level singleton ensures concurrent 401s share one refresh request
-let pendingRefresh: Promise<string> | null = null
+let pendingRefresh: { sessionEpoch: number; promise: Promise<string> } | null = null
 
 export async function refreshAccess(): Promise<string> {
-  if (pendingRefresh) return pendingRefresh
-
-  const { refreshToken, updateTokens, clearAuth } = useAuthStore.getState()
+  const { refreshToken, sessionEpoch, updateTokens, clearAuth } = useAuthStore.getState()
+  if (pendingRefresh?.sessionEpoch === sessionEpoch) return pendingRefresh.promise
   if (!refreshToken) {
     clearAuth()
     throw new Error('No refresh token')
   }
 
-  pendingRefresh = (async (): Promise<string> => {
+  const promise = (async (): Promise<string> => {
     const response = await fetch('/api/v1/auth/refresh', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ refresh_token: refreshToken }),
     })
+    if (useAuthStore.getState().sessionEpoch !== sessionEpoch)
+      throw new Error('Authentication session changed')
     if (!response.ok) {
       clearAuth()
       throw new Error('Token refresh failed')
     }
     const auth = (await response.json()) as AuthResponse
+    if (useAuthStore.getState().sessionEpoch !== sessionEpoch)
+      throw new Error('Authentication session changed')
     updateTokens(auth)
     return auth.access_token
   })().finally(() => {
-    pendingRefresh = null
+    if (pendingRefresh?.sessionEpoch === sessionEpoch) pendingRefresh = null
   })
-
-  return pendingRefresh
+  pendingRefresh = { sessionEpoch, promise }
+  return promise
 }

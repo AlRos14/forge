@@ -8,6 +8,13 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Browser API requests reuse a concurrently refreshed token instead of rotating
+  credentials again for delayed 401 responses. Rejected fresh credentials end the
+  session, protected queries and SSE; authentication failures are not query retries.
+- V205 adds an ordered Task Execution history index so pagination does not sort
+  frozen prompts and configuration from the entire Task history.
+
+
 - Current situation now shows reviewer and integration blockers ahead of recorded
   continuation history, with visible recovery links to exact Task roles and
   WorkUnits. Dependency waits and grouped blocker counts remain distinct.

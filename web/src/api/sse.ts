@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import type { QueryClient } from '@tanstack/react-query'
 import { qk } from '@/api/query-keys'
 import { apiFetch } from '@/api/client'
+import { useAuthStore } from '@/stores/auth'
 import type { EventTicketResponse, ForgeEvent, PublicEventType } from '@/types/generated'
 
 type SsePayload = ForgeEvent
@@ -325,11 +326,17 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
     if (!accessToken) return
 
     let cancelled = false
+    const sessionEpoch = useAuthStore.getState().sessionEpoch
+    const isCurrentSession = () =>
+      !cancelled &&
+      useAuthStore.getState().sessionEpoch === sessionEpoch &&
+      useAuthStore.getState().accessToken === accessToken
     let source: EventSource | null = null
     let backoffMs = 1000
     let backoffTimer: ReturnType<typeof setTimeout> | null = null
 
     const handleEvent = (event: MessageEvent<string>) => {
+      if (!isCurrentSession()) return
       const payload = parseSseData(event.data)
       if (!payload) return
       routeSsePayload(payload, queryClient, {
@@ -340,9 +347,9 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
     }
 
     const scheduleReconnect = () => {
-      if (cancelled) return
+      if (!isCurrentSession()) return
       backoffTimer = setTimeout(() => {
-        if (!cancelled) {
+        if (isCurrentSession()) {
           backoffMs = Math.min(backoffMs * 2, 30_000)
           connect()
         }
@@ -350,6 +357,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
     }
 
     const connect = () => {
+      if (!isCurrentSession()) return
       if (backoffTimer) {
         clearTimeout(backoffTimer)
         backoffTimer = null
@@ -357,7 +365,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
 
       void apiFetch<EventTicketResponse>('/events/ticket', { method: 'POST' })
         .then(({ ticket }) => {
-          if (cancelled) return
+          if (!isCurrentSession()) return
           source = new EventSource(`/api/v1/events?ticket=${encodeURIComponent(ticket)}`)
 
           // Listen on generic message (unnamed events)

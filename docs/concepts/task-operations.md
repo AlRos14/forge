@@ -155,3 +155,17 @@ member controls, review policy or existing WorkUnit. Prerequisite review waits
 are shown separately as dependent work. The evidence disclosure counts both
 individual records and grouped reasons. These UI actions navigate to current
 controls; they do not assign a reviewer, resolve a conflict or launch work.
+
+
+### Session expiry and history reads
+
+Concurrent browser requests share token refresh. A late 401 from an older token
+reuses the refreshed credential once; rejection of a fresh token ends the session
+and closes its SSE/query activity. Responses and refresh results from a previous
+login cannot replace the current login or populate its query cache. Explicit
+Authorization headers remain independent of browser credential refresh. HTTP
+401/403 query failures are terminal rather than automatically retried.
+
+V205 indexes Task Execution history by Task, creation time and ID. History
+pagination retains its existing order and scope while loading only the selected
+page instead of sorting every frozen prompt/configuration payload.

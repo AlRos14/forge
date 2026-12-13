@@ -74,24 +74,36 @@ async function apiResponse(path: string, init?: ApiFetchInit): Promise<Response>
     return h
   }
 
-  let response = await fetch(url, {
-    ...fetchInit,
-    headers: makeHeaders(),
-  })
+  const original = useAuthStore.getState()
+  const sessionEpoch = original.sessionEpoch
+  const sentToken = original.accessToken
+  const explicitAuthorization = new Headers(headers).has('authorization')
+  const requireSameSession = () => {
+    if (useAuthStore.getState().sessionEpoch !== sessionEpoch) {
+      throw new ApiError('Authentication session changed', 401)
+    }
+  }
+  let response = await fetch(url, { ...fetchInit, headers: makeHeaders() })
+  requireSameSession()
 
-  if (response.status === 401) {
+  if (response.status === 401 && !explicitAuthorization) {
     let newToken: string
     try {
-      newToken = await refreshAccess()
+      // A slow 401 may belong to a token another request already replaced.
+      // Reuse that token rather than rotating credentials and SSE again.
+      const currentToken = useAuthStore.getState().accessToken
+      newToken = currentToken && currentToken !== sentToken ? currentToken : await refreshAccess()
     } catch {
-      useAuthStore.getState().clearAuth()
-      window.location.href = '/login'
+      if (useAuthStore.getState().sessionEpoch === sessionEpoch) useAuthStore.getState().clearAuth()
       throw new ApiError('Unauthorized', 401)
     }
-    response = await fetch(url, {
-      ...fetchInit,
-      headers: makeHeaders(newToken),
-    })
+    requireSameSession()
+    response = await fetch(url, { ...fetchInit, headers: makeHeaders(newToken) })
+    requireSameSession()
+    if (response.status === 401 && useAuthStore.getState().accessToken === newToken) {
+      useAuthStore.getState().clearAuth()
+      throw new ApiError('Unauthorized', 401)
+    }
   }
 
   if (!response.ok) {

@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { QueryClient } from '@tanstack/react-query'
 import type { ForgeEvent, PublicEventType } from '@/types/generated'
-import { routeSsePayload } from './sse'
+import { routeSsePayload, useSSE } from './sse'
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { useAuthStore } from '@/stores/auth'
+import type { UserResponse } from '@/types/generated'
 
 function event(event_type: string, fields: Partial<ForgeEvent> = {}): ForgeEvent {
   return {
@@ -322,4 +325,57 @@ describe('routeSsePayload', () => {
       )
     }
   })
+})
+
+it('closes the old SSE stream and ignores queued invalidations immediately after logout', async () => {
+  const sources: Array<{
+    onmessage: ((event: MessageEvent<string>) => void) | null
+    close: ReturnType<typeof vi.fn>
+  }> = []
+  class TestEventSource {
+    onmessage: ((event: MessageEvent<string>) => void) | null = null
+    onerror = null
+    onopen = null
+    close = vi.fn()
+    addEventListener = vi.fn()
+    constructor() {
+      sources.push(this)
+    }
+  }
+  vi.stubGlobal('EventSource', TestEventSource)
+  const fetch = vi.spyOn(window, 'fetch').mockResolvedValue(new Response('{"ticket":"single-use"}'))
+  useAuthStore
+    .getState()
+    .setAuth(
+      {
+        access_token: 'browser-token',
+        refresh_token: 'refresh',
+        token_type: 'Bearer',
+        expires_in: 3600,
+      },
+      { id: 'user' } as UserResponse,
+    )
+  const { queryClient, invalidateQueries } = createMocks()
+  const hook = renderHook(() =>
+    useSSE(
+      queryClient,
+      useAuthStore((state) => state.accessToken),
+    ),
+  )
+  try {
+    await waitFor(() => expect(sources).toHaveLength(1))
+    const queued = sources[0].onmessage!
+    act(() => {
+      useAuthStore.getState().clearAuth()
+      queued(new MessageEvent('message', { data: JSON.stringify(event('events.resync_required')) }))
+    })
+    expect(invalidateQueries).not.toHaveBeenCalled()
+    expect(sources[0].close).toHaveBeenCalled()
+    expect(fetch).toHaveBeenCalledTimes(1)
+  } finally {
+    hook.unmount()
+    useAuthStore.getState().clearAuth()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  }
 })

@@ -102,7 +102,7 @@ jobs:
           pnpm build
       - name: Verify work navigation
         working-directory: web
-        run: pnpm exec vitest run src/components/task-detail/work-unit-navigator.test.tsx src/components/task-detail/task-work-management.test.tsx src/components/task-detail/task-coordination-status.test.ts src/components/task-detail/task-journey.test.ts src/components/task-detail/task-journey-panel.test.tsx src/pages/TaskDetailPage.test.tsx --maxWorkers=1
+        run: pnpm exec vitest run src/api/client.test.ts src/api/query-retry.test.ts src/api/sse.test.ts src/components/task-detail/work-unit-navigator.test.tsx src/components/task-detail/task-work-management.test.tsx src/components/task-detail/task-coordination-status.test.ts src/components/task-detail/task-journey.test.ts src/components/task-detail/task-journey-panel.test.tsx src/pages/TaskDetailPage.test.tsx --maxWorkers=1
       - name: Package exact frontend
         run: |
           mkdir -p web-bundle/web
@@ -129,6 +129,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+      - name: Execution history index
+        run: cargo test --locked -p db --lib execution_task_history_pagination_uses_order_index
       - name: Answered decision supersession
         run: cargo test --locked -p db --lib review_range_answered_current_question_retires_stale_equivalent_without_copying_answer
       - name: Historical review questions and source authority
