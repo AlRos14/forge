@@ -16,7 +16,7 @@ use db::{
     CreateExecution, CreateProject, CreateRepo, CreateRoleMembership, CreateTask, CreateTaskRole,
     CreateWorkUnit, CreateWorkUnitExecution, CreateWorkUnitIntegration, CreateWorkUnitWorkspace,
     CreateWorkspace, CreateWorkspaceGroup, CreateWorkspaceLease, DaemonRepo, DaemonStatus,
-    ExecutionRepo, ExecutionStatus, IngestRangeReport, ProjectRepo, RepoRepo,
+    DomainEventRepo, ExecutionRepo, ExecutionStatus, IngestRangeReport, ProjectRepo, RepoRepo,
     ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint, ReviewCheckpointReason,
     ReviewCheckpointRepo, ReviewCheckpointState, ReviewFinding, ReviewFindingLocation,
     ReviewFindingResolution, ReviewFindingSeverity, ReviewLedgerRepo, ReviewLocationAttribution,
@@ -2932,4 +2932,45 @@ async fn non_correction_recheck_retains_the_frozen_range() {
         Some(fixture.base_commit.as_str())
     );
     assert_eq!(recheck.head_commit, fixture.boundary_head);
+}
+
+
+#[tokio::test]
+async fn unchanged_coverage_does_not_republish_committed_hints() {
+    let fixture = fixture().await;
+    let bus = Arc::new(EventBus::new(128));
+    let mut receiver = bus.subscribe();
+    let scheduler = ReviewScheduler::new(Arc::clone(&fixture.db), fixture.workspace_root.path().to_path_buf()).with_event_bus(bus);
+    scheduler.reconcile_task(&fixture.task_id).await.unwrap();
+    let mut first = Vec::new();
+    while let Ok(hint) = receiver.try_recv() {
+        if hint.event_type == "domain_event.committed" {
+            let event = DomainEventRepo::get_event(&*fixture.db, &hint.entity_id).await.unwrap().unwrap();
+            if event.event_type == "review.coverage_changed" { first.push(event.id); }
+        }
+    }
+    assert!(!first.is_empty(), "the first coverage change must be delivered");
+    assert_eq!(first.iter().collect::<std::collections::HashSet<_>>().len(), first.len());
+    let revision = coverage_revision(&fixture).await;
+    scheduler.reconcile_task(&fixture.task_id).await.unwrap();
+    assert_eq!(coverage_revision(&fixture).await, revision);
+    while let Ok(hint) = receiver.try_recv() {
+        if hint.event_type == "domain_event.committed" {
+            let event = DomainEventRepo::get_event(&*fixture.db, &hint.entity_id).await.unwrap().unwrap();
+            assert_ne!(event.event_type, "review.coverage_changed", "unchanged coverage must not wake browsers again");
+        }
+    }
+    // Advancing the disposable fixture's projection still delivers a new revision.
+    sqlx::query("UPDATE task_review_coverage_state SET revision=revision+1 WHERE task_id=? AND repo_id=?")
+        .bind(&fixture.task_id).bind(&fixture.repo_id).execute(fixture.db.pool()).await.unwrap();
+    scheduler.reconcile_task(&fixture.task_id).await.unwrap();
+    let mut changed = Vec::new();
+    while let Ok(hint) = receiver.try_recv() {
+        if hint.event_type == "domain_event.committed" {
+            let event = DomainEventRepo::get_event(&*fixture.db, &hint.entity_id).await.unwrap().unwrap();
+            if event.event_type == "review.coverage_changed" { changed.push(event.id); }
+        }
+    }
+    assert!(!changed.is_empty(), "a genuinely newer revision must still be delivered");
+    assert!(changed.iter().all(|id| !first.contains(id)));
 }

@@ -169,3 +169,10 @@ Authorization headers remain independent of browser credential refresh. HTTP
 V205 indexes Task Execution history by Task, creation time and ID. History
 pagination retains its existing order and scope while loading only the selected
 page instead of sorting every frozen prompt/configuration payload.
+
+
+Review coverage publishes a wakeup only for a newly committed coverage event.
+Periodic reconciliation of the same revision preserves its durable event without
+re-announcing it. Browser streams ignore repeated immutable event IDs with a
+bounded per-connection cache; runtime hints remain live. A successful SSE
+connection refreshes active snapshots to recover changes missed across reconnects.

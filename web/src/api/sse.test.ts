@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { QueryClient } from '@tanstack/react-query'
 import type { ForgeEvent, PublicEventType } from '@/types/generated'
-import { routeSsePayload, useSSE } from './sse'
+import { routeSsePayload, useSSE, createEventDeduplicator } from './sse'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { useAuthStore } from '@/stores/auth'
 import type { UserResponse } from '@/types/generated'
@@ -344,17 +344,15 @@ it('closes the old SSE stream and ignores queued invalidations immediately after
   }
   vi.stubGlobal('EventSource', TestEventSource)
   const fetch = vi.spyOn(window, 'fetch').mockResolvedValue(new Response('{"ticket":"single-use"}'))
-  useAuthStore
-    .getState()
-    .setAuth(
-      {
-        access_token: 'browser-token',
-        refresh_token: 'refresh',
-        token_type: 'Bearer',
-        expires_in: 3600,
-      },
-      { id: 'user' } as UserResponse,
-    )
+  useAuthStore.getState().setAuth(
+    {
+      access_token: 'browser-token',
+      refresh_token: 'refresh',
+      token_type: 'Bearer',
+      expires_in: 3600,
+    },
+    { id: 'user' } as UserResponse,
+  )
   const { queryClient, invalidateQueries } = createMocks()
   const hook = renderHook(() =>
     useSSE(
@@ -378,4 +376,16 @@ it('closes the old SSE stream and ignores queued invalidations immediately after
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   }
+})
+
+it('deduplicates immutable delivery IDs without suppressing new revisions or runtime hints', () => {
+  const accept = createEventDeduplicator(2)
+  const first = event('review.coverage_changed', { event_id: 'revision-a' })
+  expect(accept(first)).toBe(true)
+  expect(accept(first)).toBe(false)
+  expect(accept(event('review.coverage_changed', { event_id: 'revision-b' }))).toBe(true)
+  expect(accept(event('operations.status_changed'))).toBe(true)
+  expect(accept(event('operations.status_changed'))).toBe(true)
+  expect(accept(event('review.coverage_changed', { event_id: 'revision-c' }))).toBe(true)
+  expect(accept(first)).toBe(true)
 })

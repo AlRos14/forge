@@ -1849,8 +1849,11 @@ impl ReviewScheduler {
                 coverage.revision
             )),
         );
+        let event_id = event.id.clone();
         let committed = DomainEventRepo::append_event(&*self.db, event).await?;
-        if let Some(event_bus) = self.event_bus.as_deref() {
+        // Reconciliation reuses an immutable event for an unchanged revision.
+        // Republishing that replay makes every browser refetch the whole Task.
+        if committed.id == event_id && let Some(event_bus) = self.event_bus.as_deref() {
             DomainEventService::publish_committed_hint(event_bus, &committed);
         }
         Ok(())

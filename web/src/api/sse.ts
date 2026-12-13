@@ -321,11 +321,24 @@ export function routeSsePayload(
   }
 }
 
+/** Domain event IDs are immutable; runtime hints without an ID remain live. */
+export function createEventDeduplicator(limit = 2048) {
+  const seen = new Set<string>()
+  return (payload: SsePayload): boolean => {
+    if (!payload.event_id) return true
+    if (seen.has(payload.event_id)) return false
+    seen.add(payload.event_id)
+    if (seen.size > limit) seen.delete(seen.values().next().value!)
+    return true
+  }
+}
+
 export function useSSE(queryClient: QueryClient, accessToken: string | null): void {
   useEffect(() => {
     if (!accessToken) return
 
     let cancelled = false
+    const acceptEvent = createEventDeduplicator()
     const sessionEpoch = useAuthStore.getState().sessionEpoch
     const isCurrentSession = () =>
       !cancelled &&
@@ -338,7 +351,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
     const handleEvent = (event: MessageEvent<string>) => {
       if (!isCurrentSession()) return
       const payload = parseSseData(event.data)
-      if (!payload) return
+      if (!payload || !acceptEvent(payload)) return
       routeSsePayload(payload, queryClient, {
         dispatch: (name, detail) => {
           window.dispatchEvent(new CustomEvent(name, { detail }))
@@ -448,7 +461,10 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
           }
 
           source.onopen = () => {
+            if (!isCurrentSession()) return
             backoffMs = 1000
+            // Recover any changes missed between a snapshot and (re)subscription.
+            invalidateAllActiveQueries(queryClient)
           }
         })
         .catch(() => {

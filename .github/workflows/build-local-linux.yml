@@ -70,6 +70,7 @@ jobs:
         run: |
           mkdir -p bundle/web
           cp target/debug/forge target/debug/forge-ctl bundle/
+          strip --strip-debug bundle/forge bundle/forge-ctl
           cp -R web/dist bundle/web/dist
           git rev-parse HEAD > bundle/SOURCE_REVISION
           tar -czf forge-linux-x86_64.tar.gz -C bundle .

@@ -8,6 +8,8 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Unchanged review coverage no longer republishes old committed wakeups. The
+  browser ignores duplicate durable event IDs and resynchronizes on SSE connection.
 - Browser API requests reuse a concurrently refreshed token instead of rotating
   credentials again for delayed 401 responses. Rejected fresh credentials end the
   session, protected queries and SSE; authentication failures are not query retries.
