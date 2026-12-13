@@ -625,9 +625,9 @@ impl OrchestratorRuntime {
 
     async fn recover_terminal_wakes(&self, limit: i64) -> Result<()> {
         let event_ids: Vec<String> = sqlx::query_scalar(TERMINAL_WAKE_RECOVERY_SQL)
-        .bind(limit.clamp(1, 100))
-        .fetch_all(self.db.pool())
-        .await?;
+            .bind(limit.clamp(1, 100))
+            .fetch_all(self.db.pool())
+            .await?;
         for id in event_ids {
             if let Some(event) = DomainEventRepo::get_event(&*self.db, &id).await? {
                 Box::pin(self.reconcile_orchestrator_terminal(&event)).await?;

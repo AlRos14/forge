@@ -18,6 +18,8 @@ source version is 0.9.3.
   session, protected queries and SSE; authentication failures are not query retries.
 - V205 adds an ordered Task Execution history index so pagination does not sort
   frozen prompts and configuration from the entire Task history.
+- Task Execution statistics avoid materializing frozen prompt/configuration
+  payloads when calculating the existing runtime and usage totals.
 
 
 - Current situation now shows reviewer and integration blockers ahead of recorded

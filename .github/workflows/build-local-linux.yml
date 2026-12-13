@@ -66,6 +66,10 @@ jobs:
         env:
           FORGE_SKIP_WEB_BUILD: '1'
         run: cargo test --locked -p services --lib coordinator_availability
+      - name: Task execution statistics regression
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: cargo test --locked -p api --test execution_controls task_response_exposes_execution_aggregates_without_latest_identity
       - name: Package
         run: |
           mkdir -p bundle/web

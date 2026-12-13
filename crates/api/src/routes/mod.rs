@@ -466,7 +466,8 @@ async fn task_execution_observability(
 ) -> std::result::Result<api_types::TaskExecutionObservability, db::DbError> {
     let row = sqlx::query(
         "WITH task_executions AS (
-             SELECT * FROM execution WHERE task_id = ?
+             SELECT id, status, stopped_at, updated_at, created_at
+             FROM execution WHERE task_id = ?
          ),
          usage_totals AS (
              SELECT
