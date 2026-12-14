@@ -121,7 +121,10 @@ impl TaskCoordinationService {
         .await?;
         let recoverable = eligible_kind
             && ((request.state == TaskCoordinationRequestState::Failed
-                && (is_budget_failure(&request) || owner_failure || budget_policy_failure || has_prior))
+                && (is_budget_failure(&request)
+                    || owner_failure
+                    || budget_policy_failure
+                    || has_prior))
                 || applying);
         let reason = if applied {
             "The saved coordinator decision was applied. Its earlier failure is preserved."

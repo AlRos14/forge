@@ -35,6 +35,7 @@ export function TaskReviewCoveragePanel({
   taskId,
   projectPolicy,
   canManage = false,
+  workUnitsState = 'loaded',
   workUnits = [],
   agents = [],
   members = [],
@@ -47,6 +48,7 @@ export function TaskReviewCoveragePanel({
   taskId: string
   projectPolicy?: ProjectReviewPolicyResponse | null
   canManage?: boolean
+  workUnitsState?: 'loading' | 'error' | 'loaded'
   workUnits?: WorkUnitResponse[]
   agents?: AgentResponse[]
   members?: ProjectMemberResponse[]
@@ -91,20 +93,24 @@ export function TaskReviewCoveragePanel({
     : []
   const renderCheckpoint = (checkpoint: ReviewCheckpointResponse) => {
     const reviewers = workUnits.filter((unit) => checkpoint.review_work_unit_ids.includes(unit.id))
-    const running = ['pending', 'in_review'].includes(checkpoint.state)
-      ? reviewers.filter((unit) => unit.readiness.active_execution_ids.length > 0)
-      : []
+    const running =
+      workUnitsState === 'loaded' && ['pending', 'in_review'].includes(checkpoint.state)
+        ? reviewers.filter((unit) => unit.readiness.active_execution_ids.length > 0)
+        : []
     const covered =
       recovery.find((item) => item.checkpointId === checkpoint.id)?.coveredResults ?? []
-    const stage = running.length
-      ? 'Independent review is running'
-      : checkpoint.state === 'reviewed'
-        ? 'Independent report recorded'
-        : checkpoint.state === 'blocked'
-          ? 'Independent review is blocked'
-          : ['queued', 'pending', 'in_review'].includes(checkpoint.state)
-            ? 'Independent review is waiting to start'
-            : 'Review checkpoint ended'
+    const stage =
+      workUnitsState !== 'loaded' && ['pending', 'in_review'].includes(checkpoint.state)
+        ? 'Review activity is not available'
+        : running.length
+          ? 'Independent review is running'
+          : checkpoint.state === 'reviewed'
+            ? 'Independent report recorded'
+            : checkpoint.state === 'blocked'
+              ? 'Independent review is blocked'
+              : ['queued', 'pending', 'in_review'].includes(checkpoint.state)
+                ? 'Independent review is waiting to start'
+                : 'Review checkpoint ended'
     return (
       <div
         key={checkpoint.id}

@@ -469,7 +469,7 @@ it('shows the screenshot review block ahead of queued team recovery and opens it
     within(screen.getByRole('status')).getByText(/Independent review is blocked/i),
   ).toBeTruthy()
   const actions = screen.getByRole('region', { name: 'Actions needed to continue' })
-  expect(within(actions).getByText('Needs intervention · 3 items')).toBeTruthy()
+  expect(within(actions).getByText('Team progress and actions · 3 items')).toBeTruthy()
   expect(
     within(actions).getByText(/Reconciliation integrated; independent review pending/i),
   ).toBeTruthy()

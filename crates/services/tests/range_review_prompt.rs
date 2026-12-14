@@ -2206,8 +2206,17 @@ async fn complete_range_human_answer_with_note(
     note: Option<&str>,
     simulate_owner_failure: bool,
 ) -> db::HumanDecisionRequest {
-    complete_range_human_answer_with_policy(fixture, service, paused, answer_option, note,
-        None, simulate_owner_failure.then_some("review_correction_owner_active"), true).await
+    complete_range_human_answer_with_policy(
+        fixture,
+        service,
+        paused,
+        answer_option,
+        note,
+        None,
+        simulate_owner_failure.then_some("review_correction_owner_active"),
+        true,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2369,14 +2378,28 @@ async fn complete_range_human_answer_with_policy(
         .expect("resume Execution reads")
         .expect("resume Execution exists");
     if let Some(policy) = policy_change {
-        let current = ReviewPolicyRepo::get_current_task_review_policy(&*fixture.db, &fixture.task_id)
-            .await.unwrap().unwrap();
-        ReviewPolicyRepo::write_task_review_policy(&*fixture.db, WriteTaskReviewPolicy {
-            task_id: fixture.task_id.clone(), expected_revision: Some(current.revision),
-            policy, digest: digest('9'), source: ReviewPolicySource::Owner,
-            created_by_user_id: owner.id().to_owned(), gate_revisions: Vec::new(),
-            initial_bases: Vec::new(), events: Vec::new(), created_at: now_rfc3339(),
-        }).await.unwrap();
+        let current =
+            ReviewPolicyRepo::get_current_task_review_policy(&*fixture.db, &fixture.task_id)
+                .await
+                .unwrap()
+                .unwrap();
+        ReviewPolicyRepo::write_task_review_policy(
+            &*fixture.db,
+            WriteTaskReviewPolicy {
+                task_id: fixture.task_id.clone(),
+                expected_revision: Some(current.revision),
+                policy,
+                digest: digest('9'),
+                source: ReviewPolicySource::Owner,
+                created_by_user_id: owner.id().to_owned(),
+                gate_revisions: Vec::new(),
+                initial_bases: Vec::new(),
+                events: Vec::new(),
+                created_at: now_rfc3339(),
+            },
+        )
+        .await
+        .unwrap();
     }
     if let Some(failure_code) = failure_code {
         let failed = TaskCoordinationRepo::update_task_coordination_request(
@@ -2405,15 +2428,24 @@ async fn complete_range_human_answer_with_policy(
             .expect("saved Human continuation recovery reads");
         assert_eq!(recovery.can_retry, expect_retry, "{}", recovery.reason);
         if !expect_retry {
-            let rejected = service.retry_saved_triage(&fixture.task_id, &failed.id, owner.id(),
-                api_types::RetrySavedTriageRequest {
-                    expected_task_version: recovery.task_version,
-                    expected_request_version: recovery.request_version,
-                    expected_limits_version: recovery.limits_version,
-                    reason: "Must reject changed review authority".to_owned(),
-                    idempotency_key: "incompatible-policy".to_owned(),
-                }).await;
-            assert!(rejected.is_err(), "database guard must also reject the retry");
+            let rejected = service
+                .retry_saved_triage(
+                    &fixture.task_id,
+                    &failed.id,
+                    owner.id(),
+                    api_types::RetrySavedTriageRequest {
+                        expected_task_version: recovery.task_version,
+                        expected_request_version: recovery.request_version,
+                        expected_limits_version: recovery.limits_version,
+                        reason: "Must reject changed review authority".to_owned(),
+                        idempotency_key: "incompatible-policy".to_owned(),
+                    },
+                )
+                .await;
+            assert!(
+                rejected.is_err(),
+                "database guard must also reject the retry"
+            );
             finish_coordinator_attempt(&fixture.db, &execution_id).await;
             return answered.decision;
         }
@@ -3019,12 +3051,12 @@ async fn hold_use_rechecks_revoked_authority_at_the_write() {
     );
 }
 
-
 #[tokio::test]
 async fn human_correct_budget_extension_reuses_exact_saved_answer_and_execution() {
     for saved_failure in [false, true] {
         let fixture = mixed_fixture().await;
-        let service = TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+        let service =
+            TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
         let original = request(&fixture).await;
         let p2 = mixed_p2_finding(&fixture).await;
         finish_range_triage(&fixture, &service, &original, json!([
@@ -3034,31 +3066,77 @@ async fn human_correct_budget_extension_reuses_exact_saved_answer_and_execution(
         let mut policy = policy_document();
         policy.max_checkpoints_per_repo = 64;
         let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM execution WHERE task_id=?")
-            .bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();
-        let decision = complete_range_human_answer_with_policy(&fixture, &service, &original,
-            "correct", Some("Preserve Human constraints"), Some(policy),
-            saved_failure.then_some("review.correction_batch_rejected"), true).await;
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+        let decision = complete_range_human_answer_with_policy(
+            &fixture,
+            &service,
+            &original,
+            "correct",
+            Some("Preserve Human constraints"),
+            Some(policy),
+            saved_failure.then_some("review.correction_batch_rejected"),
+            true,
+        )
+        .await;
         let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM execution WHERE task_id=?")
-            .bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();
-        assert_eq!(after, before + 1, "only the original Human-resume Execution exists");
-        let batch: (String, String) = sqlx::query_as("SELECT source_id,finding_ids_json FROM review_correction_batch WHERE task_id=?")
-            .bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();
+            .bind(&fixture.task_id)
+            .fetch_one(fixture.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            after,
+            before + 1,
+            "only the original Human-resume Execution exists"
+        );
+        let batch: (String, String) = sqlx::query_as(
+            "SELECT source_id,finding_ids_json FROM review_correction_batch WHERE task_id=?",
+        )
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
         assert_eq!(batch.0, decision.id);
-        assert_eq!(serde_json::from_str::<Vec<String>>(&batch.1).unwrap(), vec![fixture.finding_id.clone()]);
-        let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_correction_link WHERE task_id=?")
-            .bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&batch.1).unwrap(),
+            vec![fixture.finding_id.clone()]
+        );
+        let links: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM review_correction_link WHERE task_id=?")
+                .bind(&fixture.task_id)
+                .fetch_one(fixture.db.pool())
+                .await
+                .unwrap();
         assert_eq!(links, 2, "one previous P2 and one exact Human-approved P1");
-        let consumed: i64 = sqlx::query_scalar("SELECT consumed FROM task_rework_consumption WHERE task_id=?")
-            .bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();
-        assert_eq!(consumed, 2, "checkpoint increase refunds no correction budget");
+        let consumed: i64 =
+            sqlx::query_scalar("SELECT consumed FROM task_rework_consumption WHERE task_id=?")
+                .bind(&fixture.task_id)
+                .fetch_one(fixture.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            consumed, 2,
+            "checkpoint increase refunds no correction budget"
+        );
     }
 }
 
 #[tokio::test]
 async fn human_correct_budget_extension_rejects_other_policy_changes_and_unrelated_failures() {
-    for change in ["risk", "quorum", "human", "role", "trigger", "decrease", "unrelated_failure"] {
+    for change in [
+        "risk",
+        "quorum",
+        "human",
+        "role",
+        "trigger",
+        "decrease",
+        "unrelated_failure",
+    ] {
         let fixture = mixed_fixture().await;
-        let service = TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+        let service =
+            TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
         let original = request(&fixture).await;
         let p2 = mixed_p2_finding(&fixture).await;
         finish_range_triage(&fixture, &service, &original, json!([
@@ -3076,20 +3154,50 @@ async fn human_correct_budget_extension_rejects_other_policy_changes_and_unrelat
             "decrease" => policy.max_checkpoints_per_repo = 6,
             _ => {}
         }
-        let decision = complete_range_human_answer_with_policy(&fixture, &service, &original,
-            "correct", None, Some(policy), Some(if change == "unrelated_failure" {
+        let decision = complete_range_human_answer_with_policy(
+            &fixture,
+            &service,
+            &original,
+            "correct",
+            None,
+            Some(policy),
+            Some(if change == "unrelated_failure" {
                 "coordination.plan_invalid"
-            } else { "review.correction_batch_rejected" }), false).await;
+            } else {
+                "review.correction_batch_rejected"
+            }),
+            false,
+        )
+        .await;
         let stored = db::HumanDecisionRepo::get_human_decision_request(&*fixture.db, &decision.id)
-            .await.unwrap().unwrap();
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.answered_option_id.as_deref(), Some("correct"));
-        let batches: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_correction_batch WHERE task_id=?")
-            .bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();
-        assert_eq!(batches, 0, "{change} must not create Human correction effects");
-        let owner: String = sqlx::query_scalar("SELECT owner_id FROM project WHERE id=(SELECT project_id FROM task WHERE id=?)")
-            .bind(&fixture.task_id).fetch_one(fixture.db.pool()).await.unwrap();
+        let batches: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM review_correction_batch WHERE task_id=?")
+                .bind(&fixture.task_id)
+                .fetch_one(fixture.db.pool())
+                .await
+                .unwrap();
+        assert_eq!(
+            batches, 0,
+            "{change} must not create Human correction effects"
+        );
+        let owner: String = sqlx::query_scalar(
+            "SELECT owner_id FROM project WHERE id=(SELECT project_id FROM task WHERE id=?)",
+        )
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
         let overview = service.overview(&fixture.task_id, &owner).await.unwrap();
-        assert!(overview.blockers.iter().any(|blocker| blocker.code == "coordination.human_continuation_failed"),
-            "failed answered continuation stays visible: {change}");
+        assert!(
+            overview
+                .blockers
+                .iter()
+                .any(|blocker| blocker.code == "coordination.human_continuation_failed"),
+            "failed answered continuation stays visible: {change}"
+        );
     }
 }

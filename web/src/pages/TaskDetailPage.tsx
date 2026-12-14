@@ -1457,6 +1457,7 @@ export function TaskDetailPage({
           <TaskReviewCoveragePanel
             taskId={task.id}
             focusedCheckpointId={focusedCheckpointId}
+            workUnitsState={workUnitsState}
             workUnits={workUnits}
             agents={agents}
             members={members}
