@@ -4854,8 +4854,18 @@ fn orchestrator_action_examples(
         ],
     };
     if let Some(source) = context["review_report_repair"]["source_execution_id"].as_str() {
-        response.actions.retain(|action| matches!(action, OrchestratorAction::Message { .. } | OrchestratorAction::Proposal { .. }));
-        response.actions.insert(0, OrchestratorAction::RepairReviewReport { source_execution_id: source.to_owned() });
+        response.actions.retain(|action| {
+            matches!(
+                action,
+                OrchestratorAction::Message { .. } | OrchestratorAction::Proposal { .. }
+            )
+        });
+        response.actions.insert(
+            0,
+            OrchestratorAction::RepairReviewReport {
+                source_execution_id: source.to_owned(),
+            },
+        );
     }
     response
 }

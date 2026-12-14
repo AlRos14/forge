@@ -2384,11 +2384,18 @@ mod tests {
         .await;
         // Preserve a real v3 override under the historical V110 guard. Current
         // v4 admission is deliberately available only after the forward migration.
-        let legacy_version:i64=sqlx::query_scalar("SELECT version FROM task WHERE id=?")
-            .bind(&v110_task_id).fetch_one(db.pool()).await.unwrap();
-        let legacy_ref:String=sqlx::query_scalar("SELECT failure_ref FROM task_failure_retry_receipt WHERE id=?")
-            .bind(&v110_receipt_id).fetch_one(db.pool()).await.unwrap();
-        let legacy_digest=hex::encode(Sha256::digest(POLICY_CANONICAL_V3.as_bytes()));
+        let legacy_version: i64 = sqlx::query_scalar("SELECT version FROM task WHERE id=?")
+            .bind(&v110_task_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let legacy_ref: String =
+            sqlx::query_scalar("SELECT failure_ref FROM task_failure_retry_receipt WHERE id=?")
+                .bind(&v110_receipt_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let legacy_digest = hex::encode(Sha256::digest(POLICY_CANONICAL_V3.as_bytes()));
         let legacy_event=DomainEventRepo::append_event(&*db,CreateDomainEvent {
             id:new_uuid_v4(),event_type:"task.retry_override_authorized".to_owned(),entity_type:"task".to_owned(),entity_id:v110_task_id.clone(),
             actor_type:"human".to_owned(),actor_id:Some(user_id.clone()),scope_type:"task".to_owned(),scope_id:v110_task_id.clone(),

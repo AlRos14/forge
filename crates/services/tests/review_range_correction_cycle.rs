@@ -3565,9 +3565,13 @@ async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject()
         &f.boundary_integration_id,
     )
     .await;
-    AgentRepo::set_paused(&*f.db, &f.reviewer_id, true).await.unwrap();
+    AgentRepo::set_paused(&*f.db, &f.reviewer_id, true)
+        .await
+        .unwrap();
     run_dispatch(&f, Arc::new(task_service(&f))).await.unwrap();
-    AgentRepo::set_paused(&*f.db, &f.reviewer_id, false).await.unwrap();
+    AgentRepo::set_paused(&*f.db, &f.reviewer_id, false)
+        .await
+        .unwrap();
     let service = task_service(&f);
     let first = service
         .launch_work_unit_execution(
