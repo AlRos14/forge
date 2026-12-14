@@ -746,7 +746,7 @@ export function deriveCoordinationNextAction(
             )
             ? 'An Agent is reconciling integration conflicts.'
             : 'Reconciliation work is waiting to start.'
-          : 'Integration recovery is queued or being planned.',
+          : 'Integration recovery is pending.',
       detail:
         'The recovery stages below show the recorded plan, reconciliation, integration and review waits. Active Execution counts indicate whether an Agent is running; queued work is not active work.',
       owner: 'Forge',
