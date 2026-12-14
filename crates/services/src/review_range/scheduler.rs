@@ -1106,7 +1106,7 @@ impl ReviewScheduler {
                 ));
             }
         }
-        let base_commit = existing_checkpoint
+        let mut base_commit = existing_checkpoint
             .as_ref()
             .and_then(|checkpoint| checkpoint.base_commit.clone())
             .or_else(|| {
@@ -1116,6 +1116,15 @@ impl ReviewScheduler {
                     .or(coverage.base_commit.as_deref())
                     .map(str::to_owned)
             });
+        // Select the full correction/recovery range before choosing its
+        // independent reviewer, not only when freezing the range afterward.
+        if reason != ReviewCheckpointReason::Recheck {
+            if let Some(correction_base) =
+                self.correction_review_base(task_id, repo_id, head).await?
+            {
+                base_commit = Some(correction_base);
+            }
+        }
         // Availability/attribution failures belong to their exact attempt.
         // Recompute them from current authority and this range; only intrinsic
         // base failures may prevent evaluating a new checkpoint.

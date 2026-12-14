@@ -3414,6 +3414,16 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
         review_base, f.base_commit,
         "a recovered failed boundary must be reviewed from the Task base"
     );
+    let retains_boundary_contributor: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM review_checkpoint checkpoint JOIN review_range_contributor contributor ON contributor.range_id=checkpoint.range_id WHERE checkpoint.task_id=? AND checkpoint.head_commit=? AND checkpoint.state IN ('pending','in_review') AND contributor.execution_id=?)",
+    )
+    .bind(&f.task_id)
+    .bind(&reconciled)
+    .bind(&f.boundary_execution_id)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    assert!(retains_boundary_contributor, "reviewer independence must cover the full frozen range, including the original boundary");
     publish_range_review(
         &f,
         &f.base_commit,
