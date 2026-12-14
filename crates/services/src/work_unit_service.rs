@@ -3562,7 +3562,8 @@ impl WorkUnitService {
                 "Integration requires the completed Execution admitted for this WorkUnit revision",
             ));
         }
-        self.verify_integration_recovery_result(work_unit_id, execution_id).await?;
+        self.verify_integration_recovery_result(work_unit_id, execution_id)
+            .await?;
         let repository_revision =
             TaskRepositorySetRepo::get_for_work_unit(&*self.db, work_unit_id, &task.id)
                 .await?

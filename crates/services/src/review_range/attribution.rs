@@ -454,15 +454,22 @@ impl ReviewAttribution {
             }
             let execution = db::ExecutionRepo::get_by_id(&*self.db, &original.execution_id)
                 .await?
-                .ok_or_else(|| ServiceError::invalid_operation("recovered source Execution missing"))?;
+                .ok_or_else(|| {
+                    ServiceError::invalid_operation("recovered source Execution missing")
+                })?;
             let actor = actor_from_execution(&execution.actor_kind, execution.actor_id.as_deref())
                 .ok_or_else(|| ServiceError::invalid_operation("recovered source Actor missing"))?;
-            contributors.entry(("execution".to_owned(), original.execution_id.clone()))
+            contributors
+                .entry(("execution".to_owned(), original.execution_id.clone()))
                 .or_insert_with(|| ReviewRangeContributor {
-                    id: new_uuid_v4(), task_id: task_id.to_owned(), range_id: String::new(),
+                    id: new_uuid_v4(),
+                    task_id: task_id.to_owned(),
+                    range_id: String::new(),
                     work_unit_id: Some(original.work_unit_id.clone()),
-                    execution_id: Some(original.execution_id.clone()), attribution_id: None,
-                    actor, created_at: original.created_at.clone(),
+                    execution_id: Some(original.execution_id.clone()),
+                    attribution_id: None,
+                    actor,
+                    created_at: original.created_at.clone(),
                 });
         }
         let mut contributors = contributors.into_values().collect::<Vec<_>>();

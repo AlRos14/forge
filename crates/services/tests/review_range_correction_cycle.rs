@@ -2391,12 +2391,16 @@ async fn insert_range_triage_request(
         objective: "Triage the exact range report".to_owned(),
         constraints: None,
         acceptance_criteria: Vec::new(),
-        context: Some(serde_json::json!({
-            "authorization_version": 1, "task_version": task_version,
-            "team_digest": digest('5'), "envelope_digest": digest('6'),
-            "review_report_artifact_id": report_id, "review_report_digest": report_digest,
-        }).to_string()),
-    }).expect("typed review brief uses the public context-string contract");
+        context: Some(
+            serde_json::json!({
+                "authorization_version": 1, "task_version": task_version,
+                "team_digest": digest('5'), "envelope_digest": digest('6'),
+                "review_report_artifact_id": report_id, "review_report_digest": report_digest,
+            })
+            .to_string(),
+        ),
+    })
+    .expect("typed review brief uses the public context-string contract");
     sqlx::query(
         "INSERT INTO task_coordination_request (
              id, task_id, authorization_version, mode, brief_json, objective_digest,
@@ -3249,7 +3253,10 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     )
     .await
     .unwrap();
-    let task=TaskRepo::get_by_id(&*f.db,&f.task_id,false).await.unwrap().unwrap();
+    let task = TaskRepo::get_by_id(&*f.db, &f.task_id, false)
+        .await
+        .unwrap()
+        .unwrap();
     let output=serde_json::json!({"schema_version":1,"request_id":request.id,"task_id":f.task_id,"task_version":task.version,"authorization_version":c.authorization_version,"team_digest":c.team_digest,"envelope_digest":c.envelope_digest,"objective_digest":request.objective_digest,
         "work_units":[{"key":"reconcile","title":"Reconcile the exact integration conflict","scope":"Preserve original correction and later Task changes","role":"implementer","assigned_actor":{"kind":"agent","id":f.implementer_id},"parent_key":null,"depends_on":[],"requires_integration":true,"execution_instructions":format!("Merge {source} in this isolated workspace, reconcile conflicts and preserve its ancestry and later Task changes."),"review_subject_key":null,"acceptance":[],"artifact_inputs":[],"repository_ids":[f.repo_id]}],
         "review_policy_digest":digest('f'),"review_checkpoints":[{"key":"recovered-boundary","after_work_unit_keys":["reconcile"],"repository_ids":[f.repo_id],"reason":"Independent review of reconciled security boundary"}]
@@ -3315,15 +3322,29 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     );
     let recovered_integration:String=sqlx::query_scalar("SELECT id FROM work_unit_repository_integration WHERE work_unit_id=? AND outcome IN ('success','unchanged') ORDER BY created_at DESC LIMIT 1").bind(&recovery).fetch_one(f.db.pool()).await.unwrap();
     let contributors = services::review_range::attribution::ReviewAttribution::new(
-        f.db.clone(), f.workspace_root.path().to_path_buf(),
-    ).contributors(&f.task_id, &f.repo_id, &f.base_commit, &reconciled).await.unwrap();
-    assert!(contributors.contributors.iter().any(|c|c.execution_id.as_deref()==Some(execution.as_str())),
-        "independent review must retain the original result Actor as a contributor");
-    ReviewScheduler::new(f.db.clone(),f.workspace_root.path().to_path_buf())
-        .reconcile_task(&f.task_id).await.expect("recovered integrated range schedules independently");
+        f.db.clone(),
+        f.workspace_root.path().to_path_buf(),
+    )
+    .contributors(&f.task_id, &f.repo_id, &f.base_commit, &reconciled)
+    .await
+    .unwrap();
+    assert!(
+        contributors
+            .contributors
+            .iter()
+            .any(|c| c.execution_id.as_deref() == Some(execution.as_str())),
+        "independent review must retain the original result Actor as a contributor"
+    );
+    ReviewScheduler::new(f.db.clone(), f.workspace_root.path().to_path_buf())
+        .reconcile_task(&f.task_id)
+        .await
+        .expect("recovered integrated range schedules independently");
     let review_base:String=sqlx::query_scalar("SELECT base_commit FROM review_checkpoint WHERE task_id=? AND repo_id=? AND head_commit=? AND state='in_review' ORDER BY created_at DESC LIMIT 1")
         .bind(&f.task_id).bind(&f.repo_id).bind(&reconciled).fetch_one(f.db.pool()).await.unwrap();
-    assert_eq!(review_base,f.base_commit,"a recovered failed boundary must be reviewed from the Task base");
+    assert_eq!(
+        review_base, f.base_commit,
+        "a recovered failed boundary must be reviewed from the Task base"
+    );
     publish_range_review(
         &f,
         &f.base_commit,

@@ -60,7 +60,10 @@ impl TaskCoordinationService {
             let known:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration_recovery WHERE source_work_unit_id=? AND source_work_unit_version=? AND authorization_version=?)")
                 .bind(candidate.try_get::<String,_>("work_unit_id")?).bind(candidate.try_get::<i64,_>("version")?).bind(coordination.authorization_version).fetch_one(self.db.pool()).await?;
             if !known {
-                if let Err(error)=self.queue_integration_recovery(task_id,&coordination,&candidate).await {
+                if let Err(error) = self
+                    .queue_integration_recovery(task_id, &coordination, &candidate)
+                    .await
+                {
                     tracing::warn!(%task_id,%error,"one integration source lacks exact recovery pins; independent recoveries remain eligible");
                 }
             }
@@ -70,58 +73,87 @@ impl TaskCoordinationService {
                 AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=i.work_unit_id AND s.outcome='success'))
             ORDER BY EXISTS(SELECT 1 FROM work_unit_integration_recovery parent WHERE parent.recovery_work_unit_id=r.source_work_unit_id) DESC,r.created_at,r.id LIMIT 1")
             .bind(task_id).fetch_optional(self.db.pool()).await?;
-        let Some(id)=id else{return Ok(());};
-        let result=Box::pin(self.advance_recovery_row(&id,&coordination)).await;
-        if let Err(error)=result.as_ref() {
-            self.recovery_progress(&id,"blocked",&error.to_string().chars().take(4000).collect::<String>()).await?;
+        let Some(id) = id else {
+            return Ok(());
+        };
+        let result = Box::pin(self.advance_recovery_row(&id, &coordination)).await;
+        if let Err(error) = result.as_ref() {
+            self.recovery_progress(
+                &id,
+                "blocked",
+                &error.to_string().chars().take(4000).collect::<String>(),
+            )
+            .await?;
         }
         result
     }
 
-    async fn queue_integration_recovery(&self,task_id:&str,coordination:&TaskCoordination,candidate:&sqlx::sqlite::SqliteRow)->Result<String>{
-            let integration_id: String = candidate.try_get("id")?;
-            let unit_id: String = candidate.try_get("work_unit_id")?;
-            let execution_id: String = candidate.try_get("execution_id")?;
-            let rows =
-                WorkUnitRepositoryIntegrationRepo::list_by_work_unit(&*self.db, &unit_id).await?;
-            let mut sources: Vec<RecoverySource> = rows
-                .into_iter()
-                .filter(|r| r.work_unit_integration_id == integration_id)
-                .map(|r| RecoverySource {
-                    repo_id: r.repo_id,
-                    source_sha: r.source_sha,
-                    target_workspace_id: r.target_workspace_id,
-                })
+    async fn queue_integration_recovery(
+        &self,
+        task_id: &str,
+        coordination: &TaskCoordination,
+        candidate: &sqlx::sqlite::SqliteRow,
+    ) -> Result<String> {
+        let integration_id: String = candidate.try_get("id")?;
+        let unit_id: String = candidate.try_get("work_unit_id")?;
+        let execution_id: String = candidate.try_get("execution_id")?;
+        let rows =
+            WorkUnitRepositoryIntegrationRepo::list_by_work_unit(&*self.db, &unit_id).await?;
+        let mut sources: Vec<RecoverySource> = rows
+            .into_iter()
+            .filter(|r| r.work_unit_integration_id == integration_id)
+            .map(|r| RecoverySource {
+                repo_id: r.repo_id,
+                source_sha: r.source_sha,
+                target_workspace_id: r.target_workspace_id,
+            })
+            .collect();
+        // Later repositories of a partial batch may have no child receipt.
+        // Use each immutable result's explicit repository and its one
+        // canonical integration Workspace, never a latest Execution.
+        let results = ExecutionRepo::list_repository_results(&*self.db, &execution_id).await?;
+        let targets = WorkspaceRepo::list_integrations_by_task(&*self.db, task_id).await?;
+        for result in &results {
+            if sources
+                .iter()
+                .any(|source| source.repo_id == result.repo_id)
+            {
+                continue;
+            }
+            let matching: Vec<_> = targets
+                .iter()
+                .filter(|target| target.repo_id == result.repo_id)
                 .collect();
-            // Later repositories of a partial batch may have no child receipt.
-            // Use each immutable result's explicit repository and its one
-            // canonical integration Workspace, never a latest Execution.
-            let results = ExecutionRepo::list_repository_results(&*self.db, &execution_id).await?;
-            let targets=WorkspaceRepo::list_integrations_by_task(&*self.db,task_id).await?;
-            for result in &results {
-                if sources.iter().any(|source|source.repo_id==result.repo_id){continue;}
-                let matching:Vec<_>=targets.iter().filter(|target|target.repo_id==result.repo_id).collect();
-                let [target]=matching.as_slice() else{return Err(invalid_plan("integration recovery requires one exact canonical target Workspace per result repository"));};
-                sources.push(RecoverySource{repo_id:result.repo_id.clone(),source_sha:result.after_sha.clone().ok_or_else(||invalid_plan("integration recovery result commit missing"))?,target_workspace_id:target.id.clone()});
-            }
-            if sources.is_empty() || (!results.is_empty() && results.len() != sources.len()) {
-                return Err(invalid_plan("integration recovery requires exact source/target pins for every result repository"));
-            }
-            let sources_json = canonical_json(&sources)?;
-            let title: String = candidate.try_get("title")?;
-            let role: String = candidate.try_get("role")?;
-            let brief=CoordinationBrief{
+            let [target] = matching.as_slice() else {
+                return Err(invalid_plan("integration recovery requires one exact canonical target Workspace per result repository"));
+            };
+            sources.push(RecoverySource {
+                repo_id: result.repo_id.clone(),
+                source_sha: result
+                    .after_sha
+                    .clone()
+                    .ok_or_else(|| invalid_plan("integration recovery result commit missing"))?,
+                target_workspace_id: target.id.clone(),
+            });
+        }
+        if sources.is_empty() || (!results.is_empty() && results.len() != sources.len()) {
+            return Err(invalid_plan("integration recovery requires exact source/target pins for every result repository"));
+        }
+        let sources_json = canonical_json(&sources)?;
+        let title: String = candidate.try_get("title")?;
+        let role: String = candidate.try_get("role")?;
+        let brief=CoordinationBrief{
                 objective:format!("Recover integration of completed work: {title}"),
                 constraints:Some(format!("This is technical reconciliation within the existing Task authorization. Preserve the completed result and all later Task changes. Create exactly ONE repository WorkUnit using existing role {role:?}, an explicitly eligible Agent, and exactly the pinned repository IDs. No scope/role/member/permission changes, no external actions, no merge to the default branch. The worker must merge EACH exact original source SHA into its own isolated WorkUnit branch, resolve conflicts and commit a result retaining that SHA in ancestry; never modify the original source or Task integration workspace. Do not depend on the original WorkUnit (its integration is the blocked prerequisite). Keep the original P1 decisions; do not ask them again. Plan a review checkpoint after the recovery WorkUnit; Forge independently reviews the integrated range before finalizing the original result. Exact integration: {integration_id}; original WorkUnit: {unit_id}; original result Execution: {execution_id}; source pins: {sources_json}")),
                 acceptance_criteria:vec!["Every original source commit remains in the recovery result ancestry; conflicts and later changes are reconciled and tested.".to_owned(),"Independent review of the exact integrated head passes; no verdict, authority or external action is approved by the coordinator.".to_owned()],
                 context:Some(json!({"integration_recovery_id":integration_id,"original_work_unit_id":unit_id,"original_role":role,"sources":sources}).to_string()),
             };
-            let id = new_uuid_v4();
-            let now = now_rfc3339();
-            sqlx::query("INSERT INTO work_unit_integration_recovery(id,task_id,integration_id,source_work_unit_id,source_execution_id,source_work_unit_version,sources_json,authorization_version,team_digest,envelope_digest,brief_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?) ON CONFLICT DO NOTHING")
+        let id = new_uuid_v4();
+        let now = now_rfc3339();
+        sqlx::query("INSERT INTO work_unit_integration_recovery(id,task_id,integration_id,source_work_unit_id,source_execution_id,source_work_unit_version,sources_json,authorization_version,team_digest,envelope_digest,brief_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?) ON CONFLICT DO NOTHING")
                 .bind(&id).bind(task_id).bind(&integration_id).bind(&unit_id).bind(execution_id).bind(candidate.try_get::<i64,_>("version")?).bind(sources_json)
                 .bind(coordination.authorization_version).bind(&coordination.team_digest).bind(&coordination.envelope_digest).bind(canonical_json(&brief)?).bind(&now).bind(&now).execute(self.db.pool()).await?;
-            Ok(sqlx::query_scalar(
+        Ok(sqlx::query_scalar(
                 "SELECT id FROM work_unit_integration_recovery WHERE source_work_unit_id=? AND authorization_version=?",
             )
             .bind(unit_id).bind(coordination.authorization_version)
@@ -171,7 +203,9 @@ impl TaskCoordinationService {
         } else {
             let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_coordination_request WHERE task_id=? AND state IN ('requested','running') AND idempotency_key!=? AND authorization_version=?)")
                 .bind(&task_id).bind(format!("integration-recovery-plan:{id}")).bind(coordination.authorization_version).fetch_one(self.db.pool()).await?;
-            if busy{return Ok(());}
+            if busy {
+                return Ok(());
+            }
             let brief = serde_json::from_str(&row.try_get::<String, _>("brief_json")?)
                 .map_err(|_| invalid_plan("invalid recovery brief"))?;
             let key = format!("integration-recovery-plan:{id}");
@@ -257,7 +291,12 @@ impl TaskCoordinationService {
             .iter()
             .any(|i| i.outcome == WorkUnitIntegrationOutcome::Success)
         {
-            if integrations.iter().any(|i|matches!(i.outcome,WorkUnitIntegrationOutcome::Failed|WorkUnitIntegrationOutcome::Rejected)) {
+            if integrations.iter().any(|i| {
+                matches!(
+                    i.outcome,
+                    WorkUnitIntegrationOutcome::Failed | WorkUnitIntegrationOutcome::Rejected
+                )
+            }) {
                 return self.recovery_progress(id,"blocked","The recovery integration failed or was rejected; inspect its exact operational failure before continuing.").await;
             }
             return self
@@ -270,15 +309,35 @@ impl TaskCoordinationService {
         }
         // A waiting review is a durable evidence wait, not a reason to run
         // the complete Git/coverage graph on every five-second fallback tick.
-        if row.try_get::<String,_>("state")?=="reviewing" {
-            if let Some(text)=row.try_get::<Option<String>,_>("last_review_observation_json")? {
-                if let Ok(observation)=serde_json::from_str::<serde_json::Value>(&text) {
-                    if let (Some(workspace_id),Some(repo_id))=(observation["workspace_id"].as_str(),observation["repo_id"].as_str()) {
-                        if let Some(workspace)=WorkspaceRepo::get_by_id(&*self.db,workspace_id).await? {
-                            let head=git::get_current_sha(std::path::Path::new(&workspace.worktree_path)).await?;
+        if row.try_get::<String, _>("state")? == "reviewing" {
+            if let Some(text) = row.try_get::<Option<String>, _>("last_review_observation_json")? {
+                if let Ok(observation) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let (Some(workspace_id), Some(repo_id)) = (
+                        observation["workspace_id"].as_str(),
+                        observation["repo_id"].as_str(),
+                    ) {
+                        if let Some(workspace) =
+                            WorkspaceRepo::get_by_id(&*self.db, workspace_id).await?
+                        {
+                            let head = git::get_current_sha(std::path::Path::new(
+                                &workspace.worktree_path,
+                            ))
+                            .await?;
                             let revision:Option<i64>=sqlx::query_scalar("SELECT revision FROM task_review_coverage_state WHERE task_id=? AND repo_id=?").bind(&task_id).bind(repo_id).fetch_optional(self.db.pool()).await?;
-                            if let Some(policy)=ReviewPolicyRepo::get_current_task_review_policy(&*self.db,&task_id).await? {
-                                if observation["head"].as_str()==Some(head.as_str()) && observation["coverage_revision"].as_i64()==revision && observation["policy_digest"].as_str()==Some(policy.digest.as_str()) && observation["policy_revision"].as_i64()==Some(policy.revision) {return Ok(());}
+                            if let Some(policy) = ReviewPolicyRepo::get_current_task_review_policy(
+                                &*self.db, &task_id,
+                            )
+                            .await?
+                            {
+                                if observation["head"].as_str() == Some(head.as_str())
+                                    && observation["coverage_revision"].as_i64() == revision
+                                    && observation["policy_digest"].as_str()
+                                        == Some(policy.digest.as_str())
+                                    && observation["policy_revision"].as_i64()
+                                        == Some(policy.revision)
+                                {
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -311,13 +370,18 @@ impl TaskCoordinationService {
                     )
                     .await;
             }
-            let policy=ReviewPolicyRepo::get_current_task_review_policy(&*self.db,&task_id).await?
-                .ok_or_else(||invalid_plan("integration recovery requires an independent commit-range review policy"))?;
+            let policy = ReviewPolicyRepo::get_current_task_review_policy(&*self.db, &task_id)
+                .await?
+                .ok_or_else(|| {
+                    invalid_plan(
+                        "integration recovery requires an independent commit-range review policy",
+                    )
+                })?;
             let reviewed = coverage
                 .compute(&task_id, &source.repo_id, Some(&head))
                 .await?;
             if reviewed.status != ReviewCoverageStatus::Satisfied {
-                let observation=json!({"repo_id":source.repo_id,"workspace_id":source.target_workspace_id,"head":head,"coverage_revision":reviewed.revision,"policy_digest":policy.digest,"policy_revision":policy.revision});
+                let observation = json!({"repo_id":source.repo_id,"workspace_id":source.target_workspace_id,"head":head,"coverage_revision":reviewed.revision,"policy_digest":policy.digest,"policy_revision":policy.revision});
                 sqlx::query("UPDATE work_unit_integration_recovery SET last_review_observation_json=? WHERE id=? AND state NOT IN ('resolved','superseded')")
                     .bind(observation.to_string()).bind(id).execute(self.db.pool()).await?;
                 return self.recovery_progress(id,"reviewing","Waiting for independent passing coverage of the exact recovered integration head.").await;
