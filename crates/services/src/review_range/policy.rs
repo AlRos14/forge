@@ -90,7 +90,9 @@ impl ReviewPolicyService {
             return Err(invalid("size_threshold values must be at least 1"));
         }
         if !(1..=MAX_CHECKPOINTS_PER_REPO).contains(&doc.max_checkpoints_per_repo) {
-            return Err(invalid("max_checkpoints_per_repo must be between 1 and 128"));
+            return Err(invalid(
+                "max_checkpoints_per_repo must be between 1 and 128",
+            ));
         }
         Ok(())
     }
