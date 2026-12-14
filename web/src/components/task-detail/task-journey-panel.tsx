@@ -532,7 +532,7 @@ export function TaskJourneyPanel({
                   </dd>
                   {stage.id === 'execution' && workUnitsState === 'loaded' ? (
                     <dd className="mt-0.5 text-xs text-muted-foreground">
-                      {activeExecutionCount} active executions
+                      {activeExecutionCount} active worker executions
                     </dd>
                   ) : null}
                   <dd className="mt-0.5 text-xs text-muted-foreground">

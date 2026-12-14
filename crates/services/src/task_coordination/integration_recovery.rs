@@ -78,7 +78,12 @@ impl TaskCoordinationService {
         .await?;
         for review in reviews {
             if let Err(error) = Box::pin(self.advance_recovery_row(&review, &coordination)).await {
-                self.recovery_progress(&review, "blocked", &error.to_string().chars().take(4000).collect::<String>()).await?;
+                self.recovery_progress(
+                    &review,
+                    "blocked",
+                    &error.to_string().chars().take(4000).collect::<String>(),
+                )
+                .await?;
             }
         }
         let id:Option<String>=sqlx::query_scalar("SELECT r.id FROM work_unit_integration_recovery r WHERE r.task_id=? AND r.state NOT IN ('resolved','superseded','reviewing','finalizing')

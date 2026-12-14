@@ -1966,15 +1966,28 @@ async fn normal_integration_result(
     )
     .await
     .expect("normal WorkUnit completes");
-    let target = WorkspaceRepo::get_by_id(&*fixture.db, &fixture.integration_workspace_id).await.unwrap().unwrap();
-    let target_before = git(Path::new(&target.worktree_path), &["rev-parse","HEAD"]).trim().to_owned();
+    let target = WorkspaceRepo::get_by_id(&*fixture.db, &fixture.integration_workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let target_before = git(Path::new(&target.worktree_path), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
     if conflict {
-        let merge = std::process::Command::new("git").current_dir(&target.worktree_path)
-            .args(["merge","--no-ff","--no-commit",&later_head]).output().unwrap();
-        assert_eq!(merge.status.code(),Some(1),"second recovery source must have a real content conflict");
-        git(Path::new(&target.worktree_path), &["merge","--abort"]);
+        let merge = std::process::Command::new("git")
+            .current_dir(&target.worktree_path)
+            .args(["merge", "--no-ff", "--no-commit", &later_head])
+            .output()
+            .unwrap();
+        assert_eq!(
+            merge.status.code(),
+            Some(1),
+            "second recovery source must have a real content conflict"
+        );
+        git(Path::new(&target.worktree_path), &["merge", "--abort"]);
     }
-    let conflict_metadata = conflict.then(|| serde_json::json!({"kind":"merge_conflict"}).to_string());
+    let conflict_metadata =
+        conflict.then(|| serde_json::json!({"kind":"merge_conflict"}).to_string());
     let parent = WorkUnitRepo::begin_integration(
         &*fixture.db,
         CreateWorkUnitIntegration {
@@ -2029,8 +2042,12 @@ async fn normal_integration_result(
         &*fixture.db,
         &child.id,
         child.version,
-        if conflict {db::WorkUnitRepositoryIntegrationOutcome::Conflict} else {db::WorkUnitRepositoryIntegrationOutcome::Success},
-        if conflict {None} else {Some(&later_head)},
+        if conflict {
+            db::WorkUnitRepositoryIntegrationOutcome::Conflict
+        } else {
+            db::WorkUnitRepositoryIntegrationOutcome::Success
+        },
+        if conflict { None } else { Some(&later_head) },
         conflict_metadata.as_deref(),
         Some(&now),
         &now,
@@ -2042,14 +2059,26 @@ async fn normal_integration_result(
         db::RecordWorkUnitIntegration {
             id: parent.record.id.clone(),
             expected_version: parent.record.version,
-            outcome: if conflict {db::WorkUnitIntegrationOutcome::Conflict} else {db::WorkUnitIntegrationOutcome::Success},
-            target_after_sha: if conflict {None} else {Some(later_head.clone())},
+            outcome: if conflict {
+                db::WorkUnitIntegrationOutcome::Conflict
+            } else {
+                db::WorkUnitIntegrationOutcome::Success
+            },
+            target_after_sha: if conflict {
+                None
+            } else {
+                Some(later_head.clone())
+            },
             conflict_metadata_json: conflict_metadata,
             finished_at: now.clone(),
             updated_at: now.clone(),
         },
         event(
-            if conflict {"work_unit.integration_conflicted"} else {"work_unit.integration_succeeded"},
+            if conflict {
+                "work_unit.integration_conflicted"
+            } else {
+                "work_unit.integration_succeeded"
+            },
             "work_unit",
             &work_unit_id,
             &fixture.task_id,
@@ -3387,12 +3416,21 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     .unwrap();
     assert_eq!(phase, "reviewing");
     let (_, second_integration) = normal_integration_result(
-        &f, &f.boundary_head, "boundary.txt", "another independently completed correction\n", true,
-    ).await;
+        &f,
+        &f.boundary_head,
+        "boundary.txt",
+        "another independently completed correction\n",
+        true,
+    )
+    .await;
     service.process_integration_recoveries(10).await.unwrap();
     let second_request:Option<String>=sqlx::query_scalar("SELECT request.state FROM work_unit_integration_recovery recovery JOIN work_unit_repository_integration source ON source.work_unit_integration_id=recovery.integration_id JOIN task_coordination_request request ON request.id=recovery.request_id WHERE source.id=?")
         .bind(&second_integration).fetch_optional(f.db.pool()).await.unwrap();
-    assert_eq!(second_request.as_deref(),Some("requested"),"a review wait must not block planning another completed correction needed by that review");
+    assert_eq!(
+        second_request.as_deref(),
+        Some("requested"),
+        "a review wait must not block planning another completed correction needed by that review"
+    );
     let premature:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration WHERE work_unit_id=? AND outcome='success')").bind(&original).fetch_one(f.db.pool()).await.unwrap();
     assert!(
         !premature,
