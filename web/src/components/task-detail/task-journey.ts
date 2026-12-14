@@ -142,6 +142,8 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   })
   const typedRequest = deriveTypedCoordinationProjection(coordination, request)
   const next = deriveCoordinationNextAction(coordination, request, plan, {
+    reviewCheckpoints: input.reviewCheckpoints,
+    reviewCoverage: input.reviewCoverage,
     automationIntents: reviewAutomationIntents,
     automationIntentsState: input.reviewAutomationIntentsState,
     workUnits,

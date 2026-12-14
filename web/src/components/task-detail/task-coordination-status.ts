@@ -1,5 +1,7 @@
 import type {
   HumanDecisionResponse,
+  RepoReviewCoverageResponse,
+  ReviewCheckpointResponse,
   ReviewFindingResponse,
   TaskCoordinationOverviewResponse,
   TaskCoordinationPlanResponse,
@@ -437,6 +439,19 @@ function hasCoordinatorProblem(overview: TaskCoordinationOverviewResponse): bool
   )
 }
 
+export function isIntegrationRecoveryCode(code: string): boolean {
+  return code.startsWith('integration.recovery.')
+}
+
+const recoveryPhaseLabels: Record<string, string> = {
+  queued: 'Recovery queued',
+  planning: 'Recovery planning',
+  working: 'Reconciliation work allocated',
+  integrating: 'Reconciliation complete; integration pending',
+  reviewing: 'Reconciliation integrated; independent review pending',
+  finalizing: 'Review passed; original integration being finalized',
+}
+
 export type CoordinationRecoveryBlocker = {
   code: string
   summary: string
@@ -444,21 +459,38 @@ export type CoordinationRecoveryBlocker = {
   target: 'team' | 'work' | 'review'
   taskRoleId: string | null
   workUnitId: string | null
+  checkpointId: string | null
+  isRunning: boolean
 }
 
 /** Navigation and presentation only; existing domain operations retain authority. */
 export function coordinationRecoveryBlockers(
   overview: TaskCoordinationOverviewResponse,
   units: WorkUnitResponse[] = [],
+  checkpoints: ReviewCheckpointResponse[] = [],
+  coverage: RepoReviewCoverageResponse[] = [],
 ): CoordinationRecoveryBlocker[] {
-  return overview.blockers.flatMap<CoordinationRecoveryBlocker>((blocker) => {
+  const projected = overview.blockers.flatMap<CoordinationRecoveryBlocker>((blocker) => {
     const referencedId = /^WorkUnit (\S+)/.exec(blocker.message)?.[1]
     const unit = units.find((item) => item.id === referencedId)
+    const workerRunning = (unit?.readiness?.active_execution_ids.length ?? 0) > 0
+    const reviewerRunning = checkpoints.some(
+      (checkpoint) =>
+        unit?.repository_ids?.includes(checkpoint.repo_id) &&
+        (checkpoint.review_work_unit_ids ?? []).some((id) =>
+          units.some(
+            (review) =>
+              review.id === id && (review.readiness?.active_execution_ids.length ?? 0) > 0,
+          ),
+        ),
+    )
     const common = {
       code: blocker.code,
       detail: blocker.message,
       taskRoleId: blocker.task_role_id,
       workUnitId: unit?.id ?? null,
+      checkpointId: null,
+      isRunning: workerRunning,
     }
     if (blocker.code === 'review.checkpoint.reviewer_unavailable') {
       return [{ ...common, summary: 'Select one eligible reviewer', target: 'team' as const }]
@@ -469,28 +501,61 @@ export function coordinationRecoveryBlockers(
       ]
     }
     if (
-      [
-        'integration.conflict',
-        'integration.failed',
-        'integration.rejected',
-        'integration.recovering',
-      ].includes(blocker.code)
+      ['integration.conflict', 'integration.failed', 'integration.rejected'].includes(
+        blocker.code,
+      ) ||
+      isIntegrationRecoveryCode(blocker.code)
     ) {
       return [
         {
           ...common,
+          isRunning:
+            blocker.code === 'integration.recovery.reviewing' ? reviewerRunning : workerRunning,
           summary:
-            blocker.code === 'integration.recovering'
-              ? `Orchestrator recovery: ${unit?.title ?? 'completed work integration'}`
-              : unit
-                ? `Integration needs attention: ${unit.title}`
-                : 'Completed work needs integration attention',
+            blocker.code === 'integration.recovery.reviewing' && reviewerRunning
+              ? `Independent review running: ${unit?.title ?? 'recovered integration'}`
+              : blocker.code === 'integration.recovery.working' && workerRunning
+                ? `Reconciliation running: ${unit?.title ?? 'completed work integration'}`
+                : isIntegrationRecoveryCode(blocker.code)
+                  ? `${recoveryPhaseLabels[blocker.code.split('.').at(-1) ?? ''] ?? 'Recovery pending'}: ${unit?.title ?? 'completed work integration'}`
+                  : unit
+                    ? `Integration needs attention: ${unit.title}`
+                    : 'Completed work needs integration attention',
           target: 'work' as const,
         },
       ]
     }
     return []
   })
+  const blockedRepositories = coverage.filter((repository) => repository.status === 'blocked')
+  for (const repository of blockedRepositories) {
+    if (repository.reason_code && projected.some((item) => item.code === repository.reason_code))
+      continue
+    const checkpoint =
+      checkpoints
+        .filter((item) => item.repo_id === repository.repo_id && item.state === 'blocked')
+        .sort((left, right) => right.created_at.localeCompare(left.created_at))
+        .find((item) => item.head_commit === repository.candidate_commit) ??
+      checkpoints
+        .filter((item) => item.repo_id === repository.repo_id && item.state === 'blocked')
+        .sort((left, right) => right.created_at.localeCompare(left.created_at))[0]
+    const unavailable = repository.reason_code === 'review.checkpoint.reviewer_unavailable'
+    projected.unshift({
+      code: 'review.checkpoint.blocked',
+      summary: unavailable
+        ? 'Independent review is blocked by reviewer availability'
+        : 'Independent range review is blocked',
+      detail: unavailable
+        ? 'The recorded checkpoint could not select an eligible independent reviewer. Inspect the blocked review and its retry control. A currently configured reviewer does not erase the earlier failed attempt.'
+        : `Repository review is blocked: ${repository.reason_code ?? 'inspect the checkpoint evidence'}.`,
+      target: 'review',
+      taskRoleId: null,
+      workUnitId: null,
+      checkpointId: checkpoint?.id ?? null,
+      isRunning: false,
+    })
+  }
+  return projected
 }
 
 function firstCoordinationBlocker(
@@ -517,6 +582,8 @@ export function deriveCoordinationNextAction(
     reviewFindingsState?: ReviewFindingsDataState
     humanDecisions?: HumanDecisionResponse[]
     humanDecisionsState?: ReviewFindingsDataState
+    reviewCheckpoints?: ReviewCheckpointResponse[]
+    reviewCoverage?: RepoReviewCoverageResponse[]
   } = {},
 ): CoordinationNextAction {
   if (overview.lifecycle.state === 'done') {
@@ -621,8 +688,24 @@ export function deriveCoordinationNextAction(
     }
   }
 
-  const orchestratedRecovery = overview.blockers.filter(
-    (blocker) => blocker.code === 'integration.recovering',
+  const recoveryBlockers = coordinationRecoveryBlockers(
+    overview,
+    reviewContext.workUnits,
+    reviewContext.reviewCheckpoints,
+    reviewContext.reviewCoverage,
+  )
+  const blockedReview = recoveryBlockers.find((item) => item.code === 'review.checkpoint.blocked')
+  if (blockedReview) {
+    return {
+      summary: blockedReview.summary,
+      detail: blockedReview.detail,
+      owner: 'You',
+      kind: 'blocked',
+      tone: 'blocked',
+    }
+  }
+  const orchestratedRecovery = overview.blockers.filter((blocker) =>
+    isIntegrationRecoveryCode(blocker.code),
   )
   const humanRecovery = overview.blockers.some((blocker) =>
     [
@@ -635,9 +718,21 @@ export function deriveCoordinationNextAction(
   )
   if (orchestratedRecovery.length && !humanRecovery && overview.dispatch.state === 'running') {
     return {
-      summary: 'The orchestrator is recovering integration conflicts.',
+      summary: orchestratedRecovery.some((item) => item.code === 'integration.recovery.reviewing')
+        ? recoveryBlockers.some(
+            (item) => item.code === 'integration.recovery.reviewing' && item.isRunning,
+          )
+          ? 'Independent review is running for recovered work.'
+          : 'Recovery work is integrated; waiting for independent review.'
+        : orchestratedRecovery.some((item) => item.code === 'integration.recovery.working')
+          ? recoveryBlockers.some(
+              (item) => item.code === 'integration.recovery.working' && item.isRunning,
+            )
+            ? 'An Agent is reconciling integration conflicts.'
+            : 'Reconciliation work is waiting to start.'
+          : 'Integration recovery is queued or being planned.',
       detail:
-        'The team reconciles the completed results in isolated work, then Forge integrates and independently reviews them. Follow the recovery WorkUnits below; no repeated finding decision is needed.',
+        'The recovery stages below show the recorded plan, reconciliation, integration and review waits. Active Execution counts indicate whether an Agent is running; queued work is not active work.',
       owner: 'Forge',
       kind: 'wait',
       tone: 'wait',
@@ -649,7 +744,7 @@ export function deriveCoordinationNextAction(
     request &&
     ['triaged', 'plan_ready', 'awaiting_approval', 'materialized'].includes(request.state)
   if (recordedContinuation) {
-    const recovery = coordinationRecoveryBlockers(overview, reviewContext.workUnits)
+    const recovery = recoveryBlockers
     if (recovery.length) {
       const active =
         reviewContext.workUnitsState === 'loaded' &&

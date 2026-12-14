@@ -172,7 +172,9 @@ export function TaskReviewCoveragePanel({
                 checkpoints.map((checkpoint) => (
                   <div
                     key={checkpoint.id}
-                    className="space-y-1 rounded border p-2 text-muted-foreground"
+                    id={`review-checkpoint-${checkpoint.id}`}
+                    tabIndex={-1}
+                    className="space-y-1 rounded border p-2 text-muted-foreground focus:ring-2 focus:ring-ring"
                   >
                     <p className="break-all">
                       {checkpoint.state.replaceAll('_', ' ')} · attempt {checkpoint.attempt} · head{' '}

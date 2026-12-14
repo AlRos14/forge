@@ -789,7 +789,13 @@ export function TaskDetailPage({
                   setFocusedTaskRoleId(id ?? 'team')
                   setActiveTab('work')
                 }}
-                onOpenReview={() => setActiveTab('review')}
+                onOpenReview={(checkpointId) => {
+                  setActiveTab('review')
+                  if (checkpointId)
+                    requestAnimationFrame(() =>
+                      openTaskControl(`review-checkpoint-${checkpointId}`),
+                    )
+                }}
                 onOpenResults={() => setActiveTab('artifacts')}
               />
             ) : coordinationQuery.isError ? (

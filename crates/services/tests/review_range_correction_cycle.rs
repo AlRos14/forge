@@ -3329,10 +3329,33 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     for head in [&f.boundary_head, &later, &reconciled] {
         let id = new_uuid_v4();
         let now = now_rfc3339();
-        ReviewCheckpointRepo::upsert_queued_review_checkpoint(&*f.db, UpsertQueuedReviewCheckpoint {
-            checkpoint: ReviewCheckpoint { id:id.clone(),task_id:f.task_id.clone(),repo_id:f.repo_id.clone(),state:ReviewCheckpointState::Blocked,reasons:vec![ReviewCheckpointReason::AfterWorkUnit],attempt:1,base_commit:None,head_commit:head.clone(),range_id:None,policy_revision:f.policy_revision,blocked_code:Some("review.checkpoint.reviewer_unavailable".to_owned()),blocked_detail_json:None,version:1,created_at:now.clone(),updated_at:now },
-            request:None,supersede:Vec::new(),events:Vec::new(),
-        }).await.unwrap();
+        ReviewCheckpointRepo::upsert_queued_review_checkpoint(
+            &*f.db,
+            UpsertQueuedReviewCheckpoint {
+                checkpoint: ReviewCheckpoint {
+                    id: id.clone(),
+                    task_id: f.task_id.clone(),
+                    repo_id: f.repo_id.clone(),
+                    state: ReviewCheckpointState::Blocked,
+                    reasons: vec![ReviewCheckpointReason::AfterWorkUnit],
+                    attempt: 1,
+                    base_commit: None,
+                    head_commit: head.clone(),
+                    range_id: None,
+                    policy_revision: f.policy_revision,
+                    blocked_code: Some("review.checkpoint.reviewer_unavailable".to_owned()),
+                    blocked_detail_json: None,
+                    version: 1,
+                    created_at: now.clone(),
+                    updated_at: now,
+                },
+                request: None,
+                supersede: Vec::new(),
+                events: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
         unavailable.push(id);
     }
     service.process_integration_recoveries(10).await.unwrap();
@@ -3369,8 +3392,11 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
         .await
         .expect("recovered integrated range schedules independently");
     for id in unavailable {
-        let old = ReviewCheckpointRepo::get_review_checkpoint(&*f.db,&id).await.unwrap().unwrap();
-        assert_eq!(old.state,ReviewCheckpointState::Superseded);
+        let old = ReviewCheckpointRepo::get_review_checkpoint(&*f.db, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.state, ReviewCheckpointState::Superseded);
     }
     let observed: Vec<(String, String, Option<String>)> = sqlx::query_as(
         "SELECT state,head_commit,blocked_code FROM review_checkpoint WHERE task_id=? AND repo_id=?",

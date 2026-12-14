@@ -415,12 +415,6 @@ the newly authorized team and envelope; stale requests cannot block that new
 plan or acquire settlement authority. Each exact authorization spends at most
 one recovery planning turn per source result.
 
-Automatic range scheduling recomputes reviewer eligibility and attribution for
-the requested range. An old unavailable-reviewer preflight is not inherited as
-current eligibility. In a running automatic Task with a fresh prepare-and-execute
-authorization and a current eligible independent assignment, obsolete ancestor
-preflights without a frozen range may be superseded transactionally when the new
-checkpoint is queued. This exception does not retry cognitive reviews, change
-membership, approve a verdict, erase consumed budget, or bypass Human retries
-for other blocked review conditions. Overview shows persisted review blockers
-ahead of team recovery and links directly to the checkpoint retry controls.
+Overview displays recovery stages separately from active Executions and gives
+blocked independent review precedence. See the automatic preflight recovery
+contract in [Review and validation](review-and-validation.md).

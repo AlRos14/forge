@@ -36,6 +36,7 @@ import {
   coordinationRequestKindLabel,
   deriveTypedCoordinationProjection,
   coordinationRecoveryBlockers,
+  isIntegrationRecoveryCode,
 } from './task-coordination-status'
 import { deriveReviewFindingsProjection, type ReviewFindingsDataState } from './task-review-triage'
 
@@ -187,7 +188,7 @@ export function TaskJourneyPanel({
   onOpenAdvancedWork: () => void
   onOpenWorkUnit?: (id: string) => void
   onOpenTaskRole?: (id: string | null) => void
-  onOpenReview: () => void
+  onOpenReview: (checkpointId?: string | null) => void
   onOpenResults: () => void
 }) {
   const qualityQuery = useTaskQualityRequestsQuery(task.id)
@@ -254,7 +255,12 @@ export function TaskJourneyPanel({
     typedRequest?.stateLabel ??
     currentRequest?.state.replaceAll('_', ' ')
   const blockerGroups = groupBlockers(journey.blockerDetails)
-  const recoveryBlockers = coordinationRecoveryBlockers(coordination, workUnits)
+  const recoveryBlockers = coordinationRecoveryBlockers(
+    coordination,
+    workUnits,
+    reviewCheckpoints,
+    reviewCoverage,
+  )
   const pendingReviews = coordination.blockers.filter(
     (blocker) => blocker.code === 'review.checkpoint.pending',
   )
@@ -385,7 +391,7 @@ export function TaskJourneyPanel({
           className="space-y-3 rounded-md border border-amber-400/60 bg-amber-50/60 p-4 dark:bg-amber-950/20"
         >
           <h3 className="font-semibold">
-            {recoveryBlockers.every((blocker) => blocker.code === 'integration.recovering')
+            {recoveryBlockers.every((blocker) => isIntegrationRecoveryCode(blocker.code))
               ? 'Team recovery'
               : 'Needs intervention'}{' '}
             · {recoveryBlockers.length} items
@@ -394,8 +400,8 @@ export function TaskJourneyPanel({
             {activeExecutionCount === 0 && workUnitsState === 'loaded'
               ? 'No worker Execution is running. '
               : ''}
-            {recoveryBlockers.every((blocker) => blocker.code === 'integration.recovering')
-              ? 'The orchestrator is handling these integration conflicts. Follow the linked recovery work.'
+            {recoveryBlockers.every((blocker) => isIntegrationRecoveryCode(blocker.code))
+              ? 'The recorded recovery stages are shown below. Queued work and review waits are not active Agent executions.'
               : 'These blockers require action before the affected work can continue.'}
           </p>
           <ul className="space-y-3">
@@ -406,10 +412,12 @@ export function TaskJourneyPanel({
                   {blocker.target === 'team'
                     ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
                     : blocker.target === 'work'
-                      ? blocker.code === 'integration.recovering'
-                        ? 'The orchestrator owns the recovery. A new isolated WorkUnit preserves the original result, resolves conflicts and returns through independent review.'
+                      ? isIntegrationRecoveryCode(blocker.code)
+                        ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
                         : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
-                      : 'Review the Task checkpoint limit and its consumed budget.'}
+                      : blocker.code === 'review.checkpoint.blocked'
+                        ? blocker.detail
+                        : 'Review the Task checkpoint limit and its consumed budget.'}
                 </p>
                 <Button
                   className="mt-2"
@@ -419,7 +427,7 @@ export function TaskJourneyPanel({
                     if (blocker.target === 'team') {
                       if (onOpenTaskRole) onOpenTaskRole(blocker.taskRoleId)
                       else onOpenAdvancedWork()
-                    } else if (blocker.target === 'review') onOpenReview()
+                    } else if (blocker.target === 'review') onOpenReview(blocker.checkpointId)
                     else if (blocker.workUnitId && onOpenWorkUnit)
                       onOpenWorkUnit(blocker.workUnitId)
                     else onOpenAdvancedWork()
@@ -428,8 +436,10 @@ export function TaskJourneyPanel({
                   {blocker.target === 'team'
                     ? 'Review reviewer assignment'
                     : blocker.target === 'review'
-                      ? 'Review checkpoint policy'
-                      : blocker.code === 'integration.recovering'
+                      ? blocker.code === 'review.checkpoint.blocked'
+                        ? 'Inspect blocked review'
+                        : 'Review checkpoint policy'
+                      : isIntegrationRecoveryCode(blocker.code)
                         ? 'View recovery work'
                         : blocker.code === 'integration.conflict'
                           ? 'Inspect integration conflict'
@@ -445,7 +455,7 @@ export function TaskJourneyPanel({
           {pendingReviews.length ? (
             <p className="text-sm">
               {pendingReviews.length} dependent work items are waiting for prerequisite reviews.{' '}
-              <button type="button" className="underline" onClick={onOpenReview}>
+              <button type="button" className="underline" onClick={() => onOpenReview()}>
                 Open review checkpoints
               </button>
             </p>
@@ -649,7 +659,7 @@ export function TaskJourneyPanel({
               ))}
             </ol>
             <div className="mt-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <Button size="sm" variant="outline" onClick={onOpenReview}>
+              <Button size="sm" variant="outline" onClick={() => onOpenReview()}>
                 Review
               </Button>
               <Button size="sm" variant="outline" onClick={onOpenResults}>

@@ -6,6 +6,8 @@ import type { ComponentProps, ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
   HumanDecisionResponse,
+  RepoReviewCoverageResponse,
+  ReviewCheckpointResponse,
   Task,
   TaskCoordinationOverviewResponse,
   TaskCoordinationRequestResponse,
@@ -417,4 +419,64 @@ describe('TaskJourneyPanel', () => {
     expect(onWork.mock.calls).toEqual([['correction-a'], ['correction-b']])
     expect(screen.getByText('Blocker evidence (7 records · 3 groups)')).toBeTruthy()
   })
+})
+
+it('shows the screenshot review block ahead of queued team recovery and opens its exact checkpoint', () => {
+  const onReview = vi.fn()
+  const current = overview({
+    blockers: [
+      {
+        code: 'integration.recovery.reviewing',
+        message: 'WorkUnit recovery-1 waits for review',
+        task_role_id: null,
+        actor_ref: null,
+      },
+      {
+        code: 'integration.recovery.queued',
+        message: 'WorkUnit original-2 queued',
+        task_role_id: null,
+        actor_ref: null,
+      },
+    ],
+  })
+  current.mode = 'prepare_and_execute'
+  current.dispatch.state = 'running'
+  renderPanel({
+    coordination: current,
+    onOpenReview: onReview,
+    reviewCheckpoints: [
+      {
+        id: 'blocked-1',
+        repo_id: 'repo-1',
+        head_commit: 'head',
+        state: 'blocked',
+        created_at: '2026-12-14',
+        blocked_code: 'review.checkpoint.reviewer_unavailable',
+      } as ReviewCheckpointResponse,
+    ],
+    reviewCoverage: [
+      {
+        repo_id: 'repo-1',
+        status: 'blocked',
+        candidate_commit: 'head',
+        reason_code: 'review.checkpoint.reviewer_unavailable',
+        ranges: [],
+        open_findings: { p0: 0, p1: 0, p2: 0, p3: 0 },
+      } as unknown as RepoReviewCoverageResponse,
+    ],
+  })
+  expect(
+    within(screen.getByRole('status')).getByText(/Independent review is blocked/i),
+  ).toBeTruthy()
+  const actions = screen.getByRole('region', { name: 'Actions needed to continue' })
+  expect(within(actions).getByText('Needs intervention · 3 items')).toBeTruthy()
+  expect(
+    within(actions).getByText(/Reconciliation integrated; independent review pending/i),
+  ).toBeTruthy()
+  expect(within(actions).getByText(/Recovery queued/i)).toBeTruthy()
+  expect(
+    within(actions).queryByText(/orchestrator is handling these integration conflicts/i),
+  ).toBeNull()
+  fireEvent.click(within(actions).getByRole('button', { name: 'Inspect blocked review' }))
+  expect(onReview).toHaveBeenCalledWith('blocked-1')
 })

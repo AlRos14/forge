@@ -1120,7 +1120,10 @@ impl ReviewScheduler {
         // Recompute them from current authority and this range; only intrinsic
         // base failures may prevent evaluating a new checkpoint.
         let mut blocked_code = coverage.reason_code.clone().filter(|code| {
-            matches!(code.as_str(), BASE_UNKNOWN | "review.coverage.base_not_ancestor")
+            matches!(
+                code.as_str(),
+                BASE_UNKNOWN | "review.coverage.base_not_ancestor"
+            )
         });
         let mut blocked_detail_json = None;
         let mut contributors = None;
@@ -1288,7 +1291,8 @@ impl ReviewScheduler {
                         && !coordination.team_stale
                 });
             if authorized {
-                let repo = RepoRepo::get_by_id(&*self.db, repo_id).await?
+                let repo = RepoRepo::get_by_id(&*self.db, repo_id)
+                    .await?
                     .ok_or_else(|| ServiceError::not_found("repo", repo_id.to_owned()))?;
                 let source = resolve_repo_source(&repo, &self.workspace_root).await?;
                 for old in rows.checkpoints.iter().filter(|old| {

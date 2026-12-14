@@ -369,7 +369,9 @@ async fn integration_recovery_restart_reuses_exact_request_and_one_budget_turn()
         .await
         .unwrap()
         .blockers;
-    assert!(blockers.iter().any(|b| b.code == "integration.recovery.planning"));
+    assert!(blockers
+        .iter()
+        .any(|b| b.code == "integration.recovery.planning"));
 }
 
 #[tokio::test]

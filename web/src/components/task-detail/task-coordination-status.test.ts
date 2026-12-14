@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type {
+  RepoReviewCoverageResponse,
+  ReviewCheckpointResponse,
   TaskCoordinationOverviewResponse,
   TaskCoordinationPlanResponse,
   TaskCoordinationRequestResponse,
@@ -1144,7 +1146,7 @@ it('keeps orchestrated integration recovery with Forge instead of asking the Hum
   const current = overview({
     blockers: [
       {
-        code: 'integration.recovering',
+        code: 'integration.recovery.reviewing',
         message: 'WorkUnit recovery-1 recovers integration of original-1: reviewing.',
         task_role_id: null,
         actor_ref: null,
@@ -1156,7 +1158,7 @@ it('keeps orchestrated integration recovery with Forge instead of asking the Hum
   const next = deriveCoordinationNextAction(current, request({ state: 'materialized' }), null)
   expect(next.owner).toBe('Forge')
   expect(next.kind).toBe('wait')
-  expect(next.summary).toMatch(/orchestrator.*recovering/i)
+  expect(next.summary).toMatch(/waiting for independent review/i)
 })
 
 it('does not hide reviewer eligibility behind orchestrated integration recovery', () => {
@@ -1164,7 +1166,7 @@ it('does not hide reviewer eligibility behind orchestrated integration recovery'
     overview({
       blockers: [
         {
-          code: 'integration.recovering',
+          code: 'integration.recovery.reviewing',
           message: 'WorkUnit recovery-1 reconciliation.',
           task_role_id: null,
           actor_ref: null,
@@ -1181,4 +1183,84 @@ it('does not hide reviewer eligibility behind orchestrated integration recovery'
     null,
   )
   expect(next.owner).toBe('You')
+})
+
+it('prioritizes persisted blocked review evidence even when reviewer configuration is currently valid', () => {
+  const current = overview({
+    blockers: [
+      {
+        code: 'integration.recovery.reviewing',
+        message: 'WorkUnit recovery-1 waits for review',
+        task_role_id: null,
+        actor_ref: null,
+      },
+    ],
+  })
+  current.mode = 'prepare_and_execute'
+  current.dispatch.state = 'running'
+  const next = deriveCoordinationNextAction(current, request({ state: 'materialized' }), null, {
+    reviewCheckpoints: [
+      {
+        id: 'blocked-1',
+        repo_id: 'repo-1',
+        head_commit: 'head',
+        state: 'blocked',
+        created_at: '2026-12-14',
+        blocked_code: 'review.checkpoint.reviewer_unavailable',
+      } as ReviewCheckpointResponse,
+    ],
+    reviewCoverage: [
+      {
+        repo_id: 'repo-1',
+        status: 'blocked',
+        candidate_commit: 'head',
+        reason_code: 'review.checkpoint.reviewer_unavailable',
+      } as RepoReviewCoverageResponse,
+    ],
+  })
+  expect(next.owner).toBe('You')
+  expect(next.kind).toBe('blocked')
+  expect(next.summary).toMatch(/independent review is blocked/i)
+  expect(next.detail).toMatch(/retry control/i)
+  expect(next.summary).not.toMatch(/recovering integration conflicts/i)
+})
+
+it('claims active independent review only for the exact checkpoint with a running reviewer Execution', () => {
+  const current = overview({
+    blockers: [
+      {
+        code: 'integration.recovery.reviewing',
+        message: 'WorkUnit recovery-1 waits for review',
+        task_role_id: null,
+        actor_ref: null,
+      },
+    ],
+  })
+  current.mode = 'prepare_and_execute'
+  current.dispatch.state = 'running'
+  const context = {
+    workUnits: [
+      workUnit({ id: 'recovery-1', status: 'completed', repository_ids: ['repo-1'] }),
+      workUnit({
+        id: 'review-1',
+        repository_ids: ['repo-1'],
+        readiness: { active_execution_ids: ['exec-1'] } as WorkUnitResponse['readiness'],
+      }),
+    ],
+    reviewCheckpoints: [
+      {
+        id: 'reviewing-1',
+        repo_id: 'repo-1',
+        state: 'in_review',
+        review_work_unit_ids: ['review-1'],
+      } as ReviewCheckpointResponse,
+    ],
+  }
+  expect(deriveCoordinationNextAction(current, null, null, context).summary).toMatch(
+    /independent review is running/i,
+  )
+  context.reviewCheckpoints[0].repo_id = 'unrelated-repository'
+  expect(deriveCoordinationNextAction(current, null, null, context).summary).toMatch(
+    /waiting for independent review/i,
+  )
 })
