@@ -422,7 +422,9 @@ export function TaskJourneyPanel({
                           ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
                           : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
                         : blocker.code === 'integration.recovery.reviewing'
-                          ? 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, progress or exact blocker.'
+                          ? blocker.reviewStage === 'findings'
+                            ? 'The review has returned findings. Open its report and the recorded correction decisions; recovery is waiting for those findings to be resolved.'
+                            : 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, report or exact blocker.'
                           : blocker.code === 'review.checkpoint.blocked'
                             ? blocker.detail
                             : 'Review the Task checkpoint limit and its consumed budget.'}

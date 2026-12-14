@@ -462,6 +462,7 @@ export type CoordinationRecoveryBlocker = {
   checkpointId: string | null
   isRunning: boolean
   coveredResults?: string[]
+  reviewStage?: 'running' | 'waiting' | 'findings' | 'reported'
 }
 
 /** Navigation and presentation only; existing domain operations retain authority. */
@@ -479,7 +480,7 @@ export function coordinationRecoveryBlockers(
       .filter(
         (checkpoint) =>
           unit?.repository_ids?.includes(checkpoint.repo_id) &&
-          ['queued', 'pending', 'in_review', 'blocked'].includes(checkpoint.state) &&
+          ['queued', 'pending', 'in_review', 'blocked', 'reviewed'].includes(checkpoint.state) &&
           coverage.some(
             (repository) =>
               repository.repo_id === checkpoint.repo_id &&
@@ -496,6 +497,16 @@ export function coordinationRecoveryBlockers(
             ),
           )
         : false
+    const reviewStage = reviewerRunning
+      ? ('running' as const)
+      : currentReview?.state === 'reviewed'
+        ? coverage.some(
+            (repository) =>
+              repository.repo_id === currentReview.repo_id && repository.status === 'findings_open',
+          )
+          ? ('findings' as const)
+          : ('reported' as const)
+        : ('waiting' as const)
     const common = {
       code: blocker.code,
       detail: blocker.message,
@@ -532,16 +543,21 @@ export function coordinationRecoveryBlockers(
           ...common,
           isRunning:
             blocker.code === 'integration.recovery.reviewing' ? reviewerRunning : workerRunning,
+          reviewStage: blocker.code === 'integration.recovery.reviewing' ? reviewStage : undefined,
           summary:
-            blocker.code === 'integration.recovery.reviewing' && reviewerRunning
-              ? `Independent review running: ${unit?.title ?? 'recovered integration'}`
-              : blocker.code === 'integration.recovery.working' && workerRunning
-                ? `Reconciliation running: ${unit?.title ?? 'completed work integration'}`
-                : isIntegrationRecoveryCode(blocker.code)
-                  ? `${recoveryPhaseLabels[blocker.code.split('.').at(-1) ?? ''] ?? 'Recovery pending'}: ${unit?.title ?? 'completed work integration'}`
-                  : unit
-                    ? `Integration needs attention: ${unit.title}`
-                    : 'Completed work needs integration attention',
+            blocker.code === 'integration.recovery.reviewing' && reviewStage === 'findings'
+              ? `Independent review returned findings: ${unit?.title ?? 'recovered integration'}`
+              : blocker.code === 'integration.recovery.reviewing' && reviewStage === 'reported'
+                ? `Independent report recorded: ${unit?.title ?? 'recovered integration'}`
+                : blocker.code === 'integration.recovery.reviewing' && reviewerRunning
+                  ? `Independent review running: ${unit?.title ?? 'recovered integration'}`
+                  : blocker.code === 'integration.recovery.working' && workerRunning
+                    ? `Reconciliation running: ${unit?.title ?? 'completed work integration'}`
+                    : isIntegrationRecoveryCode(blocker.code)
+                      ? `${recoveryPhaseLabels[blocker.code.split('.').at(-1) ?? ''] ?? 'Recovery pending'}: ${unit?.title ?? 'completed work integration'}`
+                      : unit
+                        ? `Integration needs attention: ${unit.title}`
+                        : 'Completed work needs integration attention',
           checkpointId:
             blocker.code === 'integration.recovery.reviewing' ? (currentReview?.id ?? null) : null,
           target:
@@ -593,9 +609,14 @@ export function coordinationRecoveryBlockers(
     )
     if (shared) {
       shared.coveredResults = [...(shared.coveredResults ?? []), title]
-      shared.summary = shared.isRunning
-        ? `One independent review is running for ${shared.coveredResults.length} recovered results`
-        : `One independent review is pending for ${shared.coveredResults.length} recovered results`
+      shared.summary =
+        shared.reviewStage === 'findings'
+          ? `One independent review returned findings for ${shared.coveredResults.length} recovered results`
+          : shared.reviewStage === 'reported'
+            ? `One independent report is recorded for ${shared.coveredResults.length} recovered results`
+            : shared.isRunning
+              ? `One independent review is running for ${shared.coveredResults.length} recovered results`
+              : `One independent review is pending for ${shared.coveredResults.length} recovered results`
       shared.detail += `\n${item.detail}`
     } else grouped.push({ ...item, coveredResults: [title] })
   }
@@ -780,19 +801,23 @@ export function deriveCoordinationNextAction(
   )
   if (orchestratedRecovery.length && !humanRecovery && overview.dispatch.state === 'running') {
     return {
-      summary: orchestratedRecovery.some((item) => item.code === 'integration.recovery.reviewing')
-        ? recoveryBlockers.some(
-            (item) => item.code === 'integration.recovery.reviewing' && item.isRunning,
-          )
-          ? 'Independent review is running for recovered work.'
-          : 'Recovery work is integrated; waiting for independent review.'
-        : orchestratedRecovery.some((item) => item.code === 'integration.recovery.working')
-          ? recoveryBlockers.some(
-              (item) => item.code === 'integration.recovery.working' && item.isRunning,
-            )
-            ? 'An Agent is reconciling integration conflicts.'
-            : 'Reconciliation work is waiting to start.'
-          : 'Integration recovery is pending.',
+      summary: recoveryBlockers.some((item) => item.reviewStage === 'findings')
+        ? 'Independent review returned findings for recovered work.'
+        : recoveryBlockers.some((item) => item.reviewStage === 'reported')
+          ? 'Independent reports are recorded; recovery finalization is pending.'
+          : orchestratedRecovery.some((item) => item.code === 'integration.recovery.reviewing')
+            ? recoveryBlockers.some(
+                (item) => item.code === 'integration.recovery.reviewing' && item.isRunning,
+              )
+              ? 'Independent review is running for recovered work.'
+              : 'Recovery work is integrated; waiting for independent review.'
+            : orchestratedRecovery.some((item) => item.code === 'integration.recovery.working')
+              ? recoveryBlockers.some(
+                  (item) => item.code === 'integration.recovery.working' && item.isRunning,
+                )
+                ? 'An Agent is reconciling integration conflicts.'
+                : 'Reconciliation work is waiting to start.'
+              : 'Integration recovery is pending.',
       detail:
         'The recovery stages below show the recorded plan, reconciliation, integration and review waits. Active Execution counts indicate whether an Agent is running; queued work is not active work.',
       owner: 'Forge',

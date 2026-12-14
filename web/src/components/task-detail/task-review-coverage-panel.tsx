@@ -92,6 +92,12 @@ export function TaskReviewCoveragePanel({
       )
     : []
   const renderCheckpoint = (checkpoint: ReviewCheckpointResponse) => {
+    const findingsOpen = coverageQuery.data?.repositories.some(
+      (repository) =>
+        repository.repo_id === checkpoint.repo_id &&
+        repository.candidate_commit === checkpoint.head_commit &&
+        repository.status === 'findings_open',
+    )
     const reviewers = workUnits.filter((unit) => checkpoint.review_work_unit_ids.includes(unit.id))
     const running =
       workUnitsState === 'loaded' && ['pending', 'in_review'].includes(checkpoint.state)
@@ -105,7 +111,9 @@ export function TaskReviewCoveragePanel({
         : running.length
           ? 'Independent review is running'
           : checkpoint.state === 'reviewed'
-            ? 'Independent report recorded'
+            ? findingsOpen
+              ? 'Independent report recorded; findings remain open'
+              : 'Independent report recorded'
             : checkpoint.state === 'blocked'
               ? 'Independent review is blocked'
               : ['queued', 'pending', 'in_review'].includes(checkpoint.state)

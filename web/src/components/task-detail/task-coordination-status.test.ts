@@ -1349,3 +1349,38 @@ it('does not hide an older failed Human continuation behind other running recove
   ).toMatch(/answer is recorded, but its continuation failed/i)
   expect(coordinationRecoveryBlockers(current)[0].target).toBe('decision')
 })
+
+it('keeps one shared current review visible after it returns findings', () => {
+  const current = overview({
+    blockers: ['first', 'second'].map((id) => ({
+      code: 'integration.recovery.reviewing',
+      message: `WorkUnit ${id} waits for review`,
+      task_role_id: null,
+      actor_ref: null,
+    })),
+  })
+  const units = ['first', 'second'].map((id) =>
+    workUnit({ id, title: id, repository_ids: ['repo-1'] }),
+  )
+  const checkpoints = [
+    {
+      id: 'shared',
+      repo_id: 'repo-1',
+      head_commit: 'head',
+      state: 'reviewed',
+      created_at: '2026-12-14',
+      review_work_unit_ids: [],
+    },
+  ] as unknown as ReviewCheckpointResponse[]
+  const coverage = [
+    { repo_id: 'repo-1', candidate_commit: 'head', status: 'findings_open' },
+  ] as RepoReviewCoverageResponse[]
+  const cards = coordinationRecoveryBlockers(current, units, checkpoints, coverage)
+  expect(cards).toHaveLength(1)
+  expect(cards[0]).toMatchObject({
+    checkpointId: 'shared',
+    reviewStage: 'findings',
+    isRunning: false,
+  })
+  expect(cards[0].summary).toMatch(/returned findings for 2 recovered results/)
+})
