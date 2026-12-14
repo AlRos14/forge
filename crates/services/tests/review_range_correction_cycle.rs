@@ -2387,12 +2387,16 @@ async fn insert_range_triage_request(
         .fetch_one(fixture.db.pool())
         .await
         .expect("Task version reads");
-    let brief = serde_json::json!({"context": {
-        "authorization_version": 1, "task_version": task_version,
-        "team_digest": digest('5'), "envelope_digest": digest('6'),
-        "review_report_artifact_id": report_id, "review_report_digest": report_digest,
-    }})
-    .to_string();
+    let brief = serde_json::to_string(&services::CoordinationBrief {
+        objective: "Triage the exact range report".to_owned(),
+        constraints: None,
+        acceptance_criteria: Vec::new(),
+        context: Some(serde_json::json!({
+            "authorization_version": 1, "task_version": task_version,
+            "team_digest": digest('5'), "envelope_digest": digest('6'),
+            "review_report_artifact_id": report_id, "review_report_digest": report_digest,
+        }).to_string()),
+    }).expect("typed review brief uses the public context-string contract");
     sqlx::query(
         "INSERT INTO task_coordination_request (
              id, task_id, authorization_version, mode, brief_json, objective_digest,

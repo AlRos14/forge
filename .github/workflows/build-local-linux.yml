@@ -70,6 +70,14 @@ jobs:
         env:
           FORGE_SKIP_WEB_BUILD: '1'
         run: cargo test --locked -p api --test execution_controls task_response_exposes_execution_aggregates_without_latest_identity
+      - name: Orchestrated integration recovery regressions
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p services --test task_coordination integration_recovery
+          cargo test --locked -p services --test review_range_correction_cycle integration_recovery
+          cargo test --locked -p api --lib integration_recovery_event_projects_only_bounded_progress_fields
+
       - name: Package
         run: |
           mkdir -p bundle/web
@@ -145,10 +153,13 @@ jobs:
       - name: Terminal password prompt readiness
         run: cargo test --locked -p forge-client --test login_password
       - name: Exact correction and integration cycle
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p services --test review_range_correction_cycle
       - name: Orchestrated integration recovery
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p services --test task_coordination integration_recovery
       - name: Integration recovery event projection
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p api --lib integration_recovery_event_projects_only_bounded_progress_fields
 
 

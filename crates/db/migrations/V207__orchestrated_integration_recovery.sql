@@ -17,6 +17,7 @@ CREATE TABLE work_unit_integration_recovery (
     state TEXT NOT NULL CHECK (state IN ('queued','planning','working','integrating','reviewing','finalizing','resolved','blocked','superseded')),
     detail TEXT,
     verified_targets_json TEXT CHECK (verified_targets_json IS NULL OR json_valid(verified_targets_json)),
+    last_review_observation_json TEXT CHECK (last_review_observation_json IS NULL OR json_valid(last_review_observation_json)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(integration_id,authorization_version),
