@@ -1358,6 +1358,59 @@ impl TaskFailureRetryService {
     }
 }
 
+impl TaskFailureRetryService {
+    pub async fn status(&self, task_id: &str) -> Result<api_types::TaskFailureRetryStatus> {
+        let mut budgets = Vec::new();
+        for kind in [
+            "review_request_changes",
+            "validation_failed",
+            "execution_failed",
+            "work_unit_integration_failed",
+            "task_merge_failed",
+        ] {
+            let epoch:i64=sqlx::query_scalar("SELECT COALESCE(MAX(retry_epoch),0) FROM task_retry_override WHERE task_id=? AND failure_kind=?")
+                .bind(task_id).bind(kind).fetch_one(self.db.pool()).await?;
+            let consumed:i64=sqlx::query_scalar("SELECT COUNT(*) FROM task_failure_retry_receipt WHERE task_id=? AND failure_kind=? AND retry_epoch=?")
+                .bind(task_id).bind(kind).bind(epoch).fetch_one(self.db.pool()).await?;
+            let pending_exhaustions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM task_failure_retry_receipt receipt WHERE receipt.task_id=? AND receipt.failure_kind=? AND receipt.disposition='exhausted'
+                AND NOT EXISTS(SELECT 1 FROM task_retry_override override WHERE override.exhaustion_receipt_id=receipt.id)")
+                .bind(task_id).bind(kind).fetch_one(self.db.pool()).await?;
+            budgets.push(api_types::TaskFailureRetryBudget {
+                failure_kind: kind.to_owned(),
+                consumed,
+                retry_budget: new_retry_receipt_budget(kind).unwrap_or_default(),
+                retry_epoch: epoch,
+                pending_exhaustions,
+            });
+        }
+        let rows=sqlx::query("SELECT repair.*,source.error FROM review_report_repair repair JOIN execution source ON source.id=repair.source_execution_id
+            WHERE repair.task_id=? AND repair.state IN ('queued','authorized','retrying')
+            AND (source.id=(SELECT latest.id FROM execution latest WHERE latest.work_unit_id=repair.work_unit_id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
+             OR EXISTS(SELECT 1 FROM execution child WHERE child.id=repair.retry_execution_id AND child.status IN ('running','pending')))
+            ORDER BY repair.created_at,repair.source_execution_id LIMIT 32")
+            .bind(task_id).fetch_all(self.db.pool()).await?;
+        let report_repairs = rows
+            .into_iter()
+            .map(|row| {
+                Ok(api_types::ReviewReportRepairResponse {
+                    source_execution_id: row.try_get("source_execution_id")?,
+                    work_unit_id: row.try_get("work_unit_id")?,
+                    checkpoint_id: row.try_get("checkpoint_id")?,
+                    state: row.try_get("state")?,
+                    coordinator_execution_id: row.try_get("coordinator_execution_id")?,
+                    retry_execution_id: row.try_get("retry_execution_id")?,
+                    validation_error: row.try_get("error")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(api_types::TaskFailureRetryStatus {
+            policy_version: POLICY_VERSION,
+            budgets,
+            report_repairs,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3842,58 +3895,5 @@ mod tests {
         .await
         .expect("TaskMerge exhaustion count");
         assert_eq!(exhausted_task_merge, 0);
-    }
-}
-
-impl TaskFailureRetryService {
-    pub async fn status(&self, task_id: &str) -> Result<api_types::TaskFailureRetryStatus> {
-        let mut budgets = Vec::new();
-        for kind in [
-            "review_request_changes",
-            "validation_failed",
-            "execution_failed",
-            "work_unit_integration_failed",
-            "task_merge_failed",
-        ] {
-            let epoch:i64=sqlx::query_scalar("SELECT COALESCE(MAX(retry_epoch),0) FROM task_retry_override WHERE task_id=? AND failure_kind=?")
-                .bind(task_id).bind(kind).fetch_one(self.db.pool()).await?;
-            let consumed:i64=sqlx::query_scalar("SELECT COUNT(*) FROM task_failure_retry_receipt WHERE task_id=? AND failure_kind=? AND retry_epoch=?")
-                .bind(task_id).bind(kind).bind(epoch).fetch_one(self.db.pool()).await?;
-            let pending_exhaustions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM task_failure_retry_receipt receipt WHERE receipt.task_id=? AND receipt.failure_kind=? AND receipt.disposition='exhausted'
-                AND NOT EXISTS(SELECT 1 FROM task_retry_override override WHERE override.exhaustion_receipt_id=receipt.id)")
-                .bind(task_id).bind(kind).fetch_one(self.db.pool()).await?;
-            budgets.push(api_types::TaskFailureRetryBudget {
-                failure_kind: kind.to_owned(),
-                consumed,
-                retry_budget: new_retry_receipt_budget(kind).unwrap_or_default(),
-                retry_epoch: epoch,
-                pending_exhaustions,
-            });
-        }
-        let rows=sqlx::query("SELECT repair.*,source.error FROM review_report_repair repair JOIN execution source ON source.id=repair.source_execution_id
-            WHERE repair.task_id=? AND repair.state IN ('queued','authorized','retrying')
-            AND (source.id=(SELECT latest.id FROM execution latest WHERE latest.work_unit_id=repair.work_unit_id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
-             OR EXISTS(SELECT 1 FROM execution child WHERE child.id=repair.retry_execution_id AND child.status IN ('running','pending')))
-            ORDER BY repair.created_at,repair.source_execution_id LIMIT 32")
-            .bind(task_id).fetch_all(self.db.pool()).await?;
-        let report_repairs = rows
-            .into_iter()
-            .map(|row| {
-                Ok(api_types::ReviewReportRepairResponse {
-                    source_execution_id: row.try_get("source_execution_id")?,
-                    work_unit_id: row.try_get("work_unit_id")?,
-                    checkpoint_id: row.try_get("checkpoint_id")?,
-                    state: row.try_get("state")?,
-                    coordinator_execution_id: row.try_get("coordinator_execution_id")?,
-                    retry_execution_id: row.try_get("retry_execution_id")?,
-                    validation_error: row.try_get("error")?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(api_types::TaskFailureRetryStatus {
-            policy_version: POLICY_VERSION,
-            budgets,
-            report_repairs,
-        })
     }
 }
