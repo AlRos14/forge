@@ -165,7 +165,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --locked -p services --test task_coordination integration_recovery
       - name: Integration recovery event projection
-        if: ${{ !cancelled() }}
+        if: ${{ success() }}
         run: cargo test --locked -p api --lib integration_recovery_event_projects_only_bounded_progress_fields
 
 
