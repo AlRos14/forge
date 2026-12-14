@@ -396,7 +396,9 @@ integration conflicts to the coordinator as exact bounded recovery plans. A new
 isolated WorkUnit reconciles the recorded source commits with the current Task
 branch, preserving the original commits in its ancestry and later Task changes.
 The coordinator selects an eligible existing member; the Human does not repeat
-the original finding decisions. The integrated recovery must receive independent
+the original finding decisions. The original result Actor remains a contributor
+for reviewer independence when the recovered source enters the reviewed range.
+The integrated recovery must receive independent
 passing commit-range coverage before the original result receives a new successful
 integration record. The original conflict remains historical evidence.
 

@@ -3314,6 +3314,13 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
         "worker completion/integration must not substitute for independent review"
     );
     let recovered_integration:String=sqlx::query_scalar("SELECT id FROM work_unit_repository_integration WHERE work_unit_id=? AND outcome IN ('success','unchanged') ORDER BY created_at DESC LIMIT 1").bind(&recovery).fetch_one(f.db.pool()).await.unwrap();
+    let contributors = services::review_range::attribution::ReviewAttribution::new(
+        f.db.clone(), f.workspace_root.path().to_path_buf(),
+    ).contributors(&f.task_id, &f.repo_id, &f.base_commit, &reconciled).await.unwrap();
+    assert!(contributors.contributors.iter().any(|c|c.execution_id.as_deref()==Some(execution.as_str())),
+        "independent review must retain the original result Actor as a contributor");
+    ReviewScheduler::new(f.db.clone(),f.workspace_root.path().to_path_buf())
+        .reconcile_task(&f.task_id).await.expect("recovered integrated range schedules independently");
     publish_range_review(
         &f,
         &f.base_commit,

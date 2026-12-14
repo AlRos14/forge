@@ -219,10 +219,16 @@ async fn integration_recovery_restart_reuses_exact_request_and_one_budget_turn()
 #[tokio::test]
 async fn integration_recovery_paused_and_revoked_tasks_do_not_create_a_turn() {
     let f=recovery_fixture("recover-paused").await;
-    sqlx::query("UPDATE task_dispatch SET state='paused' WHERE task_id=?").bind(&f.fixture.task_id).execute(f.fixture.db.pool()).await.unwrap();
+    let dispatch=db::TaskLifecycleRepo::get_task_dispatch(&*f.fixture.db,&f.fixture.task_id).await.unwrap().unwrap();
+    db::TaskLifecycleRepo::transition_task_dispatch(&*f.fixture.db,db::TransitionTaskDispatch{
+        task_id:f.fixture.task_id.clone(),operation:db::TaskDispatchOperation::Pause,state:db::TaskDispatchState::Paused,expected_intent_version:dispatch.version,requested_by_kind:"human".to_owned(),requested_by_id:Some(f.fixture.user_id.clone()),reason:None,idempotency_key:"recovery-paused".to_owned(),request_digest:"b".repeat(64),receipt_id:new_uuid_v4(),created_at:now_rfc3339()
+    }).await.unwrap();
     f.fixture.service.process_integration_recoveries(10).await.unwrap();
     let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM work_unit_integration_recovery WHERE task_id=?").bind(&f.fixture.task_id).fetch_one(f.fixture.db.pool()).await.unwrap();assert_eq!(count,0);
-    sqlx::query("UPDATE task_dispatch SET state='running' WHERE task_id=?").bind(&f.fixture.task_id).execute(f.fixture.db.pool()).await.unwrap();
+    let dispatch=db::TaskLifecycleRepo::get_task_dispatch(&*f.fixture.db,&f.fixture.task_id).await.unwrap().unwrap();
+    db::TaskLifecycleRepo::transition_task_dispatch(&*f.fixture.db,db::TransitionTaskDispatch{
+        task_id:f.fixture.task_id.clone(),operation:db::TaskDispatchOperation::Resume,state:db::TaskDispatchState::Running,expected_intent_version:dispatch.version,requested_by_kind:"human".to_owned(),requested_by_id:Some(f.fixture.user_id.clone()),reason:None,idempotency_key:"recovery-running".to_owned(),request_digest:"b".repeat(64),receipt_id:new_uuid_v4(),created_at:now_rfc3339()
+    }).await.unwrap();
     sqlx::query("UPDATE task_coordination SET revoked_at=? WHERE task_id=?").bind(now_rfc3339()).bind(&f.fixture.task_id).execute(f.fixture.db.pool()).await.unwrap();
     f.fixture.service.process_integration_recoveries(10).await.unwrap();
     let count:i64=sqlx::query_scalar("SELECT COUNT(*) FROM work_unit_integration_recovery WHERE task_id=?").bind(&f.fixture.task_id).fetch_one(f.fixture.db.pool()).await.unwrap();assert_eq!(count,0);
