@@ -167,6 +167,9 @@ export function TaskDetailPage({
   const [activeTab, setActiveTab] = useState<TaskDetailTab>(() =>
     findingFromHash() ? 'review' : initialTab,
   )
+  // Mount expensive history panels only on demand. Retain their drafts after first use.
+  const [historyTask, setHistoryTask] = useState<string | null>(null)
+  const historyRequested = historyTask === taskId
   const [activitySearch, setActivitySearch] = useState('')
   const [focusedWorkUnitId, setFocusedWorkUnitId] = useState<string | null>(null)
   const [focusedTaskRoleId, setFocusedTaskRoleId] = useState<string | null>(null)
@@ -435,12 +438,13 @@ export function TaskDetailPage({
   }
 
   function openCoordinationPlan() {
+    if (!showPrimaryCoordinationControls) setHistoryTask(taskId)
     setActiveTab('overview')
     window.setTimeout(() => {
       const target =
         document.getElementById('coordination-plan-title') ??
         document.getElementById('task-coordination-title')
-      target?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+      if (target) openTaskControl(target.id)
     }, 0)
   }
 
@@ -923,10 +927,18 @@ export function TaskDetailPage({
               />
             </div>
           ) : null}
-          <details className="min-w-0 rounded-lg border p-4 lg:col-span-2">
-            <summary className="cursor-pointer font-medium">Task details and history</summary>
+          <details
+            key={taskId}
+            className="min-w-0 rounded-lg border p-4 lg:col-span-2"
+            onToggle={(event) => {
+              if (event.currentTarget.open) setHistoryTask(taskId)
+            }}
+          >
+            <summary onClick={() => setHistoryTask(taskId)} className="cursor-pointer font-medium">
+              Task details and history
+            </summary>
             <div className="mt-4 grid min-w-0 gap-4 lg:grid-cols-2">
-              {!showPrimaryCoordinationControls ? (
+              {historyRequested && !showPrimaryCoordinationControls ? (
                 <div className="min-w-0 lg:col-span-2">
                   <TaskCoordinationPanel
                     task={task}
@@ -938,10 +950,14 @@ export function TaskDetailPage({
                   />
                 </div>
               ) : null}
-              <div className="min-w-0 lg:col-span-2">
-                <TaskPhaseThreePanel task={task} />
-              </div>
-              <TaskRepositoryPanel task={task} />
+              {historyRequested && (
+                <>
+                  <div className="min-w-0 lg:col-span-2">
+                    <TaskPhaseThreePanel task={task} />
+                  </div>
+                  <TaskRepositoryPanel task={task} />
+                </>
+              )}
               <section className="min-w-0 space-y-3 rounded-lg border p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="font-semibold">Task status</h2>
@@ -1094,63 +1110,69 @@ export function TaskDetailPage({
                   </div>
                 ) : (
                   <ul className="grid min-w-0 gap-2 md:grid-cols-2">
-                    {(dispatch?.work_units ?? []).map((unit) => {
-                      const role = task.task_roles.find((item) => item.role === unit.role)
-                      const statusLabels: Record<string, string> = {
-                        ready: 'Ready to start',
-                        running: 'In progress',
-                        waiting_human: 'Waiting for a person',
-                        waiting_dependency: 'Waiting for prerequisite work',
-                        awaiting_acceptance: 'Result needs acceptance',
-                        awaiting_review_approval: 'Waiting for review approval',
-                        awaiting_review_checkpoint: 'Waiting for prerequisite checkpoint review',
-                        awaiting_integration: 'Waiting for integration',
-                        awaiting_recovery: 'Needs recovery',
-                        unassigned: 'Needs an assignment',
-                        blocked: 'Blocked',
-                        completed: 'Complete',
-                        cancelled: 'Cancelled',
-                      }
-                      return (
-                        <li key={unit.work_unit_id} className="min-w-0 rounded-md border p-3">
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <h3 className="break-words text-sm font-medium">{unit.title}</h3>
-                              <p className="mt-0.5 text-xs text-muted-foreground">
-                                {role?.configuration.display_label ||
-                                  unit.role.replaceAll('_', ' ')}
+                    {historyRequested &&
+                      (dispatch?.work_units ?? []).map((unit) => {
+                        const role = task.task_roles.find((item) => item.role === unit.role)
+                        const statusLabels: Record<string, string> = {
+                          ready: 'Ready to start',
+                          running: 'In progress',
+                          waiting_human: 'Waiting for a person',
+                          waiting_dependency: 'Waiting for prerequisite work',
+                          awaiting_acceptance: 'Result needs acceptance',
+                          awaiting_review_approval: 'Waiting for review approval',
+                          awaiting_review_checkpoint: 'Waiting for prerequisite checkpoint review',
+                          awaiting_integration: 'Waiting for integration',
+                          awaiting_recovery: 'Needs recovery',
+                          unassigned: 'Needs an assignment',
+                          blocked: 'Blocked',
+                          completed: 'Complete',
+                          cancelled: 'Cancelled',
+                        }
+                        return (
+                          <li key={unit.work_unit_id} className="min-w-0 rounded-md border p-3">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <h3 className="break-words text-sm font-medium">{unit.title}</h3>
+                                <p className="mt-0.5 text-xs text-muted-foreground">
+                                  {role?.configuration.display_label ||
+                                    unit.role.replaceAll('_', ' ')}
+                                </p>
+                              </div>
+                              <Badge variant="outline">
+                                {statusLabels[unit.state] || 'Status unavailable'}
+                              </Badge>
+                            </div>
+                            {unit.assigned_actor ? (
+                              <ActorIdentity
+                                className="mt-2"
+                                actor={unit.assigned_actor}
+                                agents={agents}
+                                members={members}
+                                daemons={daemons}
+                              />
+                            ) : (
+                              <p className="mt-2 text-xs text-muted-foreground">
+                                No Actor assigned
                               </p>
-                            </div>
-                            <Badge variant="outline">
-                              {statusLabels[unit.state] || 'Status unavailable'}
-                            </Badge>
-                          </div>
-                          {unit.assigned_actor ? (
-                            <ActorIdentity
-                              className="mt-2"
-                              actor={unit.assigned_actor}
-                              agents={agents}
-                              members={members}
-                              daemons={daemons}
-                            />
-                          ) : (
-                            <p className="mt-2 text-xs text-muted-foreground">No Actor assigned</p>
-                          )}
-                          {unit.reason ? (
-                            <p className="mt-2 text-xs text-muted-foreground">{unit.reason}</p>
-                          ) : null}
-                          <details className="mt-2 text-xs text-muted-foreground">
-                            <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                              Work item reference
-                            </summary>
-                            <div className="mt-1 flex min-w-0 items-center gap-1">
-                              <code className="min-w-0 break-all">{unit.work_unit_id}</code>
-                              <CopyReferenceButton value={unit.work_unit_id} label="WorkUnit ID" />
-                            </div>
-                          </details>
-                        </li>
-                      )
-                    })}
+                            )}
+                            {unit.reason ? (
+                              <p className="mt-2 text-xs text-muted-foreground">{unit.reason}</p>
+                            ) : null}
+                            <details className="mt-2 text-xs text-muted-foreground">
+                              <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                                Work item reference
+                              </summary>
+                              <div className="mt-1 flex min-w-0 items-center gap-1">
+                                <code className="min-w-0 break-all">{unit.work_unit_id}</code>
+                                <CopyReferenceButton
+                                  value={unit.work_unit_id}
+                                  label="WorkUnit ID"
+                                />
+                              </div>
+                            </details>
+                          </li>
+                        )
+                      })}
                   </ul>
                 )}
                 <CollapsibleSection
@@ -1402,7 +1424,8 @@ export function TaskDetailPage({
                 ) : workUnits.filter((unit) => unit.status === 'completed').length ? (
                   <p className="text-sm">
                     {workUnits.filter((unit) => unit.status === 'completed').length} of{' '}
-                    {workUnits.length} work items are marked complete.
+                    {workUnits.filter((unit) => unit.status !== 'cancelled').length} current work
+                    items are marked complete.
                   </p>
                 ) : (
                   <p className="text-sm text-muted-foreground">
@@ -1446,6 +1469,7 @@ export function TaskDetailPage({
             )}
             onOpenCoordination={() => {
               setActiveTab('overview')
+              if (!showPrimaryCoordinationControls) setHistoryTask(taskId)
               requestAnimationFrame(() => openTaskControl('task-coordination-authorization'))
             }}
             workUnits={workUnits}

@@ -907,7 +907,11 @@ export function useTaskValidationCheckRequestsQuery(taskId: string) {
     queryFn: () =>
       apiFetch<ValidationCheckRequestListResponse>(`/tasks/${taskId}/validation-check-requests`),
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    staleTime: 10_000,
+    refetchInterval: (query) =>
+      query.state.data?.items.some((item) => item.state === 'queued' || item.state === 'running')
+        ? 5_000
+        : 30_000,
   })
 }
 
@@ -917,7 +921,8 @@ export function useTaskValidationComparisonsQuery(taskId: string) {
     queryFn: () =>
       apiFetch<ValidationComparisonListResponse>(`/tasks/${taskId}/validation-comparisons`),
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
   })
 }
 
@@ -1598,7 +1603,9 @@ export function useTaskReworkAutomationQuery(taskId: string) {
     queryFn: () =>
       apiFetch<TaskReworkAutomationIntentsResponse>(`/tasks/${taskId}/rework/automation`),
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    staleTime: 10_000,
+    refetchInterval: (query) =>
+      query.state.data?.items.some((item) => item.state === 'pending') ? 5_000 : 30_000,
   })
 }
 

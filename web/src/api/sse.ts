@@ -80,9 +80,12 @@ export function routeSsePayload(
   if (eventType.startsWith('gate.')) {
     const taskId = typeof facts.task_id === 'string' ? facts.task_id : payload.scope_id
     if (taskId) {
-      void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.task(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.gates(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId), exact: true })
     } else {
       invalidateAllActiveQueries(queryClient)
     }
@@ -91,9 +94,20 @@ export function routeSsePayload(
   if (eventType.startsWith('execution.') && payload.entity_type === 'execution') {
     const taskId = payload.scope_type === 'task' ? payload.scope_id : undefined
     if (taskId) {
-      void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.task(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
+      // qk.task is also the prefix of every Task history query. A worker
+      // transition affects the live summary, not every past decision and PR.
       void queryClient.invalidateQueries({ queryKey: qk.executions(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId), exact: true })
+      void queryClient.invalidateQueries({ queryKey: qk.gates(taskId) })
+      if (eventType !== 'execution.started') {
+        void queryClient.invalidateQueries({ queryKey: qk.reviewLines(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.reviewExecutions(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskArtifacts(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskReworkAutomation(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskUsage(taskId) })
+      }
       void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskDiff(taskId) })
@@ -169,16 +183,19 @@ export function routeSsePayload(
       void queryClient.invalidateQueries({ queryKey: qk.reviewPolicy(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.reviewCoverage(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.reviewCheckpoints(taskId) })
-      void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
       if (
+        eventType === 'review.coverage_changed' ||
         eventType === 'review.range_reported' ||
         eventType === 'review.findings_triaged' ||
         eventType === 'review.finding_resolved'
       ) {
         void queryClient.invalidateQueries({ queryKey: qk.reviewFindings(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskHumanDecisions(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskReworkAutomation(taskId) })
       }
-      void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.task(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.gates(taskId) })
@@ -201,12 +218,20 @@ export function routeSsePayload(
       void queryClient.invalidateQueries({ queryKey: ['task-autonomy-limits', taskId] })
       void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskQualityRequests(taskId) })
-      void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.task(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.lifecycleTransitions(taskId) })
       invalidateProjectTaskLists(queryClient)
+      void queryClient.invalidateQueries({ queryKey: qk.taskHumanDecisions(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskReworkAutomation(taskId) })
+      if (eventType === 'task.review_triaged' || eventType === 'task.repository_set_replanned') {
+        void queryClient.invalidateQueries({ queryKey: qk.reviewFindings(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.reviewCoverage(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.reviewCheckpoints(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.reviewLines(taskId) })
+      }
       if (eventType === 'task.autonomy_limits_changed') {
         void queryClient.invalidateQueries({
           predicate: (query) => query.queryKey[0] === 'projects' && query.queryKey[2] === 'plan',
@@ -365,7 +390,8 @@ export function collectInvalidations(client: QueryClient) {
   }
   const target: InvalidationTarget = {
     invalidateQueries: (filter = {}) => {
-      if (filter.queryKey && !filter.predicate) keys.set(JSON.stringify(filter.queryKey), filter)
+      if (filter.queryKey && !filter.predicate)
+        keys.set(JSON.stringify([filter.queryKey, Boolean(filter.exact)]), filter)
       else predicates.push(filter)
       timer ??= setTimeout(flush, 500)
       return Promise.resolve()

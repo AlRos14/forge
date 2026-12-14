@@ -14,6 +14,7 @@ import type {
   TaskCoordinationRequestResponse,
   WorkUnitResponse,
 } from '@/types/generated'
+import '@/lib/i18n'
 import { TaskJourneyPanel } from './task-journey-panel'
 
 const data = vi.hoisted(() => ({
@@ -268,6 +269,9 @@ describe('TaskJourneyPanel', () => {
         id,
         status,
         role: 'implementer',
+        progress_kind: ['infra', 'backend', 'delivery', 'old-plan'].includes(id)
+          ? 'planned'
+          : 'other',
         requires_integration: requiresIntegration,
         assigned_actor: null,
         readiness: { active_execution_ids: [] },
@@ -298,6 +302,50 @@ describe('TaskJourneyPanel', () => {
     })
     expect(screen.getByText('1 of 2 planned repository items complete')).toBeTruthy()
     expect(screen.getByText('0 active worker executions')).toBeTruthy()
+  })
+
+  it('keeps the entire plan visible when the last plan was a recovery and opens exact work', () => {
+    const unit = (id: string, progress_kind: string, status: string = 'completed') =>
+      ({
+        id,
+        title: 'Title ' + id,
+        role: 'worker',
+        progress_kind,
+        status,
+        readiness: { active_execution_ids: [], unsatisfied_dependency_ids: [] },
+      }) as unknown as WorkUnitResponse
+    const onOpenWorkUnit = vi.fn()
+    const onOpenReview = vi.fn()
+    data.findings = [
+      { id: 'one', open: true, severity: 'P2' },
+      { id: 'one', open: true, severity: 'P2' },
+      { id: 'two', open: false, severity: 'P3' },
+    ]
+    renderPanel({
+      onOpenWorkUnit,
+      onOpenReview,
+      workUnits: [
+        unit('done', 'planned'),
+        unit('later', 'planned', 'open'),
+        unit('retry', 'recovery'),
+        unit('verify', 'review'),
+        unit('fix', 'correction'),
+        unit('past', 'planned', 'cancelled'),
+      ],
+    })
+    const summary = within(screen.getByRole('region', { name: 'Task progress' }))
+    const plan = summary.getByRole('button', { name: /Planned work/ })
+    expect(plan.textContent).toContain('1 / 2')
+    expect(summary.getByText('Cancelled · 1 excluded')).toBeTruthy()
+    fireEvent.click(plan)
+    fireEvent.click(summary.getByRole('button', { name: 'Open' }))
+    expect(summary.queryByText('Title done')).toBeNull()
+    fireEvent.click(summary.getByRole('button', { name: /Title later/ }))
+    expect(onOpenWorkUnit).toHaveBeenCalledWith('later')
+    fireEvent.click(summary.getByRole('button', { name: /Integration recovery/ }))
+    expect(summary.getByText('Title retry')).toBeTruthy()
+    fireEvent.click(summary.getByRole('button', { name: /Open findings · 1 of 2/ }))
+    expect(onOpenReview).toHaveBeenCalledWith(null, 'review-findings-title')
   })
 
   it('links to the open Human decision without repeating its question', () => {
@@ -542,6 +590,24 @@ it('separates a previous correction choice from current verification and a trans
   expect(screen.queryByText(/Blocked · needs intervention/)).toBeNull()
   fireEvent.click(screen.getByRole('button', { name: 'View evidence' }))
   expect(onOpenFinding).toHaveBeenCalledWith(finding)
+})
+
+it('separates the latest decision from a previous approval and a current hold', () => {
+  const report = '11111111-1111-4111-8111-111111111111'
+  const id = '22222222-2222-4222-8222-222222222222'
+  const source = {
+    ...decision('answered'),
+    question: `Choose how to handle the Human-routed findings in ReviewReport ${report}: ${id}`,
+    evidence_links: [{ kind: 'review_report', id: report }],
+  }
+  data.decisions = [
+    { ...source, answered_option_id: 'keep_open', answered_at: '2026-12-14T23:19:00Z' },
+    { ...source, id: 'older', answered_option_id: 'correct', answered_at: '2026-12-14T14:00:00Z' },
+  ]
+  data.findings = [{ id, title: 'Evidence missing', severity: 'P1', open: true, repo_id: 'repo' }]
+  renderPanel({})
+  expect(screen.getByText(/Last answer · keep open/)).toBeTruthy()
+  expect(screen.queryByText(/Correction previously approved|Acceptance remains blocked/)).toBeNull()
 })
 
 it('shows only the active execution model and opens its exact work', () => {

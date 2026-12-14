@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Plan and Task Overview show searchable progress, dependent tasks and
+  cancelled history separately. The browser defers hidden history reads
+  and narrows refreshes on execution, coordination and review events.
+
 - Project and Task progress now distinguish planned work across all plans from
   corrections, independent reviews and integration recovery. V213 indexes
   activity and review dependencies and retains the original checkpoint ordering.

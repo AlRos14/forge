@@ -7,6 +7,21 @@ without a plan. Project Copilot may suggest a plan from free-form instructions,
 conversation, diagrams, lists, or project material; it returns a typed proposal
 with source provenance. Humans do not have to author JSON.
 
+## Reading progress
+
+**Plan** counts tasks with lifecycle `done` against all non-cancelled tasks
+registered in Forge. Cancelled tasks remain available in history. Readiness
+for a new launch is separate from ongoing work, delivery and the number of
+running executions. Phase and status filters are for reading progress.
+They never change the batch selection or its authorization.
+
+Open a task to see its **Task progress** breakdown. Both pages count planned
+work across materialized plans. A one-item integration recovery therefore
+cannot replace the full task plan. Reviews, corrections, recoveries and
+other work each have their own totals. Select a group to search its work
+and open the exact work item. Bars count work items, with no estimate of
+effort or remaining time. A completed review can still have open findings.
+
 ## Graph and proposals
 
 `GET /projects/{id}/plan` includes every visible, non-deleted Task and every

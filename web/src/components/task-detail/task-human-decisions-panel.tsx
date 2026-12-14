@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useProgressText } from '@/components/work-progress'
 import { toast } from 'sonner'
 import {
   useAnswerHumanDecision,
@@ -329,6 +330,7 @@ export function TaskHumanDecisionCard({
   onRetryContinuation?: () => void
   continuationRefreshing?: boolean
 }) {
+  const progress = useProgressText()
   const answer = useAnswerHumanDecision()
   const [optionId, setOptionId] = useState(decision.recommended_option_id ?? '')
   const [note, setNote] = useState('')
@@ -393,6 +395,13 @@ export function TaskHumanDecisionCard({
   const optionsList = (
     <ul className="space-y-2" aria-label="Options">
       {decision.options.map((option) => {
+        const scopeOption =
+          open &&
+          reviewFindingQuestion &&
+          option.authority_effect === 'scope' &&
+          (option.id === 'correct' || option.id === 'keep_open')
+            ? option.id
+            : null
         const recommended = option.id === decision.recommended_option_id
         const isChosen = decision.answered_option_id === option.id
         const blocked = !canAnswerDecisionOption(option.authority_effect, canAuthority)
@@ -417,7 +426,9 @@ export function TaskHumanDecisionCard({
               ) : null}
               <span className="min-w-0 space-y-1">
                 <span className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{option.label}</span>
+                  <span className="font-medium">
+                    {scopeOption ? progress(scopeOption) : option.label}
+                  </span>
                   {recommended ? <Badge variant="default">Recommended</Badge> : null}
                   {isChosen && open ? <Badge variant="outline">Chosen</Badge> : null}
                   <Badge variant={authorityEffectVariant(option.authority_effect)}>
@@ -425,7 +436,9 @@ export function TaskHumanDecisionCard({
                   </Badge>
                 </span>
                 <span className="block break-words text-muted-foreground">
-                  {option.description}
+                  {scopeOption
+                    ? progress(scopeOption === 'correct' ? 'scopeCorrect' : 'scopeKeep')
+                    : option.description}
                 </span>
                 <span className="block break-words text-xs text-muted-foreground">
                   Consequence: {option.consequence}
@@ -461,9 +474,7 @@ export function TaskHumanDecisionCard({
           {reviewFindingQuestion ? (
             <>
               <p className="break-words text-sm text-muted-foreground">
-                {open
-                  ? 'Decide whether to request additional correction work. This choice grants no external access and does not close a finding.'
-                  : 'The findings referenced by this earlier request.'}
+                {open ? progress('scopeOnly') : 'The findings referenced by this earlier request.'}
               </p>
               <ReviewFindingSummary
                 taskId={task.id}
@@ -657,6 +668,7 @@ export function TaskHumanDecisionsPanel({
   task: Task
   members: ProjectMemberResponse[]
 }) {
+  const progress = useProgressText()
   const user = useAuthStore((state) => state.user)
   const query = useTaskHumanDecisionsQuery(task.id)
   const canAuthority = members.some(
@@ -690,7 +702,7 @@ export function TaskHumanDecisionsPanel({
     >
       {showHeading ? (
         <h3 id="human-decisions-title" className="font-semibold">
-          Decisions for you
+          {progress('decisions')}
         </h3>
       ) : null}
       {checking &&

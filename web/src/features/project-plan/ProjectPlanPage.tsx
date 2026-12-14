@@ -22,6 +22,7 @@ import {
   formatMinuteRange,
   layoutProjectGraph,
 } from './graph-layout'
+import { ProjectProgress } from './ProjectProgress'
 import { useProjectPlanMutations, useProjectPlanQuery } from './hooks'
 
 type PlanNode = ProjectPlanNodeResponse
@@ -725,11 +726,25 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
         </Button>
       </header>
 
-      <div className="rounded-lg border border-primary/20 bg-primary/5 p-4 text-sm">
-        <p className="font-medium">{t('projectPlan.optionalTitle')}</p>
-        <p className="mt-1 text-xs text-muted-foreground">{t('projectPlan.optionalDescription')}</p>
-        <p className="mt-2 text-xs text-muted-foreground">{t('projectPlan.copilotHint')}</p>
-      </div>
+      {nodes.length > 0 ? (
+        <ProjectProgress
+          key={projectId}
+          nodes={nodes}
+          hasPlan={
+            graph.proposals.some((proposal) => proposal.state === 'applied') ||
+            graph.sources.length > 0 ||
+            nodes.some((node) => node.phase?.trim() || node.source_ids.length)
+          }
+        />
+      ) : (
+        <div className="rounded-lg border border-primary/20 bg-primary/5 p-4 text-sm">
+          <p className="font-medium">{t('projectPlan.optionalTitle')}</p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {t('projectPlan.optionalDescription')}
+          </p>
+          <p className="mt-2 text-xs text-muted-foreground">{t('projectPlan.copilotHint')}</p>
+        </div>
+      )}
 
       {actionError ? (
         <div
@@ -743,42 +758,59 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
         </div>
       ) : null}
 
-      <section aria-labelledby="project-plan-proposals" className="space-y-3">
-        <div className="flex flex-wrap items-end justify-between gap-2">
-          <div>
-            <h2 id="project-plan-proposals" className="text-base font-semibold">
-              {t('projectPlan.proposals')}
-            </h2>
-            <p className="mt-1 text-xs text-muted-foreground">{t('projectPlan.proposalsHint')}</p>
-          </div>
-          <span className="text-xs text-muted-foreground">
+      {nodes.length > 0 && !graph.proposals.length ? (
+        <details className="rounded-lg border p-3 text-sm">
+          <summary className="cursor-pointer font-medium">
+            {t('projectPlan.proposals')} ·{' '}
             {t('projectPlan.graphVersion', { version: graph.version })}
-          </span>
-        </div>
-        {graph.proposals.length === 0 ? (
-          <Card className="p-4 text-sm text-muted-foreground">{t('projectPlan.noProposals')}</Card>
-        ) : (
-          <div className="space-y-3">
-            {graph.proposals.map((proposal) => (
-              <ProposalReview
-                key={proposal.id}
-                proposal={proposal}
-                graphVersion={graph.version}
-                canApply={canWritePlan}
-                isApplying={mutations.apply.isPending}
-                canRetryApply={retryableApplyProposalIds.has(proposal.id)}
-                onApply={() => applyProposal(proposal)}
-                t={t}
-              />
-            ))}
+          </summary>
+          <p className="mt-2 text-muted-foreground">{t('projectPlan.noProposals')}</p>
+          <p className="mt-2 text-muted-foreground">{t('projectPlan.copilotHint')}</p>
+        </details>
+      ) : (
+        <section aria-labelledby="project-plan-proposals" className="space-y-3">
+          <div className="flex flex-wrap items-end justify-between gap-2">
+            <div>
+              <h2 id="project-plan-proposals" className="text-base font-semibold">
+                {t('projectPlan.proposals')}
+              </h2>
+              <p className="mt-1 text-xs text-muted-foreground">{t('projectPlan.proposalsHint')}</p>
+            </div>
+            <span className="text-xs text-muted-foreground">
+              {t('projectPlan.graphVersion', { version: graph.version })}
+            </span>
           </div>
-        )}
-      </section>
+          {graph.proposals.length === 0 ? (
+            <Card className="p-4 text-sm text-muted-foreground">
+              {t('projectPlan.noProposals')}
+            </Card>
+          ) : (
+            <div className="space-y-3">
+              {graph.proposals.map((proposal) => (
+                <ProposalReview
+                  key={proposal.id}
+                  proposal={proposal}
+                  graphVersion={graph.version}
+                  canApply={canWritePlan}
+                  isApplying={mutations.apply.isPending}
+                  canRetryApply={retryableApplyProposalIds.has(proposal.id)}
+                  onApply={() => applyProposal(proposal)}
+                  t={t}
+                />
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       <section aria-labelledby="project-plan-graph" className="space-y-4">
         <div className="flex flex-wrap items-end justify-between gap-3">
           <div>
-            <h2 id="project-plan-graph" className="text-base font-semibold">
+            <h2
+              id="project-plan-graph"
+              tabIndex={-1}
+              className="scroll-mt-20 text-base font-semibold"
+            >
               {t('projectPlan.graphTitle')}
             </h2>
             <p className="mt-1 text-xs text-muted-foreground">{t('projectPlan.graphHint')}</p>

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import type { QueryClient } from '@tanstack/react-query'
+import { QueryClient } from '@tanstack/react-query'
 import type { ForgeEvent, PublicEventType } from '@/types/generated'
 import { routeSsePayload, useSSE, createEventDeduplicator, collectInvalidations } from './sse'
 import { act, renderHook, waitFor } from '@testing-library/react'
@@ -71,6 +71,49 @@ describe('routeSsePayload', () => {
       ]),
     )
     expect(dispatch).not.toHaveBeenCalled()
+  })
+
+  it('refreshes current work without refetching old requests and unrelated panels on start', () => {
+    vi.useFakeTimers()
+    const client = new QueryClient()
+    const batch = collectInvalidations(client)
+    try {
+      const current = [
+        ['tasks', 't'],
+        ['tasks', 't', 'work-units'],
+        ['tasks', 't', 'coordination'],
+        ['task-dispatch', 't'],
+      ]
+      const history = [
+        ['tasks', 't', 'pr-feedback'],
+        ['tasks', 't', 'coordination', 'requests', 'past'],
+        ['tasks', 'other'],
+      ]
+      for (const key of [...current, ...history]) client.setQueryData(key, 'cached')
+      routeSsePayload(
+        event('execution.started', { entity_type: 'execution', scope_type: 'task', scope_id: 't' }),
+        batch.target,
+        { dispatch: vi.fn() },
+      )
+      vi.advanceTimersByTime(500)
+      for (const key of current) expect(client.getQueryState(key)?.isInvalidated).toBe(true)
+      for (const key of history) expect(client.getQueryState(key)?.isInvalidated).toBe(false)
+      // A narrow event in the same burst must never overwrite a full resync.
+      routeSsePayload(event('task.lifecycle_changed', { entity_id: 't' }), batch.target, {
+        dispatch: vi.fn(),
+      })
+      routeSsePayload(
+        event('execution.started', { entity_type: 'execution', scope_type: 'task', scope_id: 't' }),
+        batch.target,
+        { dispatch: vi.fn() },
+      )
+      vi.advanceTimersByTime(500)
+      expect(client.getQueryState(history[1])?.isInvalidated).toBe(true)
+    } finally {
+      batch.clear()
+      client.clear()
+      vi.useRealTimers()
+    }
   })
 
   it('invalidates exact Task-scoped execution projections', () => {

@@ -550,6 +550,10 @@ describe('Task WorkUnit preparation and launch', () => {
         },
       }
       render(<TaskDetailPage taskId="task-1" />)
+      if (!stale) {
+        expect(screen.queryByText('Task coordination')).toBeNull()
+        fireEvent.click(screen.getByText('Task details and history'))
+      }
       const controls = screen.getByText('Task coordination')
       expect(controls.getAttribute('data-autonomy-limits')).toBe('false')
       expect(screen.queryAllByText('Coordinator budget action')).toHaveLength(1)

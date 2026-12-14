@@ -1,3 +1,4 @@
+import { useProgressText } from '@/components/work-progress'
 import { useOperabilityText } from '@/lib/operability-copy'
 import { Badge } from '@/components/ui/badge'
 import type {
@@ -13,25 +14,38 @@ import { parseReviewFindingQuestion } from './human-decision-summary'
 export function ReviewPriorities({
   findings,
   decisions,
+  heldIds = [],
   units,
   unitsState,
   onOpenFinding,
 }: {
   findings: ReviewFindingResponse[]
   decisions: HumanDecisionResponse[]
+  heldIds?: string[]
   units: WorkUnitResponse[]
   unitsState: ReviewFindingsDataState
   onOpenFinding?: (id: string) => void
 }) {
   const text = useOperabilityText()
+  const progress = useProgressText()
   const byId = new Map(units.map((unit) => [unit.id, unit]))
   const pending = new Map<string, string>()
-  const approved = new Set<string>()
+  const lastAnswer = new Map<string, HumanDecisionResponse>()
   for (const decision of decisions) {
     if (decision.state !== 'answered' && decision.state !== 'open') continue
     for (const id of parseReviewFindingQuestion(decision)?.findingIds ?? []) {
       if (decision.state === 'open') pending.set(id, decision.id)
-      else if (decision.answered_option_id === 'correct') approved.add(id)
+      else {
+        // The latest recorded answer is context. Only an exact, current hold
+        // from the server determines whether the finding is still on hold.
+        const prior = lastAnswer.get(id)
+        if (
+          !prior ||
+          Date.parse(decision.answered_at ?? decision.created_at) >
+            Date.parse(prior.answered_at ?? prior.created_at)
+        )
+          lastAnswer.set(id, decision)
+      }
     }
   }
   const risks = [
@@ -79,18 +93,24 @@ export function ReviewPriorities({
                         ? text('verificationOutstanding')
                         : text('resolutionOutstanding')
           const decision = pending.get(finding.id)
+          const held = !decision && heldIds.includes(finding.id)
+          const choice = lastAnswer.get(finding.id)?.answered_option_id
+          const history =
+            choice === 'correct'
+              ? text('priorCorrection')
+              : choice === 'keep_open'
+                ? progress('priorKeep')
+                : null
           return (
             <li key={finding.id} className="flex flex-wrap items-start gap-2 p-3 text-sm">
               <Badge variant="outline">{finding.severity}</Badge>
               <div className="min-w-0 flex-1 basis-52">
                 <p className="break-words font-medium">{finding.title}</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {approved.has(finding.id) ? (
-                    <span className="font-medium text-foreground">
-                      {text('priorCorrection')} ·{' '}
-                    </span>
+                  {!held && history ? (
+                    <span className="font-medium text-foreground">{history} · </span>
                   ) : null}
-                  {state}
+                  {held ? progress('held') : state}
                 </p>
               </div>
               {decision ? (

@@ -1,3 +1,5 @@
+import { TaskProgress } from './task-progress'
+import { useProgressText } from '@/components/work-progress'
 import { CoordinatorAvailabilityRecoveryPanel } from './coordinator-availability-recovery-panel'
 import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
 import { currentWorkerModel } from './worker-activity'
@@ -202,6 +204,7 @@ export function TaskJourneyPanel({
   onOpenResults: () => void
 }) {
   const text = useOperabilityText()
+  const progress = useProgressText()
   const qualityQuery = useTaskQualityRequestsQuery(task.id)
   const interventionsQuery = useTaskInterventionsQuery(task.id)
   const reworkAutomationQuery = useTaskReworkAutomationQuery(task.id)
@@ -305,14 +308,12 @@ export function TaskJourneyPanel({
   const workStages = journey.stages.filter(
     (stage) => stage.id === 'execution' || stage.id === 'quality' || stage.id === 'delivery',
   )
-  const planUnitIds = new Set(coordination.latest_plan?.materialization?.work_unit_ids ?? [])
-  const planUnits = workUnits.filter((unit) => planUnitIds.has(unit.id))
-  const repositoryPlanUnits = planUnits.filter((unit) => unit.requires_integration)
+  const repositoryPlanUnits = workUnits.filter(
+    (unit) =>
+      unit.progress_kind === 'planned' && unit.status !== 'cancelled' && unit.requires_integration,
+  )
   const planRepositoryProgress =
-    workUnitsState === 'loaded' &&
-    planUnitIds.size > 0 &&
-    planUnits.length === planUnitIds.size &&
-    repositoryPlanUnits.length > 0
+    workUnitsState === 'loaded' && repositoryPlanUnits.length > 0
       ? `${repositoryPlanUnits.filter((unit) => unit.status === 'completed').length} of ${repositoryPlanUnits.length} planned repository items complete`
       : null
   const activeExecutionCount = new Set(
@@ -360,9 +361,11 @@ export function TaskJourneyPanel({
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-xs font-semibold uppercase tracking-wide text-primary">Task journey</p>
+          <p className="text-xs font-semibold uppercase tracking-wide text-primary">
+            {progress('journey')}
+          </p>
           <h2 id="task-journey-title" className="text-lg font-semibold">
-            Current situation
+            {progress('situation')}
           </h2>
         </div>
       </div>
@@ -376,14 +379,19 @@ export function TaskJourneyPanel({
       >
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs font-medium uppercase tracking-wide opacity-80">
-            Next step · {transport ? 'Forge' : journey.nextOwner}
+            {progress('next')} ·{' '}
+            {transport
+              ? 'Forge'
+              : journey.nextOwner === 'You'
+                ? progress('you')
+                : journey.nextOwner}
           </p>
           {needsIntervention ? (
             <Badge variant="destructive">
-              {workerFailed ? text('technicalStop') : 'Blocked · needs intervention'}
+              {workerFailed ? text('technicalStop') : progress('blockedAction')}
             </Badge>
           ) : journey.escalatedToHuman ? (
-            <Badge variant="destructive">Needs you</Badge>
+            <Badge variant="destructive">{progress('needsYou')}</Badge>
           ) : null}
         </div>
         <p className="mt-1 break-words text-base font-semibold sm:text-lg">
@@ -467,6 +475,19 @@ export function TaskJourneyPanel({
           <p className="mt-1 text-sm opacity-80">{text('noPendingAnswers')}</p>
         ) : null}
       </div>
+
+      <TaskProgress
+        key={`progress-${task.id}`}
+        projectId={task.project_id}
+        lifecycle={task.lifecycle.state}
+        units={workUnits}
+        state={workUnitsState}
+        dispatch={dispatch?.work_units}
+        findings={reviewFindingItems}
+        findingsState={reviewFindingsState}
+        onOpen={onOpenWorkUnit ?? onOpenAdvancedWork}
+        onReview={() => onOpenReview(null, 'review-findings-title')}
+      />
 
       {(recoveryGroups.length > 0 || pendingReviews.length > 0) &&
       !['done', 'cancelled', 'merging', 'ready_to_merge'].includes(task.lifecycle.state) ? (
@@ -633,6 +654,9 @@ export function TaskJourneyPanel({
       {reviewFindingsState === 'loaded' ? (
         <ReviewPriorities
           findings={reviewFindingItems}
+          heldIds={coordination.review_triage?.flatMap(
+            (triage) => triage.retained_hold_finding_ids ?? [],
+          )}
           decisions={humanDecisions}
           units={workUnits}
           unitsState={workUnitsState}
