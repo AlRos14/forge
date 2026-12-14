@@ -986,16 +986,26 @@ impl TaskService {
         // and work scope, but start the same harness with fresh continuity.
         let selected_profile_changed = continuation == FollowUpContinuation::Ordinary
             && parent_actor_matches
-            && parent_execution.executor_config_snapshot_json.as_deref()
+            && parent_execution
+                .executor_config_snapshot_json
+                .as_deref()
                 .and_then(|snapshot| serde_json::from_str::<Value>(snapshot).ok())
                 .is_some_and(|snapshot| {
                     snapshot.get("executor_type").and_then(Value::as_str)
                         == Some(agent.executor_type.as_str())
-                        && snapshot.get("profile_id").and_then(Value::as_str)
-                            .is_some_and(|profile| !profile.is_empty() && profile != agent.profile_id)
+                        && snapshot
+                            .get("profile_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|profile| {
+                                !profile.is_empty() && profile != agent.profile_id
+                            })
                 });
         if selected_profile_changed {
-            if let Some(prompt) = parent_execution.prompt.as_deref().filter(|prompt| !prompt.trim().is_empty()) {
+            if let Some(prompt) = parent_execution
+                .prompt
+                .as_deref()
+                .filter(|prompt| !prompt.trim().is_empty())
+            {
                 if !message.contains(prompt) {
                     message = format!("{prompt}\n\nHuman follow-up after the selected Agent profile changed:\n{message}");
                 }
