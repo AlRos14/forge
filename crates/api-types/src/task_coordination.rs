@@ -725,3 +725,39 @@ pub struct RetryCoordinatorAvailabilityRequest {
     pub expected_authorization_version: i64,
     pub idempotency_key: String,
 }
+
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TaskFailureRetryBudget {
+    pub failure_kind: String,
+    #[ts(type = "number")]
+    pub consumed: i64,
+    #[ts(type = "number")]
+    pub retry_budget: i64,
+    #[ts(type = "number")]
+    pub retry_epoch: i64,
+    #[ts(type = "number")]
+    pub pending_exhaustions: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ReviewReportRepairResponse {
+    pub source_execution_id: String,
+    pub work_unit_id: String,
+    pub checkpoint_id: String,
+    pub state: String,
+    pub coordinator_execution_id: Option<String>,
+    pub retry_execution_id: Option<String>,
+    pub validation_error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TaskFailureRetryStatus {
+    #[ts(type = "number")]
+    pub policy_version: i64,
+    pub budgets: Vec<TaskFailureRetryBudget>,
+    pub report_repairs: Vec<ReviewReportRepairResponse>,
+}

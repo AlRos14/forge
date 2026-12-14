@@ -94,6 +94,9 @@ fn export_typescript() {
     std::env::set_current_dir(&out_dir).expect("switch to types output directory");
     TaskAutonomyLimits::export().expect("export TaskAutonomyLimits");
     TaskAutonomyUsage::export().expect("export TaskAutonomyUsage");
+    TaskFailureRetryBudget::export().expect("export TaskFailureRetryBudget");
+    ReviewReportRepairResponse::export().expect("export ReviewReportRepairResponse");
+    TaskFailureRetryStatus::export().expect("export TaskFailureRetryStatus");
     ReviewContextEntry::export().expect("export ReviewContextEntry");
     ReviewContextResponse::export().expect("export ReviewContextResponse");
     UpdateReviewContextRequest::export().expect("export UpdateReviewContextRequest");

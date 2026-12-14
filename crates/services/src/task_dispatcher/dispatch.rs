@@ -226,6 +226,9 @@ pub(crate) async fn work_unit_consumption_context(
     use db::{CollaborationRepo, ExecutionRepo, WorkspaceRepo};
     use sqlx::Row;
     let mut sections = Vec::new();
+    if let Some(feedback) = crate::review_report_repair::feedback(db, &work_unit.id).await? {
+        sections.push(feedback);
+    }
     if let Some(frozen) =
         crate::work_unit_service::range_review::frozen_range(db, &work_unit.id).await?
     {

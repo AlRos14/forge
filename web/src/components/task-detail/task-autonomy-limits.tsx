@@ -1,3 +1,4 @@
+import { TaskFailureRetryBudget } from './task-failure-retry-budget'
 import { useOperabilityText } from '@/lib/operability-copy'
 import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -257,6 +258,7 @@ export function TaskAutonomyLimitsPanel({
               : text('saveLimits')}
         </Button>
       </details>
+      {taskId ? <TaskFailureRetryBudget taskId={taskId} /> : null}
     </section>
   )
 }

@@ -2,7 +2,7 @@
 
 This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190), exact range-correction continuation and recovery (V191–V195), explicit unanswered review-question supersession (V196), widened range
 rework-round storage (V197), and same-repository range-correction integration
-barriers (V198), Project autonomy defaults (V199), explicit saved-triage effect recovery (V200), and immutable Human review-context pins (V201), answered range-question reconciliation (V202), and exact saved Human-continuation effect recovery (V203), and current-head range triage and proof-bound obsolete-question retirement (V204), and ordered Task Execution history reads (V205), and indexed live-wake terminal recovery (V206), and orchestrated integration recovery (V207), and exact Human correction continuation across checkpoint-budget-only increases (V208). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
+barriers (V198), Project autonomy defaults (V199), explicit saved-triage effect recovery (V200), and immutable Human review-context pins (V201), answered range-question reconciliation (V202), and exact saved Human-continuation effect recovery (V203), and current-head range triage and proof-bound obsolete-question retirement (V204), and ordered Task Execution history reads (V205), and indexed live-wake terminal recovery (V206), and orchestrated integration recovery (V207), and exact Human correction continuation across checkpoint-budget-only increases (V208), exact invalid-report recovery (V209), and larger new-Project autonomy defaults (V210). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
 
 > The Orchestrator owns work boundaries. The harness owns cognition.
 
@@ -147,7 +147,7 @@ and remains unmaterialized until approval. The replan ledger enforces two
 proposals per Task.
 
 Each quality chain also has a persisted quality-routing budget (four for
-historical Tasks, sixteen by default for new Tasks).
+historical Tasks, thirty-two by default for new Tasks).
 Review requests on one `work_unit_review_line` share the same route identity
 across new reports, corrections, category changes, and destination-role
 changes. When three unresolved requests target roles A, B, A in order, Forge
@@ -451,3 +451,14 @@ Touched invariants: INV-016/017 (scope/isolation), INV-018/020 (independent revi
 INV-019/022 (orchestrated work boundaries), INV-029/030 (durable idempotent
 admission), and INV-038 (current authority at materialization/provider Start and
 settlement admission).
+
+
+Invalid range report output creates a source-bound repair record with the exact
+WorkUnit version, independent reviewer, checkpoint, frozen range/input findings,
+and current coordination grant. The existing failure receipt wakes the current
+orchestrator; only its typed `repair_review_report` action can authorize the next
+normal reviewer admission. The dispatcher supplies the validation failure and
+full frozen contract to the fresh attempt. No report verdict or failed attempt
+is rewritten. Result capture for already-running work remains separate from the
+failure-budget fence on new admission and Provider Start. INV-016, INV-017,
+INV-018, INV-030 and INV-038 remain binding.

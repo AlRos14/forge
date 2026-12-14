@@ -8,6 +8,23 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Invalid range reports now have durable recovery owned by the orchestrator:
+  the typed `repair_review_report` action authorizes a fresh normal reviewer
+  attempt on the unchanged independent subject, with exact validation feedback.
+  Source failures and retry consumption are preserved (V209).
+- A running repository Execution can record its result after the Task exhausts
+  its failure budget. New launches and Provider Starts remain fenced, and result
+  capture retains exact Actor, WorkUnit, repository, membership and lease checks.
+- Increase new Project autonomy defaults to 768 coordinator turns, 128 correction
+  rounds, 128 quality requests and 32 requests per chain (V210); new standard
+  Task policies allow 64 checkpoints per repository. Installed grants stay intact.
+- Failure retry policy v4 permits 32 Execution failures, 16 request-changes
+  reviews, 12 failed validations and 8 integration failures per authorized series.
+  Task merge remains Human controlled with its existing one-attempt allowance.
+  The Task UI shows actual failure budgets and invalid-report recovery stages;
+  historical exhaustion requires its exact Human-approved recovery.
+
+
 - Preserve exact Human correction answers across checkpoint-budget-only policy
   increases (V208), including explicit retry of the original completed saved
   continuation. Other policy/authority changes remain rejected; failures and

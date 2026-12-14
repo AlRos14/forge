@@ -778,7 +778,10 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
   ]
   const uniqueBlockers = [...new Set(blockers)]
   const failedHumanContinuation = coordination.blockers.some(
-    (blocker) => blocker.code === 'coordination.human_continuation_failed',
+    (blocker) =>
+      ['coordination.human_continuation_failed', 'coordination.failure_retry_exhausted'].includes(
+        blocker.code,
+      ) || blocker.code.startsWith('review.report_repair.'),
   )
   const humanEscalation =
     !failedHumanContinuation && escalatedToHuman

@@ -254,6 +254,11 @@ impl TaskService {
                 accepted: false,
             });
         }
+        if execution.work_unit_id.is_some() {
+            let task = TaskRepo::get_by_id(&*self.db, &execution.task_id, false).await?
+                .ok_or_else(|| ServiceError::not_found("task", execution.task_id.clone()))?;
+            self.ensure_task_runnable(&task).await?;
+        }
         // Remote and local adapters both require the scheduler-issued lease;
         // checking at this boundary closes the gap between execution-row
         // creation and adapter launch/recovery.
@@ -1309,7 +1314,7 @@ impl TaskService {
                 None => {
                     result.status = ExecutionOutcome::Failed;
                     result.error = Some(
-                        "completed Review Execution did not return a complete structured result"
+                        "completed Review Execution result could not be materialized: coordination review.report.invalid_findings: missing complete structured result"
                             .to_owned(),
                     );
                 }
@@ -2003,7 +2008,7 @@ impl TaskService {
                     "repository results require the exact WorkUnit WorkspaceGroup",
                 ));
             }
-            let working_context = self.resolve_execution_working_context(&execution).await?;
+            let working_context = self.resolve_execution_result_context(&execution).await?;
             self.verify_read_only_group_members(&execution, &working_context)
                 .await?;
             if formal_review {
@@ -2020,7 +2025,7 @@ impl TaskService {
             }
             return Ok(Vec::new());
         } else {
-            let _working_context = self.resolve_execution_working_context(&execution).await?;
+            let _working_context = self.resolve_execution_result_context(&execution).await?;
             let workspaces =
                 WorkUnitWorkspaceRepo::list_by_work_unit_id(&*self.db, work_unit_id).await?;
             let primary_repo_id = TaskRepo::get_by_id(&*self.db, &execution.task_id, false)

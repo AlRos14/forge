@@ -462,3 +462,25 @@ failure and consumed budgets remain recorded. Overview surfaces failed answer
 continuations even alongside active work. A shared current checkpoint appears
 once for its recovered results, with reviewer activity distinguished from a
 queued checkpoint; Review links directly to the reviewer WorkUnit.
+
+
+### Invalid report recovery
+
+A rejected version-2 range report retains the original failed Execution and its
+error. V209 records its exact reviewer WorkUnit version, checkpoint, range and
+input-finding digest under the current coordination grant. A typed
+`repair_review_report {source_execution_id}` coordinator action authorizes its
+next normal independent reviewer attempt; Rust rechecks the current grant,
+Actor, role, source wake and frozen subject. Ordinary launch cannot bypass that
+receipt. The reviewer receives the actual parser/validation failure plus the
+full range contract, including the closed P0/P1/P2/P3 severity set. The reviewer
+owns the new judgment and acceptance still requires its valid report and Gates.
+The ordinary failure budget bounds these attempts. Exhaustion stops new work
+and stays visible in Overview and the failure-retry budget panel. It does not
+prevent an already-running admitted worker from capturing its exact result.
+
+Failure policy v4 defaults per authorized series are 16 request-changes reviews,
+12 failed validations, 32 Execution failures, 8 WorkUnit integration failures
+and one Task merge failure. Existing receipts and overrides retain their original
+policy/version and consumption. Changing defaults does not rewrite a historical
+exhaustion; its exact owner/admin-approved retry override remains required.

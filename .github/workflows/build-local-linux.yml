@@ -155,6 +155,9 @@ jobs:
       - name: Exact Human correction policy and saved-output recovery
         if: ${{ !cancelled() }}
         run: cargo test --locked -p services --test range_review_prompt human_correct_
+      - name: Failure retry budgets and lifecycle fences
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p services --lib task_failure_retry::tests
       - name: Exact correction and integration cycle
         if: ${{ !cancelled() }}
         run: cargo test --locked -p services --test review_range_correction_cycle
@@ -427,7 +430,8 @@ jobs:
           cargo update -p serde_json
           cargo fmt --all
           cargo test --locked -p api-types -- --ignored export_typescript
-          git diff --binary -- Cargo.lock crates/ web/src/types/generated/bindings/PublicEventType.ts web/src/types/generated/bindings/TaskAutonomyUsage.ts web/src/types/generated/bindings/SavedTriageRecovery.ts web/src/types/generated/bindings/CoordinatorAvailabilityRetryResponse.ts web/src/types/generated/bindings/RetryCoordinatorAvailabilityRequest.ts web/src/types/generated/bindings/RetrySavedTriageRequest.ts web/src/types/generated/bindings/ReviewContextEntry.ts web/src/types/generated/bindings/ReviewContextResponse.ts web/src/types/generated/bindings/UpdateReviewContextRequest.ts web/src/types/generated/bindings/PrActionPreview.ts web/src/types/generated/bindings/RetryExhaustionResponse.ts web/src/types/generated/bindings/ApplyRetryOverrideRequest.ts web/src/types/generated/bindings/MutationEnvelope.ts web/src/types/generated/bindings/MediaAsset.ts web/src/types/generated/bindings/ProjectMediaListResponse.ts web/src/types/generated/bindings/ProjectMediaUploadRequest.ts > source-preparation.patch
+          git add -N web/src/types/generated/bindings/TaskFailureRetryBudget.ts web/src/types/generated/bindings/ReviewReportRepairResponse.ts web/src/types/generated/bindings/TaskFailureRetryStatus.ts
+          git diff --binary -- Cargo.lock crates/ web/src/types/generated/bindings/TaskFailureRetryBudget.ts web/src/types/generated/bindings/ReviewReportRepairResponse.ts web/src/types/generated/bindings/TaskFailureRetryStatus.ts web/src/types/generated/bindings/PublicEventType.ts web/src/types/generated/bindings/TaskAutonomyUsage.ts web/src/types/generated/bindings/SavedTriageRecovery.ts web/src/types/generated/bindings/CoordinatorAvailabilityRetryResponse.ts web/src/types/generated/bindings/RetryCoordinatorAvailabilityRequest.ts web/src/types/generated/bindings/RetrySavedTriageRequest.ts web/src/types/generated/bindings/ReviewContextEntry.ts web/src/types/generated/bindings/ReviewContextResponse.ts web/src/types/generated/bindings/UpdateReviewContextRequest.ts web/src/types/generated/bindings/PrActionPreview.ts web/src/types/generated/bindings/RetryExhaustionResponse.ts web/src/types/generated/bindings/ApplyRetryOverrideRequest.ts web/src/types/generated/bindings/MutationEnvelope.ts web/src/types/generated/bindings/MediaAsset.ts web/src/types/generated/bindings/ProjectMediaListResponse.ts web/src/types/generated/bindings/ProjectMediaUploadRequest.ts > source-preparation.patch
           sha256sum source-preparation.patch > source-preparation.patch.sha256
       - uses: actions/upload-artifact@v6
         with:

@@ -456,7 +456,7 @@ export type CoordinationRecoveryBlocker = {
   code: string
   summary: string
   detail: string
-  target: 'team' | 'work' | 'review' | 'decision'
+  target: 'team' | 'work' | 'review' | 'decision' | 'retry'
   taskRoleId: string | null
   workUnitId: string | null
   checkpointId: string | null
@@ -514,6 +514,21 @@ export function coordinationRecoveryBlockers(
       workUnitId: unit?.id ?? null,
       checkpointId: null,
       isRunning: workerRunning,
+    }
+    if (blocker.code.startsWith('review.report_repair.')) {
+      return [
+        {
+          ...common,
+          checkpointId: currentReview?.id ?? null,
+          summary: blocker.code.endsWith('.queued')
+            ? 'Invalid review report; waiting for coordinator recovery'
+            : 'Report correction authorized; reviewer is queued',
+          target: 'review' as const,
+        },
+      ]
+    }
+    if (blocker.code === 'coordination.failure_retry_exhausted') {
+      return [{ ...common, summary: 'Failure retry budget is exhausted', target: 'retry' as const }]
     }
     if (blocker.code === 'coordination.human_continuation_failed') {
       return [
@@ -695,6 +710,32 @@ export function deriveCoordinationNextAction(
     }
   }
 
+  if (
+    overview.blockers.some((blocker) => blocker.code === 'coordination.failure_retry_exhausted')
+  ) {
+    return {
+      summary: 'The Task is blocked by its failure retry budget.',
+      detail:
+        'Open the failure retry budget and exact exhaustion recovery controls. Increasing coordinator turns does not authorize another failure-retry series.',
+      owner: 'You',
+      kind: 'blocked',
+      tone: 'blocked',
+    }
+  }
+  const reportRepair = overview.blockers.find((blocker) =>
+    blocker.code.startsWith('review.report_repair.'),
+  )
+  if (reportRepair)
+    return {
+      summary: reportRepair.code.endsWith('.queued')
+        ? 'Invalid review report; waiting for the orchestrator to request its correction.'
+        : 'Review report correction is authorized; the reviewer is queued.',
+      detail:
+        'The exact review and its validation error are retained. The next reviewer attempt must regenerate the report under the same frozen contract.',
+      owner: 'Forge',
+      kind: 'wait',
+      tone: 'wait',
+    }
   const reviewFindings: ReviewFindingsProjection | null = deriveReviewFindingsProjection({
     overview,
     request,

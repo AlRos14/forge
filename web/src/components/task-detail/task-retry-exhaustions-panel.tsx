@@ -71,7 +71,11 @@ export function TaskRetryExhaustionsPanel({ task, canManage }: { task: Task; can
   })
   if (task.lifecycle?.state !== 'blocked' || (query.isSuccess && !query.data.length)) return null
   return (
-    <section className="space-y-3 rounded-lg border p-4" aria-label="Excepciones de reintento">
+    <section
+      id="task-retry-exhaustions"
+      className="space-y-3 rounded-lg border p-4"
+      aria-label="Excepciones de reintento"
+    >
       <h3 className="font-semibold">Reintentos agotados</h3>
       <p className="text-sm text-muted-foreground">
         Una excepción autoriza otra serie de intentos para el fallo concreto. Conserva los intentos

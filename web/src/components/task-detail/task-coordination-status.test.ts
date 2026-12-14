@@ -1384,3 +1384,26 @@ it('keeps one shared current review visible after it returns findings', () => {
   })
   expect(cards[0].summary).toMatch(/returned findings for 2 recovered results/)
 })
+
+it('prioritizes actual failure retry exhaustion over review history and coordinator turns', () => {
+  const current = overview({
+    blockers: [
+      {
+        code: 'coordination.failure_retry_exhausted',
+        message: 'The failure circuit is exhausted',
+        task_role_id: null,
+        actor_ref: null,
+      },
+    ],
+  })
+  current.mode = 'prepare_and_execute'
+  current.dispatch.state = 'running'
+  expect(
+    deriveCoordinationNextAction(
+      current,
+      request({ kind: 'human_decision_resume', state: 'triaged' }),
+      null,
+    ).summary,
+  ).toMatch(/blocked by its failure retry budget/)
+  expect(coordinationRecoveryBlockers(current)[0].target).toBe('retry')
+})

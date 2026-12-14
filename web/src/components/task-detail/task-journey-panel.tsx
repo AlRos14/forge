@@ -413,21 +413,25 @@ export function TaskJourneyPanel({
               <li key={`${blocker.code}:${index}`} className="rounded border bg-background p-3">
                 <p className="text-sm font-medium">{blocker.summary}</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {blocker.target === 'decision'
-                    ? 'Your answer remains saved. Inspect the recovery control in Decisions for you; a running reviewer does not apply the failed continuation.'
-                    : blocker.target === 'team'
-                      ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
-                      : blocker.target === 'work'
-                        ? isIntegrationRecoveryCode(blocker.code)
-                          ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
-                          : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
-                        : blocker.code === 'integration.recovery.reviewing'
-                          ? blocker.reviewStage === 'findings'
-                            ? 'The review has returned findings. Open its report and the recorded correction decisions; recovery is waiting for those findings to be resolved.'
-                            : 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, report or exact blocker.'
-                          : blocker.code === 'review.checkpoint.blocked'
-                            ? blocker.detail
-                            : 'Review the Task checkpoint limit and its consumed budget.'}
+                  {blocker.target === 'retry'
+                    ? 'New starts are fenced by the failure retry budget. Open its exact recovery controls; the coordinator turn budget is separate.'
+                    : blocker.target === 'decision'
+                      ? 'Your answer remains saved. Inspect the recovery control in Decisions for you; a running reviewer does not apply the failed continuation.'
+                      : blocker.target === 'team'
+                        ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
+                        : blocker.target === 'work'
+                          ? isIntegrationRecoveryCode(blocker.code)
+                            ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
+                            : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
+                          : blocker.code === 'integration.recovery.reviewing'
+                            ? blocker.reviewStage === 'findings'
+                              ? 'The review has returned findings. Open its report and the recorded correction decisions; recovery is waiting for those findings to be resolved.'
+                              : 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, report or exact blocker.'
+                            : blocker.code === 'review.checkpoint.blocked'
+                              ? blocker.detail
+                              : blocker.code.startsWith('review.report_repair.')
+                                ? blocker.detail
+                                : 'Review the Task checkpoint limit and its consumed budget.'}
                 </p>
                 {blocker.coveredResults && blocker.coveredResults.length > 1 ? (
                   <ul
@@ -444,7 +448,8 @@ export function TaskJourneyPanel({
                   size="sm"
                   variant="outline"
                   onClick={() => {
-                    if (blocker.target === 'decision') openTaskControl('task-human-decisions')
+                    if (blocker.target === 'retry') openTaskControl('task-retry-exhaustions')
+                    else if (blocker.target === 'decision') openTaskControl('task-human-decisions')
                     else if (blocker.target === 'team') {
                       if (onOpenTaskRole) onOpenTaskRole(blocker.taskRoleId)
                       else onOpenAdvancedWork()
@@ -454,26 +459,30 @@ export function TaskJourneyPanel({
                     else onOpenAdvancedWork()
                   }}
                 >
-                  {blocker.target === 'decision'
-                    ? 'Recover saved answer'
-                    : blocker.target === 'team'
-                      ? 'Review reviewer assignment'
-                      : blocker.target === 'review'
-                        ? blocker.code === 'integration.recovery.reviewing'
-                          ? 'Open independent review'
-                          : blocker.code === 'review.checkpoint.blocked'
-                            ? 'Inspect blocked review'
-                            : 'Review checkpoint policy'
-                        : isIntegrationRecoveryCode(blocker.code)
-                          ? [
-                              'integration.recovery.queued',
-                              'integration.recovery.planning',
-                            ].includes(blocker.code)
-                            ? 'View completed result'
-                            : 'View recovery work'
-                          : blocker.code === 'integration.conflict'
-                            ? 'Inspect integration conflict'
-                            : 'Inspect integration'}
+                  {blocker.target === 'retry'
+                    ? 'Open failure retry recovery'
+                    : blocker.target === 'decision'
+                      ? 'Recover saved answer'
+                      : blocker.target === 'team'
+                        ? 'Review reviewer assignment'
+                        : blocker.target === 'review'
+                          ? blocker.code === 'integration.recovery.reviewing'
+                            ? 'Open independent review'
+                            : blocker.code === 'review.checkpoint.blocked'
+                              ? 'Inspect blocked review'
+                              : blocker.code.startsWith('review.report_repair.')
+                                ? 'Inspect reviewer report recovery'
+                                : 'Review checkpoint policy'
+                          : isIntegrationRecoveryCode(blocker.code)
+                            ? [
+                                'integration.recovery.queued',
+                                'integration.recovery.planning',
+                              ].includes(blocker.code)
+                              ? 'View completed result'
+                              : 'View recovery work'
+                            : blocker.code === 'integration.conflict'
+                              ? 'Inspect integration conflict'
+                              : 'Inspect integration'}
                 </Button>
                 <details className="mt-2 text-xs text-muted-foreground">
                   <summary className="cursor-pointer">Technical details</summary>

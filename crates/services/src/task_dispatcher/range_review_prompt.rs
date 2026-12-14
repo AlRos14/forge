@@ -217,7 +217,7 @@ fn render(input: &RangePromptInput<'_>) -> String {
         prompt.push_str("This is not a recheck: `not_reproduced` is not allowed. ");
     }
     prompt.push_str(
-        "Finding paths are repository-relative and exist at the head (or were deleted by the range, without lines). At most 100 findings with 16 locations each; labels match [A-Za-z0-9._-]{1,32}; title at most 256 bytes, evidence at most 4096.\n\n\
+        "Severity must be exactly P0, P1, P2 or P3; put the defect title in title, never in severity. Finding paths are repository-relative and exist at the head (or were deleted by the range, without lines). At most 100 findings with 16 locations each; labels match [A-Za-z0-9._-]{1,32}; title at most 256 bytes, evidence at most 4096.\n\n\
          End your assistant output with exactly one final line in this contract, with no additional keys: FORGE_RESULT: {\"schema_version\":2,\"kind\":\"review\",\"verdict\":\"pass|fail|needs_human\",\"summary\":\"nonempty factual summary\",\"criteria\":[\"criterion checked\"],\"findings\":[{\"label\":\"F-1\",\"severity\":\"P1\",\"title\":\"defect\",\"evidence\":\"reproduction or proof\",\"invariant\":null,\"locations\":[{\"path\":\"src/file\",\"line_start\":1,\"line_end\":2}]}],\"resolutions\":[{\"finding_id\":\"...\",\"outcome\":\"fixed|not_reproduced|still_open\",\"evidence\":\"...\"}],\"questions\":[],\"evidence_considered\":[]}",
     );
     prompt

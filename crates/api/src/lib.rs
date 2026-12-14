@@ -749,6 +749,10 @@ pub fn api_router(state: AppState) -> Router {
             get(routes::pr_feedback::preview_task_action),
         )
         .route(
+            "/api/v1/tasks/{id}/failure-retries",
+            get(routes::task_coordination::get_failure_retry_status),
+        )
+        .route(
             "/api/v1/tasks/{id}/retry-exhaustions",
             get(routes::task_coordination::get_retry_exhaustions),
         )

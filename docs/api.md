@@ -1112,8 +1112,8 @@ credential transport; Project media downloads use the same authenticated client.
 | GET | `/tasks/{id}/retry-exhaustions` | Pending `RetryExhaustionResponse[]`: exact receipt/failure, Task version, required action/policy/digest and existing exact Proposal/Decision identifiers when present. Empty unless blocked by retry exhaustion. |
 | POST | `/tasks/{id}/retry-exhaustions/{receipt_id}/apply` | `ApplyRetryOverrideRequest { decision_id }`. The existing TaskFailureRetryService validates the exact exhaustion, policy-bound approved Decision, version and event order. The current owner/admin caller must be a Human author of that Decision in the same write transaction. Returns `{task_id, exhaustion_receipt_id, decision_id}` after normal lifecycle recovery. |
 
-Project defaults start at `{version:1,max_turns:256,max_quality_requests:64,
-max_rework_rounds:64,max_route_requests:16}`; every limit is bounded to 1–1000.
+Project defaults start at `{version:1,max_turns:768,max_quality_requests:128,
+max_rework_rounds:128,max_route_requests:32}`; every limit is bounded to 1–1000.
 Task limits retain their existing route and request schema. No migration changes
 installed Task limits or consumed counters. The most-used-route counter is a
 maximum across quality chains, not a global sum.
@@ -1202,3 +1202,30 @@ coverage and checkpoint evidence take priority over an automatic recovery wait.
 The linked WorkUnit is the recovery work when materialized, otherwise the original
 completed result. Terminal failed attempts remain immutable. Existing WorkUnit,
 coordination-plan, repository integration and review endpoints retain authority.
+
+
+### Failure retry status and invalid-report recovery (V209–V210)
+
+`GET /api/v1/tasks/{id}/failure-retries` requires current Task visibility and
+returns `TaskFailureRetryStatus`: current policy version, per-kind consumed
+attempts/budget/epoch/pending exhaustions, and current `report_repairs` with the
+source Execution, reviewer WorkUnit, checkpoint, state, coordinator/retry
+Executions and exact validation error. Read has no effects. Repair states are
+`queued`, `authorized`, `retrying`, `reported` and `superseded`; counts and stages
+do not imply a passing verdict. Historical invalid output is retained.
+
+The event-driven coordinator output set adds
+`{"type":"repair_review_report","source_execution_id":"..."}`. It accepts
+only the exact invalid range report named by the source wake under current
+coordination authority. The ordinary dispatcher records a new independent
+reviewer attempt on the same frozen subject; neither the action nor a retry
+approves its result. Overview exposes `coordination.failure_retry_exhausted`
+separately from coordinator-turn exhaustion.
+
+New Project defaults (V210) are 768 coordinator turns, 128 correction rounds,
+128 quality requests and 32 per chain, bounded by 1000. New standard automatic
+review policy allows 64 checkpoints per repository. Existing Project settings,
+Task grants and counters are preserved. Failure policy v4 budgets are
+`review_request_changes=16`, `validation_failed=12`, `execution_failed=32`,
+`work_unit_integration_failed=8`, `task_merge_failed=1`; old receipts remain
+immutable and an old exhaustion requires its existing exact retry-override flow.

@@ -581,6 +581,18 @@ impl TaskService {
         &self,
         execution: &Execution,
     ) -> Result<ExecutionWorkingContext> {
+        self.resolve_execution_working_context_inner(execution, false).await
+    }
+
+    pub(super) async fn resolve_execution_result_context(
+        &self, execution: &Execution,
+    ) -> Result<ExecutionWorkingContext> {
+        self.resolve_execution_working_context_inner(execution, true).await
+    }
+
+    async fn resolve_execution_working_context_inner(
+        &self, execution: &Execution, result_capture: bool,
+    ) -> Result<ExecutionWorkingContext> {
         let task = TaskRepo::get_by_id(&*self.db, &execution.task_id, false)
             .await?
             .ok_or_else(|| ServiceError::not_found("task", execution.task_id.clone()))?;
@@ -662,7 +674,7 @@ impl TaskService {
                         ));
                     }
                 }
-                self.verify_execution_workspace_authority(execution).await?;
+                self.verify_execution_workspace_authority_inner(execution, result_capture).await?;
                 let workspace = execution.workspace_id.as_deref().and_then(|id| {
                     workspaces
                         .iter()
@@ -694,12 +706,13 @@ impl TaskService {
             let workspace = WorkspaceRepo::get_by_id(&*self.db, workspace_id)
                 .await?
                 .ok_or_else(|| ServiceError::not_found("workspace", workspace_id.to_owned()))?;
-            self.verify_active_workspace_lease(
+            self.verify_active_workspace_lease_inner(
                 &task,
                 &workspace,
                 &execution.role,
                 execution.agent_id.as_deref(),
                 &execution.id,
+                result_capture,
             )
             .await?;
             return Ok(ExecutionWorkingContext {
@@ -723,7 +736,7 @@ impl TaskService {
                 "repository WorkUnit Execution requires its exact Workspace",
             ));
         }
-        self.verify_execution_workspace_authority(execution).await?;
+        self.verify_execution_workspace_authority_inner(execution, result_capture).await?;
         let actor = execution.actor_ref().ok_or_else(|| {
             ServiceError::invalid_operation("WorkUnit Execution has no exact Actor")
         })?;
