@@ -9,6 +9,7 @@ import type {
 } from '@/types/generated'
 import {
   canEditTaskCoordinationAuthorization,
+  coordinationRecoveryBlockers,
   deriveCoordinationNextAction,
   derivePlanExecutionAction,
   deriveTypedCoordinationProjection,
@@ -1247,10 +1248,19 @@ it('claims active independent review only for the exact checkpoint with a runnin
         readiness: { active_execution_ids: ['exec-1'] } as WorkUnitResponse['readiness'],
       }),
     ],
+    reviewCoverage: [
+      {
+        repo_id: 'repo-1',
+        candidate_commit: 'head',
+        status: 'in_review',
+      } as RepoReviewCoverageResponse,
+    ],
     reviewCheckpoints: [
       {
         id: 'reviewing-1',
         repo_id: 'repo-1',
+        head_commit: 'head',
+        created_at: '2026-12-14',
         state: 'in_review',
         review_work_unit_ids: ['review-1'],
       } as ReviewCheckpointResponse,
@@ -1258,6 +1268,18 @@ it('claims active independent review only for the exact checkpoint with a runnin
   }
   expect(deriveCoordinationNextAction(current, null, null, context).summary).toMatch(
     /independent review is running/i,
+  )
+  expect(
+    coordinationRecoveryBlockers(
+      current,
+      context.workUnits,
+      context.reviewCheckpoints,
+      context.reviewCoverage,
+    )[0],
+  ).toMatchObject({ target: 'review', checkpointId: 'reviewing-1', isRunning: true })
+  context.reviewCheckpoints[0].head_commit = 'older-head'
+  expect(deriveCoordinationNextAction(current, null, null, context).summary).toMatch(
+    /waiting for independent review/i,
   )
   context.reviewCheckpoints[0].repo_id = 'unrelated-repository'
   expect(deriveCoordinationNextAction(current, null, null, context).summary).toMatch(

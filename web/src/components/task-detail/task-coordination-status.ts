@@ -474,16 +474,27 @@ export function coordinationRecoveryBlockers(
     const referencedId = /^WorkUnit (\S+)/.exec(blocker.message)?.[1]
     const unit = units.find((item) => item.id === referencedId)
     const workerRunning = (unit?.readiness?.active_execution_ids.length ?? 0) > 0
-    const reviewerRunning = checkpoints.some(
-      (checkpoint) =>
-        unit?.repository_ids?.includes(checkpoint.repo_id) &&
-        (checkpoint.review_work_unit_ids ?? []).some((id) =>
-          units.some(
-            (review) =>
-              review.id === id && (review.readiness?.active_execution_ids.length ?? 0) > 0,
+    const currentReview = checkpoints
+      .filter(
+        (checkpoint) =>
+          unit?.repository_ids?.includes(checkpoint.repo_id) &&
+          ['queued', 'pending', 'in_review', 'blocked'].includes(checkpoint.state) &&
+          coverage.some(
+            (repository) =>
+              repository.repo_id === checkpoint.repo_id &&
+              repository.candidate_commit === checkpoint.head_commit,
           ),
-        ),
-    )
+      )
+      .sort((left, right) => right.created_at.localeCompare(left.created_at))[0]
+    const reviewerRunning =
+      currentReview && ['pending', 'in_review'].includes(currentReview.state)
+        ? (currentReview.review_work_unit_ids ?? []).some((id) =>
+            units.some(
+              (review) =>
+                review.id === id && (review.readiness?.active_execution_ids.length ?? 0) > 0,
+            ),
+          )
+        : false
     const common = {
       code: blocker.code,
       detail: blocker.message,
@@ -521,7 +532,12 @@ export function coordinationRecoveryBlockers(
                   : unit
                     ? `Integration needs attention: ${unit.title}`
                     : 'Completed work needs integration attention',
-          target: 'work' as const,
+          checkpointId:
+            blocker.code === 'integration.recovery.reviewing' ? (currentReview?.id ?? null) : null,
+          target:
+            blocker.code === 'integration.recovery.reviewing'
+              ? ('review' as const)
+              : ('work' as const),
         },
       ]
     }

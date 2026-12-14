@@ -415,9 +415,11 @@ export function TaskJourneyPanel({
                       ? isIntegrationRecoveryCode(blocker.code)
                         ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
                         : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
-                      : blocker.code === 'review.checkpoint.blocked'
-                        ? blocker.detail
-                        : 'Review the Task checkpoint limit and its consumed budget.'}
+                      : blocker.code === 'integration.recovery.reviewing'
+                        ? 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, progress or exact blocker.'
+                        : blocker.code === 'review.checkpoint.blocked'
+                          ? blocker.detail
+                          : 'Review the Task checkpoint limit and its consumed budget.'}
                 </p>
                 <Button
                   className="mt-2"
@@ -436,11 +438,17 @@ export function TaskJourneyPanel({
                   {blocker.target === 'team'
                     ? 'Review reviewer assignment'
                     : blocker.target === 'review'
-                      ? blocker.code === 'review.checkpoint.blocked'
-                        ? 'Inspect blocked review'
-                        : 'Review checkpoint policy'
+                      ? blocker.code === 'integration.recovery.reviewing'
+                        ? 'Open independent review'
+                        : blocker.code === 'review.checkpoint.blocked'
+                          ? 'Inspect blocked review'
+                          : 'Review checkpoint policy'
                       : isIntegrationRecoveryCode(blocker.code)
-                        ? 'View recovery work'
+                        ? ['integration.recovery.queued', 'integration.recovery.planning'].includes(
+                            blocker.code,
+                          )
+                          ? 'View completed result'
+                          : 'View recovery work'
                         : blocker.code === 'integration.conflict'
                           ? 'Inspect integration conflict'
                           : 'Inspect integration'}
