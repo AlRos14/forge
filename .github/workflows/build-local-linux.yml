@@ -62,6 +62,24 @@ jobs:
         env:
           FORGE_SKIP_WEB_BUILD: '1'
         run: cargo build --locked -p forge-cli -p forge-client
+
+      # The owner tests the local bundle while GitHub checks continue.
+      - name: Package
+        run: |
+          mkdir -p bundle/web
+          cp target/debug/forge target/debug/forge-ctl bundle/
+          strip --strip-debug bundle/forge bundle/forge-ctl
+          cp -R web/dist bundle/web/dist
+          git rev-parse HEAD > bundle/SOURCE_REVISION
+          tar -czf forge-linux-x86_64.tar.gz -C bundle .
+          sha256sum forge-linux-x86_64.tar.gz > forge-linux-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: forge-linux-x86_64
+          path: |
+            forge-linux-x86_64.tar.gz
+            forge-linux-x86_64.tar.gz.sha256
+          retention-days: 7
       - name: Coordinator availability regression tests
         env:
           FORGE_SKIP_WEB_BUILD: '1'
@@ -82,22 +100,6 @@ jobs:
           cargo test --locked -p services --test review_range_correction_cycle integration_recovery
           cargo test --locked -p api --lib integration_recovery_event_projects_only_bounded_progress_fields
 
-      - name: Package
-        run: |
-          mkdir -p bundle/web
-          cp target/debug/forge target/debug/forge-ctl bundle/
-          strip --strip-debug bundle/forge bundle/forge-ctl
-          cp -R web/dist bundle/web/dist
-          git rev-parse HEAD > bundle/SOURCE_REVISION
-          tar -czf forge-linux-x86_64.tar.gz -C bundle .
-          sha256sum forge-linux-x86_64.tar.gz > forge-linux-x86_64.tar.gz.sha256
-      - uses: actions/upload-artifact@v6
-        with:
-          name: forge-linux-x86_64
-          path: |
-            forge-linux-x86_64.tar.gz
-            forge-linux-x86_64.tar.gz.sha256
-          retention-days: 7
 
   web-only:
     if: ${{ inputs.web_only && !inputs.prepare_source }}
