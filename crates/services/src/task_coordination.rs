@@ -851,6 +851,8 @@ pub struct TeamRoleView {
 
 #[derive(Debug, Clone)]
 pub struct CoordinationBlocker {
+    pub work_unit_id: Option<String>,
+    pub repo_id: Option<String>,
     pub code: String,
     pub message: String,
     pub task_role_id: Option<String>,
@@ -903,6 +905,8 @@ fn integration_blocker_for(
             .unwrap_or("no failure detail was recorded");
         let failure_message = failure_message.chars().take(600).collect::<String>();
         return Some(CoordinationBlocker {
+                work_unit_id: Some(unit.id.clone()),
+                repo_id: None,
             code: code.to_owned(),
             message: format!(
                 "WorkUnit {} ({}) is complete and requires integration, but its automatic integration receipt ended as {} ({}): {}. This is integration work, not an active cognitive Agent Execution.",
@@ -936,6 +940,8 @@ fn integration_blocker_for(
         Some(WorkUnitIntegrationOutcome::Success) => return None,
     };
     Some(CoordinationBlocker {
+                work_unit_id: Some(unit.id.clone()),
+                repo_id: None,
         code: code.to_owned(),
         message: format!(
             "WorkUnit {} ({}) is complete and requires integration, but {detail}. This is integration work, not an active cognitive Agent Execution.",
@@ -1174,6 +1180,8 @@ impl TaskCoordinationService {
             .await?
             {
                 blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                     code: "execution.transport_recovery".to_owned(),
                     message: format!("Worker connection lost. Same-session retry {attempt}/{budget} is eligible from {retry_at} UTC. Dispatch checks current capacity and permissions."),
                     task_role_id: None,
@@ -1183,6 +1191,8 @@ impl TaskCoordinationService {
         }
         for (repository, used, limit) in checkpoint_budgets {
             blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                 code: "review.checkpoint.limit_reached".to_owned(),
                 message: format!("{repository}: review checkpoint budget exhausted ({used}/{limit}). Inspect the review policy and remaining work. Cancelled, unstarted automatic review reservations are excluded."),
                 task_role_id: None,
@@ -1191,6 +1201,8 @@ impl TaskCoordinationService {
         }
         if lifecycle.state == TaskLifecycleState::Cancelled {
             blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                 code: "coordination.task_cancelled".to_owned(),
                 message: "the Task is cancelled".to_owned(),
                 task_role_id: None,
@@ -1199,6 +1211,8 @@ impl TaskCoordinationService {
         }
         if dispatch.state == db::TaskDispatchState::Paused {
             blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                 code: "coordination.paused".to_owned(),
                 message: "the Task is paused; materialization and launch wait for resume"
                     .to_owned(),
@@ -1269,6 +1283,8 @@ impl TaskCoordinationService {
             .await?;
             for decision_id in failed_answers {
                 blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                     code: "coordination.human_continuation_failed".to_owned(),
                     message: format!("Decision {decision_id}: the answer is recorded, but applying its continuation failed. Open the saved answer recovery; other running work does not resolve this failure."),
                     task_role_id: None,
@@ -1279,6 +1295,8 @@ impl TaskCoordinationService {
                 && lifecycle.reason_kind.as_deref() == Some("retry_budget_exhausted")
             {
                 blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                     code: "coordination.failure_retry_exhausted".to_owned(),
                     message: "The Task failure-retry budget is exhausted. Existing running work can still record its result; new starts require an exact Human-approved retry recovery. Open failure retry budgets and the pending exhaustion controls.".to_owned(),
                     task_role_id: None,actor_ref:None,
@@ -1291,7 +1309,9 @@ impl TaskCoordinationService {
                 let work_unit_id: String = repair.try_get("work_unit_id")?;
                 let state: String = repair.try_get("state")?;
                 let source_id: String = repair.try_get("source_execution_id")?;
-                blockers.push(CoordinationBlocker {code:format!("review.report_repair.{state}"),
+                blockers.push(CoordinationBlocker {
+                work_unit_id: Some(work_unit_id.clone()),
+                repo_id: None,code:format!("review.report_repair.{state}"),
                     message:format!("WorkUnit {work_unit_id} has invalid report recovery {state} for source Execution {source_id}. The orchestrator authorizes the exact reviewer to regenerate its report. The original range and failure are retained."),task_role_id:None,actor_ref:None});
             }
             blockers.extend(self.pending_integration_blockers(&task.id).await?);
@@ -1299,6 +1319,8 @@ impl TaskCoordinationService {
                 crate::review_range::barrier::pending_blocker_messages(&self.db, &task.id).await?
             {
                 blockers.push(CoordinationBlocker {
+                work_unit_id: Some(work_unit_id.clone()),
+                repo_id: None,
                     code: "review.checkpoint.pending".to_owned(),
                     message: format!("WorkUnit {work_unit_id} waits: {message}. Forge schedules the independent review over the exact integrated range."),
                     task_role_id: None,
@@ -6149,6 +6171,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
             return Ok(None);
         }
         Ok(Some(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
             code: "review.checkpoint.reviewer_unavailable".to_owned(),
             message: format!(
                 "configure Task reviewer role '{}' with formal_review capability and one eligible member before requesting a coordination plan",
@@ -6251,6 +6275,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         };
         let error = last_error.chars().take(600).collect::<String>();
         Ok(Some(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
             code: "coordination.orchestrator_failure".to_owned(),
             message: format!(
                 "Coordinator wake {wake_id} failed at {failed_at}: {error}. No later durable Task progress has resolved this failure; inspect the coordinator Execution and retry after correcting the cause."
@@ -6268,8 +6294,11 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
     ) -> Result<Vec<CoordinationBlocker>> {
         let units = WorkUnitRepo::list_by_task(&*self.db, task_id).await?;
         let mut blockers = Vec::new();
+        let integrated: std::collections::HashSet<String> = sqlx::query_scalar(
+            "SELECT DISTINCT work_unit_id FROM work_unit_integration WHERE task_id=? AND outcome='success'",
+        ).bind(task_id).fetch_all(self.db.pool()).await?.into_iter().collect();
         for unit in units {
-            if unit.status != WorkUnitStatus::Completed || !unit.requires_integration {
+            if unit.status != WorkUnitStatus::Completed || !unit.requires_integration || integrated.contains(&unit.id) {
                 continue;
             }
             let integrations = WorkUnitRepo::list_integrations(&*self.db, &unit.id).await?;
@@ -6306,6 +6335,11 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
                         let work_id = recovery
                             .try_get::<Option<String>, _>("recovery_work_unit_id")?
                             .unwrap_or_else(|| unit.id.clone());
+                        blocker.work_unit_id = Some(work_id.clone());
+                        let repos = WorkUnitRepo::list_repository_ids(&*self.db, &work_id).await?;
+                        if let [repo_id] = repos.as_slice() {
+                            blocker.repo_id = Some(repo_id.clone());
+                        }
                         blocker.code = format!("integration.recovery.{state}");
                         blocker.message=format!("WorkUnit {work_id} recovers integration of {}: {state}. {}",unit.id,recovery.try_get::<Option<String>,_>("detail")?.unwrap_or_else(||"The orchestrator owns this technical recovery; no repeated P1 decision is required.".to_owned()));
                     } else {
@@ -6335,6 +6369,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         let mut blockers = Vec::new();
         if coordination.revoked_at.is_some() {
             blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                 code: "coordination.authorization_revoked".to_owned(),
                 message: "Task coordination authorization is revoked".to_owned(),
                 task_role_id: None,
@@ -6351,6 +6387,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
             || coordination.coordinator_actor.is_none()
         {
             blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                 code: "coordination.coordinator_missing".to_owned(),
                 message: "select an Agent coordinator with orchestration capability".to_owned(),
                 task_role_id: None,
@@ -6367,6 +6405,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
                 .contains(&TaskRoleCapability::Orchestration)
             {
                 blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                     code: "coordination.coordinator_capability_missing".to_owned(),
                     message: "the coordinator TaskRole no longer has orchestration capability"
                         .to_owned(),
@@ -6377,6 +6417,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         }
         if coordinator.is_none() {
             blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                 code: "coordination.coordinator_not_member".to_owned(),
                 message: "the coordinator is no longer an active TaskRole member".to_owned(),
                 task_role_id: coordination.coordinator_task_role_id.clone(),
@@ -6385,6 +6427,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         }
         if team_digest != coordination.team_digest {
             blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                 code: "coordination.authorization_stale".to_owned(),
                 message: "the Task team changed; reauthorize coordination".to_owned(),
                 task_role_id: None,
@@ -6402,6 +6446,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
             };
             if !supported {
                 blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                     code: "coordination.coordinator_harness_unsupported".to_owned(),
                     message: "automatic coordination requires a Codex CLI Agent supported by the PR6 dispatcher".to_owned(),
                     task_role_id: coordination.coordinator_task_role_id.clone(),
@@ -6411,6 +6457,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         }
         if coordination.turn_count >= coordination.max_turns {
             blockers.push(CoordinationBlocker {
+                work_unit_id: None,
+                repo_id: None,
                 code: "coordination.budget_exhausted".to_owned(),
                 message: "the Task coordination turn budget is exhausted".to_owned(),
                 task_role_id: None,

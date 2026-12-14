@@ -270,6 +270,8 @@ fn team_response(role: TeamRoleView) -> TaskCoordinationTeamRoleResponse {
 
 fn blocker_response(blocker: CoordinationBlocker) -> TaskCoordinationBlockerResponse {
     TaskCoordinationBlockerResponse {
+        work_unit_id: blocker.work_unit_id,
+        repo_id: blocker.repo_id,
         code: blocker.code,
         message: blocker.message,
         task_role_id: blocker.task_role_id,

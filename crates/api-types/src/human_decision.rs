@@ -56,6 +56,12 @@ pub struct HumanDecisionEvidenceLink {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[ts(export)]
 pub struct HumanDecisionResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub range_question: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub continuation_failed: Option<bool>,
     pub id: String,
     pub task_id: String,
     pub source_kind: HumanDecisionSourceKind,

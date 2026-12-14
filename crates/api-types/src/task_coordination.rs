@@ -253,6 +253,12 @@ pub struct TaskCoordinationTeamRoleResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[ts(export)]
 pub struct TaskCoordinationBlockerResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub work_unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repo_id: Option<String>,
     pub code: String,
     pub message: String,
     pub task_role_id: Option<String>,

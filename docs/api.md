@@ -1,5 +1,16 @@
 # API Reference
 
+## Task overview projections
+
+Coordination blockers include `work_unit_id` for integration and review waits and
+`repo_id` for a recovery with one explicit repository. Join these IDs to the
+Task coverage candidate and exact checkpoint head. A checkpoint on a previous
+revision cannot prove acceptance of the latest one. Human decisions expose
+`range_question` from the private subject binding. The list also includes
+`continuation_failed` for linked resumes so clients only need to fetch details
+for failed continuations. Compare range question authorization to the current
+Task before offering an answer. The server rechecks it on write.
+
 ### WorkUnit review submission
 
 `POST /api/v1/work-units/{id}/review-report` accepts
