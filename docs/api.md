@@ -1224,7 +1224,8 @@ separately from coordinator-turn exhaustion.
 
 New Project defaults (V210) are 768 coordinator turns, 128 correction rounds,
 128 quality requests and 32 per chain, bounded by 1000. New standard automatic
-review policy allows 64 checkpoints per repository. Existing Project settings,
+review policy allows 64 checkpoints per repository; an owner may configure
+1–128 checkpoints. Existing Project settings,
 Task grants and counters are preserved. Failure policy v4 budgets are
 `review_request_changes=16`, `validation_failed=12`, `execution_failed=32`,
 `work_unit_integration_failed=8`, `task_merge_failed=1`; old receipts remain

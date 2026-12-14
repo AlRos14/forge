@@ -484,3 +484,8 @@ Failure policy v4 defaults per authorized series are 16 request-changes reviews,
 and one Task merge failure. Existing receipts and overrides retain their original
 policy/version and consumption. Changing defaults does not rewrite a historical
 exhaustion; its exact owner/admin-approved retry override remains required.
+
+The checkpoint policy accepts 1–128 reviews per repository, with a standard
+default of 64. Its owner-controlled allowance remains separate from correction
+rounds and failure retries; increasing it does not accept a report or reset
+consumption.

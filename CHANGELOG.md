@@ -8,6 +8,11 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Review checkpoint policies now accept 1–128 checkpoints per repository;
+  the UI exposes the same range. Retry-exhaustion approvals use the canonical
+  collaboration Decision endpoint, so the approval button can complete its flow.
+
+
 - Invalid range reports now have durable recovery owned by the orchestrator:
   the typed `repair_review_report` action authorizes a fresh normal reviewer
   attempt on the unchanged independent subject, with exact validation feedback.

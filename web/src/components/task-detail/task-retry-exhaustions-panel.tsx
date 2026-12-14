@@ -54,7 +54,7 @@ export function TaskRetryExhaustionsPanel({ task, canManage }: { task: Task; can
           rationale: reason.trim(),
           ...policy,
         }
-        return apiFetch(`/tasks/${task.id}/decisions`, {
+        return apiFetch(`/tasks/${task.id}/collaboration/decisions`, {
           method: 'POST',
           body: JSON.stringify(body),
         })

@@ -202,7 +202,7 @@ export function ReviewPolicyEditor({
               <Input
                 type="number"
                 min={1}
-                max={64}
+                max={128}
                 value={current.max_checkpoints_per_repo}
                 disabled={!canManage}
                 onChange={(event) =>
@@ -276,7 +276,7 @@ export function ReviewPolicyEditor({
                 !reviewerRoles.includes(current.reviewer_role) ||
                 !Number.isInteger(current.max_checkpoints_per_repo) ||
                 current.max_checkpoints_per_repo < 1 ||
-                current.max_checkpoints_per_repo > 64 ||
+                current.max_checkpoints_per_repo > 128 ||
                 !Number.isInteger(current.size_threshold.changed_lines) ||
                 current.size_threshold.changed_lines < 1 ||
                 !Number.isInteger(current.size_threshold.changed_files) ||
