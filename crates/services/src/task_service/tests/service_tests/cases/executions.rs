@@ -9000,10 +9000,14 @@ async fn follow_up_after_selected_profile_change_starts_fresh_same_work_unit() {
     assert_eq!(child.execution.actor_ref(), parent.actor_ref());
     assert_eq!(child.execution.work_unit_id, parent.work_unit_id);
     assert_eq!(child.execution.workspace_id, parent.workspace_id);
-    assert!(
-        child.execution.harness_session_id.is_none(),
-        "the prior profile's session must not be resumed"
-    );
+    let fresh_session_id = child.execution.harness_session_id.as_deref().unwrap();
+    assert_ne!(fresh_session_id, original_session.as_str());
+    let fresh_session = db::HarnessSessionRepo::get_by_id(&*fixture.db, fresh_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh_session.profile_id.as_deref(), Some(profile_id.as_str()));
+    assert!(fresh_session.external_session_id.is_none());
     assert!(child
         .execution
         .summary
