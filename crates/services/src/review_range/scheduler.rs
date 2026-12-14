@@ -646,7 +646,9 @@ impl ReviewScheduler {
     /// A correction review must cover the Task's review base, not only the
     /// failed boundary's delta. The initial request_changes range advanced the
     /// coverage frontier but did not pass, so a delta-only correction range
-    /// could never satisfy the plan barrier.
+    /// could never satisfy the plan barrier. Integration recovery has the same
+    /// obligation: its original failed receipt cannot be finalized until this
+    /// full-base independent review passes.
     async fn correction_review_base(
         &self,
         task_id: &str,
@@ -656,12 +658,22 @@ impl ReviewScheduler {
         let is_correction: bool = sqlx::query_scalar(
             "SELECT EXISTS(
                  SELECT 1
-                 FROM review_correction_link link
-                 JOIN work_unit_repository_integration integration
-                   ON integration.task_id = link.task_id
-                  AND integration.repo_id = link.repo_id
-                  AND integration.work_unit_id = link.correction_work_unit_id
-                 WHERE link.task_id = ? AND link.repo_id = ?
+                 FROM work_unit_repository_integration integration
+                 WHERE integration.task_id = ? AND integration.repo_id = ?
+                   AND (
+                       EXISTS (SELECT 1 FROM review_correction_link link
+                               WHERE link.task_id=integration.task_id AND link.repo_id=integration.repo_id
+                                 AND link.correction_work_unit_id=integration.work_unit_id)
+                       OR EXISTS (
+                           SELECT 1 FROM work_unit_integration_recovery recovery
+                           JOIN task_coordination_request request ON request.id=recovery.request_id
+                           JOIN task_coordination_materialization materialization
+                             ON materialization.plan_artifact_id=request.plan_artifact_id
+                            AND materialization.task_id=recovery.task_id
+                           WHERE recovery.task_id=integration.task_id
+                             AND integration.work_unit_id IN (SELECT value FROM json_each(materialization.work_unit_ids_json))
+                       )
+                   )
                    AND integration.outcome IN ('success', 'unchanged')
                    AND integration.target_after_sha IS NOT NULL
                    AND (

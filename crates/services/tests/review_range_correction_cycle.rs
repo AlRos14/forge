@@ -3321,6 +3321,9 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
         "independent review must retain the original result Actor as a contributor");
     ReviewScheduler::new(f.db.clone(),f.workspace_root.path().to_path_buf())
         .reconcile_task(&f.task_id).await.expect("recovered integrated range schedules independently");
+    let review_base:String=sqlx::query_scalar("SELECT base_commit FROM review_checkpoint WHERE task_id=? AND repo_id=? AND head_commit=? AND state='in_review' ORDER BY created_at DESC LIMIT 1")
+        .bind(&f.task_id).bind(&f.repo_id).bind(&reconciled).fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(review_base,f.base_commit,"a recovered failed boundary must be reviewed from the Task base");
     publish_range_review(
         &f,
         &f.base_commit,
