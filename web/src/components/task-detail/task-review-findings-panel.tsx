@@ -1,3 +1,5 @@
+import { useEffect } from 'react'
+import { openTaskControl } from './saved-triage-recovery-panel'
 import { useTaskCoordinationQuery, useTaskReviewFindingsQuery } from '@/api/hooks'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -61,7 +63,12 @@ function FindingReportGroup({
       ) : null}
       <ul className="space-y-2">
         {group.findings.map((finding) => (
-          <li id={`review-finding-${finding.id}`} key={finding.id} className="min-w-0 scroll-mt-20">
+          <li
+            id={`review-finding-${finding.id}`}
+            key={finding.id}
+            tabIndex={-1}
+            className="min-w-0 scroll-mt-20 rounded focus:ring-2 focus:ring-ring"
+          >
             <ReviewFindingDetails finding={finding} />
           </li>
         ))}
@@ -70,7 +77,13 @@ function FindingReportGroup({
   )
 }
 
-export function TaskReviewFindingsPanel({ taskId }: { taskId: string }) {
+export function TaskReviewFindingsPanel({
+  taskId,
+  focusedFindingId,
+}: {
+  taskId: string
+  focusedFindingId?: string | null
+}) {
   const findingsQuery = useTaskReviewFindingsQuery(taskId)
   const coordinationQuery = useTaskCoordinationQuery(taskId)
   const request = coordinationQuery.data?.latest_request ?? null
@@ -85,10 +98,16 @@ export function TaskReviewFindingsPanel({ taskId }: { taskId: string }) {
   const findings = findingsQuery.data?.items ?? []
   const openFindings = findings.filter((finding) => finding.open)
   const earlierFindings = findings.filter((finding) => !finding.open)
-  const openGroups = groupFindingsByReport(openFindings)
+  const urgent = openFindings.filter((item) => ['p0', 'p1'].includes(item.severity.toLowerCase()))
+  const remaining = openFindings.filter((item) => !urgent.includes(item))
+  const openGroups = groupFindingsByReport(urgent.length ? urgent : openFindings)
   const earlierGroups = groupFindingsByReport(earlierFindings)
   const loaded = !findingsQuery.isLoading && !findingsQuery.isError
   const hasMore = Boolean(findingsQuery.data?.next_cursor)
+  const targetReady = focusedFindingId && findings.some((item) => item.id === focusedFindingId)
+  useEffect(() => {
+    if (targetReady) openTaskControl(`review-finding-${focusedFindingId}`)
+  }, [focusedFindingId, targetReady])
 
   return (
     <section className="space-y-3 rounded-lg border p-4" aria-labelledby="review-findings-title">
@@ -146,6 +165,18 @@ export function TaskReviewFindingsPanel({ taskId }: { taskId: string }) {
         </div>
       ) : null}
 
+      {urgent.length && remaining.length ? (
+        <details className="min-w-0">
+          <summary className="cursor-pointer text-sm font-medium">
+            Other open findings ({remaining.length})
+          </summary>
+          <div className="mt-2 space-y-3">
+            {groupFindingsByReport(remaining).map((group) => (
+              <FindingReportGroup key={group.reportId} group={group} triage={triage} />
+            ))}
+          </div>
+        </details>
+      ) : null}
       {earlierGroups.length ? (
         <details className="min-w-0">
           <summary className="cursor-pointer text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">

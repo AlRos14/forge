@@ -1,3 +1,4 @@
+import { useInfiniteQuery } from '@tanstack/react-query'
 import { useOperabilityText } from '@/lib/operability-copy'
 import { openTaskControl } from '@/components/task-detail/saved-triage-recovery-panel'
 import { TaskRetryExhaustionsPanel } from '@/components/task-detail/task-retry-exhaustions-panel'
@@ -22,6 +23,7 @@ import {
   useTaskLifecycleTransitionsQuery,
   useTaskReviewCheckpointsQuery,
   useTaskReviewCoverageQuery,
+  useTaskReviewPolicyQuery,
   useTaskReviewLinesQuery,
   useTaskQuery,
   useProjectQuery,
@@ -75,6 +77,8 @@ import {
 } from '@/components/task-detail/task-coordination-status'
 import type {
   GateEvaluationResponse,
+  ExecutionResponse,
+  PaginatedResponse,
   MergeAfterGateResponse,
   ReviewExecutionResponse,
   Task,
@@ -158,9 +162,41 @@ export function TaskDetailPage({
   taskId: string
   initialTab?: TaskDetailTab
 }) {
-  const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
+  const findingFromHash = () =>
+    /^#review-finding-([a-z0-9-]+)$/i.exec(window.location.hash)?.[1] ?? null
+  const [activeTab, setActiveTab] = useState<TaskDetailTab>(() =>
+    findingFromHash() ? 'review' : initialTab,
+  )
+  const [activitySearch, setActivitySearch] = useState('')
   const [focusedWorkUnitId, setFocusedWorkUnitId] = useState<string | null>(null)
   const [focusedTaskRoleId, setFocusedTaskRoleId] = useState<string | null>(null)
+  const [findingId, setFindingId] = useState<string | null>(findingFromHash)
+  useEffect(() => {
+    const navigate = () => {
+      const current = findingFromHash()
+      if (current) {
+        setFindingId(current)
+        setActiveTab('review')
+      } else if (findingId) {
+        setActiveTab('overview')
+        setFindingId(null)
+        requestAnimationFrame(() => document.getElementById(`open-finding-${findingId}`)?.focus())
+      }
+    }
+    window.addEventListener('hashchange', navigate)
+    return () => window.removeEventListener('hashchange', navigate)
+  }, [findingId])
+  useEffect(() => {
+    if (activeTab !== 'review' && findingFromHash()) {
+      window.history.replaceState(
+        window.history.state,
+        '',
+        window.location.pathname + window.location.search,
+      )
+      if (activeTab === 'overview' && findingId)
+        requestAnimationFrame(() => document.getElementById(`open-finding-${findingId}`)?.focus())
+    }
+  }, [activeTab, findingId])
   const [focusedCheckpointId, setFocusedCheckpointId] = useState<string | null>(null)
   const text = useOperabilityText()
   const taskQuery = useTaskQuery(taskId)
@@ -169,6 +205,7 @@ export function TaskDetailPage({
   const reviewsQuery = useReviewsQuery(taskId)
   const reviewLinesQuery = useTaskReviewLinesQuery(taskId)
   const reviewCoverageQuery = useTaskReviewCoverageQuery(taskId)
+  const reviewPolicyQuery = useTaskReviewPolicyQuery(taskId)
   const reviewCheckpointsQuery = useTaskReviewCheckpointsQuery(taskId)
   const validationsQuery = useValidationsQuery(taskId)
   const gatesQuery = useTaskGatesQuery(taskId)
@@ -209,6 +246,19 @@ export function TaskDetailPage({
   const reviews = reviewsQuery.data ?? []
   const validations = validationsQuery.data ?? []
   const executions = executionsQuery.data?.items ?? []
+  const firstCursor = executionsQuery.data?.next_cursor
+  const older = useInfiniteQuery({
+    queryKey: ['task-activity-history', taskId, firstCursor],
+    initialPageParam: firstCursor ?? '',
+    enabled: false,
+    queryFn: ({ pageParam, signal }) =>
+      apiFetch<PaginatedResponse<ExecutionResponse>>(`/tasks/${taskId}/executions`, {
+        search: { cursor: pageParam },
+        signal,
+      }),
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+  })
+  const history = [...executions, ...(older.data?.pages.flatMap((page) => page.items) ?? [])]
   const workUnits = workUnitsQuery.data ?? []
   const workUnitsState = workUnitsQuery.isError
     ? 'error'
@@ -756,7 +806,8 @@ export function TaskDetailPage({
                 executions={executions}
                 onOpenFinding={(id) => {
                   setActiveTab('review')
-                  requestAnimationFrame(() => openTaskControl(`review-finding-${id}`))
+                  setFindingId(id)
+                  window.history.pushState(window.history.state, '', `#review-finding-${id}`)
                 }}
                 coordination={coordinationQuery.data}
                 dispatch={dispatch}
@@ -795,10 +846,11 @@ export function TaskDetailPage({
                   setFocusedTaskRoleId(id ?? 'team')
                   setActiveTab('work')
                 }}
-                onOpenReview={(checkpointId) => {
+                onOpenReview={(checkpointId, target) => {
                   setFocusedCheckpointId(checkpointId ?? null)
                   setActiveTab('review')
-                  if (checkpointId)
+                  if (target) requestAnimationFrame(() => openTaskControl(target))
+                  else if (checkpointId)
                     requestAnimationFrame(() =>
                       openTaskControl(`review-checkpoint-${checkpointId}`),
                     )
@@ -838,6 +890,17 @@ export function TaskDetailPage({
               canManage={canManageAutonomy}
               compact
               usedTurns={coordination?.turn_count}
+              reviewUsage={reviewCoverageQuery.data?.repositories}
+              reviewLimit={
+                reviewPolicyQuery.data?.policy?.revision ===
+                reviewCoverageQuery.data?.review_policy_revision
+                  ? reviewPolicyQuery.data?.policy?.policy.max_checkpoints_per_repo
+                  : undefined
+              }
+              onReviewBudget={() => {
+                setActiveTab('review')
+                requestAnimationFrame(() => openTaskControl('task-review-budget'))
+              }}
               authorityState={
                 membersQuery.isError
                   ? 'error'
@@ -1419,32 +1482,96 @@ export function TaskDetailPage({
               {dispatch.work_units.filter((unit) => unit.state === 'ready').length} ready WorkUnits
             </p>
           ) : null}
-          {executions.map((execution) => (
-            <article key={execution.id} className="space-y-1 rounded-md border p-3 text-sm">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="outline">{execution.status}</Badge>
-                <span>
-                  {task.task_roles.find((role) => role.role === execution.role)?.configuration
-                    .display_label ?? execution.role.replaceAll('_', ' ')}
-                </span>
-                <details className="ml-auto text-xs text-muted-foreground">
-                  <summary className="cursor-pointer">Technical references</summary>
-                  <div className="mt-1 space-y-1 break-all">
-                    <p>Execution {execution.id}</p>
-                    <p>
-                      Actor {execution.actor_ref?.kind ?? 'unavailable'}:
-                      {execution.actor_ref?.id ?? 'unavailable'}
-                    </p>
-                    <p>
-                      Harness session {execution.harness_session_id ?? 'none'} · Workspace{' '}
-                      {execution.workspace_id ?? 'none'}
-                    </p>
-                  </div>
-                </details>
-              </div>
-            </article>
-          ))}
-          {executions.length === 0 ? (
+          <Input
+            aria-label="Filter loaded activity"
+            placeholder="Filter loaded activity by work, status, model or ID"
+            value={activitySearch}
+            onChange={(event) => setActivitySearch(event.target.value)}
+          />
+          {history
+            .filter((execution) =>
+              [
+                execution.id,
+                execution.role,
+                execution.status,
+                execution.work_unit_id,
+                workUnits.find((unit) => unit.id === execution.work_unit_id)?.title,
+                execution.executor_config_snapshot?.model,
+              ]
+                .join(' ')
+                .toLocaleLowerCase()
+                .includes(activitySearch.trim().toLocaleLowerCase()),
+            )
+            .map((execution) => (
+              <article
+                key={execution.id}
+                className="min-w-0 space-y-1 rounded-md border p-3 text-sm"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="break-words">
+                    {workUnits.find((unit) => unit.id === execution.work_unit_id)?.title ??
+                      (execution.work_unit_id
+                        ? `WorkUnit ${execution.work_unit_id.slice(0, 8)}`
+                        : execution.role.replaceAll('_', ' '))}
+                  </strong>
+                  <time dateTime={execution.created_at} className="text-xs text-muted-foreground">
+                    {new Date(execution.created_at).toLocaleString()}
+                  </time>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline">{execution.status}</Badge>
+                  {typeof execution.executor_config_snapshot?.model === 'string' ? (
+                    <span>{execution.executor_config_snapshot.model}</span>
+                  ) : null}
+                  {execution.work_unit_id ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setFocusedTaskRoleId(null)
+                        setFocusedWorkUnitId(execution.work_unit_id)
+                        setActiveTab('work')
+                      }}
+                    >
+                      View work
+                    </Button>
+                  ) : null}
+                  <span>
+                    {task.task_roles.find((role) => role.role === execution.role)?.configuration
+                      .display_label ?? execution.role.replaceAll('_', ' ')}
+                  </span>
+                  <details className="ml-auto text-xs text-muted-foreground">
+                    <summary className="cursor-pointer">Technical references</summary>
+                    <div className="mt-1 space-y-1 break-all">
+                      <p>Execution {execution.id}</p>
+                      {execution.after_sha ? <p>Result · {execution.after_sha}</p> : null}
+                      {execution.error ? <p>{execution.error}</p> : null}
+                      <p>
+                        Actor {execution.actor_ref?.kind ?? 'unavailable'}:
+                        {execution.actor_ref?.id ?? 'unavailable'}
+                      </p>
+                      <p>
+                        Harness session {execution.harness_session_id ?? 'none'} · Workspace{' '}
+                        {execution.workspace_id ?? 'none'}
+                      </p>
+                    </div>
+                  </details>
+                </div>
+              </article>
+            ))}
+          {older.isError ? <p role="alert">Earlier activity could not be loaded.</p> : null}
+          {firstCursor && (!older.data || older.hasNextPage) ? (
+            <Button
+              variant="outline"
+              disabled={older.isFetching}
+              onClick={() => void older.fetchNextPage()}
+            >
+              {older.isFetching ? 'Loading activity…' : 'Load earlier activity'}
+            </Button>
+          ) : null}
+          {executionsQuery.isError ? (
+            <p role="alert">Could not load activity.</p>
+          ) : executions.length === 0 && !executionsQuery.isLoading ? (
             <p className="text-sm text-muted-foreground">No Execution records are available.</p>
           ) : null}
         </section>
@@ -1480,7 +1607,7 @@ export function TaskDetailPage({
             canManage={canManageAutonomy}
             projectPolicy={projectQuery.data?.default_review_policy ?? null}
           />
-          <details className="rounded-lg border p-4">
+          <details id="task-review-budget" className="rounded-lg border p-4">
             <summary>Review policy and budget</summary>
             <ReviewPolicyEditor
               key={task.id}
@@ -1492,7 +1619,10 @@ export function TaskDetailPage({
                 .map((role) => role.role)}
             />
           </details>
-          <TaskReviewFindingsPanel taskId={task.id} />
+          <TaskReviewFindingsPanel
+            taskId={task.id}
+            focusedFindingId={findingFromHash() ? findingId : null}
+          />
           <div className="rounded-lg border p-4">
             <h2 className="font-semibold">Review Executions</h2>
             <p className="text-xs text-muted-foreground">

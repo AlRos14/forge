@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { QueryClient } from '@tanstack/react-query'
 import type { ForgeEvent, PublicEventType } from '@/types/generated'
-import { routeSsePayload, useSSE, createEventDeduplicator } from './sse'
+import { routeSsePayload, useSSE, createEventDeduplicator, collectInvalidations } from './sse'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import { useAuthStore } from '@/stores/auth'
 import type { UserResponse } from '@/types/generated'
@@ -29,6 +29,26 @@ function createMocks() {
 }
 
 describe('routeSsePayload', () => {
+  it('coalesces overlapping events and discards queued invalidations after sign-out', () => {
+    vi.useFakeTimers()
+    try {
+      const { queryClient, invalidateQueries, dispatch } = createMocks()
+      const batch = collectInvalidations(queryClient)
+      for (let i = 0; i < 50; i++)
+        routeSsePayload(event('task.lifecycle_changed', { entity_id: 'task-1' }), batch.target, {
+          dispatch,
+        })
+      expect(invalidateQueries).not.toHaveBeenCalled()
+      vi.advanceTimersByTime(500)
+      expect(invalidateQueries).toHaveBeenCalledTimes(1)
+      routeSsePayload(event('task.lifecycle_changed'), batch.target, { dispatch })
+      batch.clear()
+      vi.advanceTimersByTime(500)
+      expect(invalidateQueries).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
   it('invalidates Task and Gate projections for a durable lifecycle event', () => {
     const { queryClient, invalidateQueries, dispatch } = createMocks()
     routeSsePayload(

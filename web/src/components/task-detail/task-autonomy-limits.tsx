@@ -1,3 +1,4 @@
+import { RepositoryIdentity } from '@/components/repository-identity'
 import { TaskFailureRetryBudget } from './task-failure-retry-budget'
 import { useOperabilityText } from '@/lib/operability-copy'
 import { useRef, useState } from 'react'
@@ -11,6 +12,7 @@ import { getApiErrorMessage } from '@/lib/api-error'
 import type {
   TaskAutonomyLimits,
   TaskAutonomyUsage,
+  RepoReviewCoverageResponse,
   UpdateTaskAutonomyLimitsRequest,
 } from '@/types/generated'
 
@@ -26,6 +28,9 @@ type Props = Resource & {
   canManage: boolean
   compact?: boolean
   usedTurns?: number
+  reviewLimit?: number
+  reviewUsage?: RepoReviewCoverageResponse[]
+  onReviewBudget?: () => void
   authorityState?: 'loading' | 'loaded' | 'error'
   onRetryAuthority?: () => void
 }
@@ -36,6 +41,9 @@ export function TaskAutonomyLimitsPanel({
   canManage,
   compact = false,
   usedTurns,
+  reviewLimit,
+  reviewUsage,
+  onReviewBudget,
   authorityState = 'loaded',
   onRetryAuthority,
 }: Props) {
@@ -53,7 +61,7 @@ export function TaskAutonomyLimitsPanel({
     queryKey: ['task-autonomy-usage', taskId],
     queryFn: () => apiFetch<TaskAutonomyUsage>(`/tasks/${taskId}/coordination/usage`),
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    refetchInterval: 30_000,
   })
   const [draft, setDraft] = useState<TaskAutonomyLimits | null>(null)
   const [reason, setReason] = useState('')
@@ -158,6 +166,48 @@ export function TaskAutonomyLimitsPanel({
               </div>
             )
           })}
+        </div>
+      ) : null}
+      {!projectDefaults && reviewUsage?.length ? (
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="text-sm font-medium">{text('reviewsPerRepo')}</h4>
+            {onReviewBudget ? (
+              <Button variant="outline" size="sm" onClick={onReviewBudget}>
+                {text('reviewPolicy')}
+              </Button>
+            ) : null}
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2">
+            {reviewUsage.map((repo) => {
+              const used = repo.checkpoints_used
+              return (
+                <div key={repo.repo_id} className="min-w-0 rounded border p-3 text-sm">
+                  <RepositoryIdentity repoId={repo.repo_id} />
+                  {used != null && reviewLimit != null ? (
+                    <>
+                      <div className="mt-1 flex justify-between gap-2">
+                        <strong>
+                          {used} / {reviewLimit}
+                        </strong>
+                        <span>
+                          {Math.max(0, reviewLimit - used)} {text('reviewsLeft')}
+                        </span>
+                      </div>
+                      <progress
+                        aria-label={text('reviewsPerRepo')}
+                        max={reviewLimit}
+                        value={used}
+                        className="h-2 w-full accent-primary"
+                      />
+                    </>
+                  ) : (
+                    <p>{text('usagePending')}</p>
+                  )}
+                </div>
+              )
+            })}
+          </div>
         </div>
       ) : null}
       {!projectDefaults && usage.isError ? (

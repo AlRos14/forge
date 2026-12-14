@@ -487,6 +487,11 @@
     }
   },
   "operability": {
+    "reviewsPerRepo": "Reviews per repository",
+    "reviewsLeft": "remaining",
+    "usagePending": "Usage unavailable",
+    "waiting": "waiting",
+    "earlierReview": "Reviewer working on earlier revision",
     "openRisks": "Open findings blocking merge",
     "correctionRunning": "Correction in progress",
     "correctionWaiting": "Correction assigned to the team",

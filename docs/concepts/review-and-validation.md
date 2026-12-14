@@ -300,6 +300,19 @@ reports `awaiting_review_checkpoint` with the exact plan key and repository. The
 barrier does not create a review, change a verdict, merge, push, or waive a
 finding.
 
+When a policy revision invalidates a pass at the coverage frontier and an
+open consumer still depends on it, the scheduler requests a new review from
+the pinned base to the latest integrated head. It preserves the old verdict,
+charges the ordinary repository budget and uses normal reviewer admission.
+The overview distinguishes historical coverage from consumers waiting for
+a current pass. Only live Executions count as running work.
+
+A range triage input may occupy 256 KiB of the 512 KiB runtime context. Its
+typed output remains limited to 64 KiB. An unstarted request stranded by the
+former input limit can resume on the same wake only with an exact current
+report, producer, authorization and running dispatch. A permanent context
+failure ends the request. No finding or Human answer is changed by recovery.
+
 Range reports use `structured_findings` and `resolutions`; both can be empty,
 and the legacy string `findings` must be empty for this report kind. Finding
 locations are checked against the frozen range. A finding remains open until a

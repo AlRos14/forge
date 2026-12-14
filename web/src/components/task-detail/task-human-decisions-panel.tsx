@@ -161,6 +161,7 @@ import {
   parseReviewFindingQuestion,
   groupHumanDecisionRequests,
   isPriorRangeQuestion,
+  pendingRangeAuthorization,
   humanDecisionSummary,
   type ReviewFindingQuestion,
 } from './human-decision-summary'
@@ -334,7 +335,10 @@ export function TaskHumanDecisionCard({
   const [message, setMessage] = useState<string | null>(null)
   const coordinationQuery = useTaskCoordinationQuery(task.id)
   const prior = isPriorRangeQuestion(decision, coordinationQuery.data?.authorization_version)
-  const open = isDecisionOpen(decision) && !prior
+  const open =
+    isDecisionOpen(decision) &&
+    !prior &&
+    !pendingRangeAuthorization(decision, coordinationQuery.data?.authorization_version)
   const selected = decision.options.find((option) => option.id === optionId)
   const chosen = decision.options.find((option) => option.id === decision.answered_option_id)
   const reviewFindingQuestion = parseReviewFindingQuestion(decision)
@@ -664,15 +668,19 @@ export function TaskHumanDecisionsPanel({
   const coordination = useTaskCoordinationQuery(task.id)
   const version = coordination.data?.authorization_version
   const [historyVisible, setHistoryVisible] = useState(false)
+  const checking = items.some((decision) => pendingRangeAuthorization(decision, version))
   const openItems = items.filter(
-    (decision) => decision.state === 'open' && !isPriorRangeQuestion(decision, version),
+    (decision) =>
+      decision.state === 'open' &&
+      !pendingRangeAuthorization(decision, version) &&
+      !isPriorRangeQuestion(decision, version),
   )
   const summary = humanDecisionSummary(openItems)
   const groups = groupHumanDecisionRequests(openItems)
   const closedItems = items.filter(
     (decision) => decision.state !== 'open' || isPriorRangeQuestion(decision, version),
   )
-  const showHeading = openItems.length > 0 || query.isLoading || query.isError
+  const showHeading = checking || openItems.length > 0 || query.isLoading || query.isError
   if (!query.isLoading && !query.isError && items.length === 0) return null
   return (
     <section
@@ -685,6 +693,17 @@ export function TaskHumanDecisionsPanel({
           Decisions for you
         </h3>
       ) : null}
+      {checking &&
+        (coordination.isError ? (
+          <p role="alert">
+            Could not verify the current team authorization.{' '}
+            <Button variant="outline" size="sm" onClick={() => void coordination.refetch()}>
+              Retry
+            </Button>
+          </p>
+        ) : (
+          <p role="status">Checking which review decisions still need your answer…</p>
+        ))}
       {query.isLoading ? (
         <p role="status" className="text-sm text-muted-foreground">
           Loading decisions…
@@ -702,7 +721,13 @@ export function TaskHumanDecisionsPanel({
         </div>
       ) : null}
       {closedItems
-        .filter((decision) => decision.state === 'answered' && decision.resume_request_id)
+        .filter(
+          (decision) =>
+            decision.state === 'answered' &&
+            decision.resume_request_id &&
+            decision.continuation_failed !== false &&
+            decision.resume_request_id !== coordination.data?.latest_request?.id,
+        )
         .map((decision) => (
           <AnsweredDecisionRecovery
             key={decision.id}

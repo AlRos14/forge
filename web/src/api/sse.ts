@@ -1,5 +1,7 @@
 import { useEffect } from 'react'
-import type { QueryClient } from '@tanstack/react-query'
+import { matchQuery, type InvalidateQueryFilters, type QueryClient } from '@tanstack/react-query'
+
+type InvalidationTarget = Pick<QueryClient, 'invalidateQueries'>
 import { qk } from '@/api/query-keys'
 import { apiFetch } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
@@ -27,14 +29,14 @@ function parseSseData(raw: string): SsePayload | undefined {
   }
 }
 
-function invalidateAllActiveQueries(queryClient: QueryClient): void {
+function invalidateAllActiveQueries(queryClient: InvalidationTarget): void {
   void queryClient.invalidateQueries({
     predicate: () => true,
     refetchType: 'active',
   })
 }
 
-function invalidateProjectTaskLists(queryClient: QueryClient, projectId?: string): void {
+function invalidateProjectTaskLists(queryClient: InvalidationTarget, projectId?: string): void {
   if (projectId) {
     void queryClient.invalidateQueries({ queryKey: qk.projectTasks(projectId) })
     return
@@ -46,7 +48,7 @@ function invalidateProjectTaskLists(queryClient: QueryClient, projectId?: string
 
 export function routeSsePayload(
   payload: SsePayload,
-  queryClient: QueryClient,
+  queryClient: InvalidationTarget,
   browserEvents: BrowserEvents,
 ): void {
   const eventType = payload.event_type
@@ -333,12 +335,43 @@ export function createEventDeduplicator(limit = 2048) {
   }
 }
 
+// Keep browser notifications immediate. Merge overlapping cache invalidations
+// from one event burst, including parent keys and predicate invalidations.
+export function collectInvalidations(client: QueryClient) {
+  const keys = new Map<string, InvalidateQueryFilters>()
+  const predicates: InvalidateQueryFilters[] = []
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const clear = () => {
+    if (timer !== null) clearTimeout(timer)
+    timer = null
+    predicates.length = 0
+    keys.clear()
+  }
+  const flush = () => {
+    const filters = [...keys.values(), ...predicates]
+    clear()
+    void client.invalidateQueries({
+      predicate: (query) => filters.some((filter) => matchQuery(filter, query)),
+    })
+  }
+  const target: InvalidationTarget = {
+    invalidateQueries: (filter = {}) => {
+      if (filter.queryKey && !filter.predicate) keys.set(JSON.stringify(filter.queryKey), filter)
+      else predicates.push(filter)
+      timer ??= setTimeout(flush, 500)
+      return Promise.resolve()
+    },
+  }
+  return { target, clear }
+}
+
 export function useSSE(queryClient: QueryClient, accessToken: string | null): void {
   useEffect(() => {
     if (!accessToken) return
 
     let cancelled = false
     const acceptEvent = createEventDeduplicator()
+    const invalidations = collectInvalidations(queryClient)
     const sessionEpoch = useAuthStore.getState().sessionEpoch
     const isCurrentSession = () =>
       !cancelled &&
@@ -352,7 +385,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
       if (!isCurrentSession()) return
       const payload = parseSseData(event.data)
       if (!payload || !acceptEvent(payload)) return
-      routeSsePayload(payload, queryClient, {
+      routeSsePayload(payload, invalidations.target, {
         dispatch: (name, detail) => {
           window.dispatchEvent(new CustomEvent(name, { detail }))
         },
@@ -476,6 +509,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
     connect()
     return () => {
       cancelled = true
+      invalidations.clear()
       if (backoffTimer) clearTimeout(backoffTimer)
       source?.close()
     }

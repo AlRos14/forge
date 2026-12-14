@@ -116,6 +116,7 @@ vi.mock('@/api/hooks', async () => {
       isError: false,
       refetch: vi.fn(),
     }),
+    useTaskReviewPolicyQuery: () => ({ data: { policy: null } }),
     useTaskReviewCoverageQuery: () => ({
       data: { task_id: 'task-1', review_policy_revision: null, repositories: [] },
       isLoading: false,

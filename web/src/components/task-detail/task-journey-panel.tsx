@@ -1,6 +1,7 @@
 import { CoordinatorAvailabilityRecoveryPanel } from './coordinator-availability-recovery-panel'
 import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
 import { currentWorkerModel } from './worker-activity'
+import { RepositoryIdentity } from '@/components/repository-identity'
 import { ReviewPriorities } from './review-priorities'
 import { useOperabilityText } from '@/lib/operability-copy'
 import { humanDecisionSummary, isPriorRangeQuestion } from './human-decision-summary'
@@ -197,7 +198,7 @@ export function TaskJourneyPanel({
   onOpenAdvancedWork: () => void
   onOpenWorkUnit?: (id: string) => void
   onOpenTaskRole?: (id: string | null) => void
-  onOpenReview: (checkpointId?: string | null) => void
+  onOpenReview: (checkpointId?: string | null, target?: string) => void
   onOpenResults: () => void
 }) {
   const text = useOperabilityText()
@@ -509,6 +510,14 @@ export function TaskJourneyPanel({
                                       : blocker.detail}
                       </p>
                     ) : null}
+                    {blocker.reviewStage === 'waiting' &&
+                    !blocker.checkpointId &&
+                    blocker.candidate ? (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        No review is recorded for the current revision{' '}
+                        {blocker.candidate.slice(0, 8)} yet.
+                      </p>
+                    ) : null}
                     {blocker.coveredResults && blocker.coveredResults.length > 1 ? (
                       <ul
                         className="mt-2 list-disc space-y-1 pl-4 text-sm"
@@ -530,8 +539,13 @@ export function TaskJourneyPanel({
                         else if (blocker.target === 'team') {
                           if (onOpenTaskRole) onOpenTaskRole(blocker.taskRoleId)
                           else onOpenAdvancedWork()
-                        } else if (blocker.target === 'review') onOpenReview(blocker.checkpointId)
-                        else if (blocker.workUnitId && onOpenWorkUnit)
+                        } else if (blocker.target === 'review') {
+                          if (blocker.code === 'review.checkpoint.limit_reached')
+                            onOpenReview(null, 'task-review-budget')
+                          else if (!blocker.checkpointId && blocker.repositoryId)
+                            onOpenReview(null, `review-repository-${blocker.repositoryId}`)
+                          else onOpenReview(blocker.checkpointId)
+                        } else if (blocker.workUnitId && onOpenWorkUnit)
                           onOpenWorkUnit(blocker.workUnitId)
                         else onOpenAdvancedWork()
                       }}
@@ -544,7 +558,9 @@ export function TaskJourneyPanel({
                             ? 'Review reviewer assignment'
                             : blocker.target === 'review'
                               ? blocker.code === 'integration.recovery.reviewing'
-                                ? 'Open independent review'
+                                ? blocker.checkpointId
+                                  ? 'Open independent review'
+                                  : 'View repository review'
                                 : blocker.code === 'review.checkpoint.blocked'
                                   ? 'Inspect blocked review'
                                   : blocker.code.startsWith('review.report_repair.')
@@ -573,12 +589,43 @@ export function TaskJourneyPanel({
             </div>
           ))}
           {pendingReviews.length ? (
-            <p className="text-sm text-muted-foreground">
-              {text('waitReview')} · {pendingReviews.length}{' '}
-              <button type="button" className="underline" onClick={() => onOpenReview()}>
-                {text('openReviews')}
-              </button>
-            </p>
+            <div className="space-y-2">
+              <p className="text-sm text-muted-foreground">
+                {text('waitReview')} · {pendingReviews.length}{' '}
+                <button type="button" className="underline" onClick={() => onOpenReview()}>
+                  {text('openReviews')}
+                </button>
+              </p>
+              {reviewCoverage
+                .filter((repo) => repo.waiting_work_unit_ids?.length)
+                .map((repo) => {
+                  const earlier = reviewCheckpoints.find(
+                    (item) =>
+                      item.repo_id === repo.repo_id &&
+                      item.head_commit !== repo.candidate_commit &&
+                      ['in_review', 'pending'].includes(item.state) &&
+                      item.review_work_unit_ids.some((id) =>
+                        workUnits.some(
+                          (unit) => unit.id === id && unit.readiness.active_execution_ids.length,
+                        ),
+                      ),
+                  )
+                  return (
+                    <button
+                      key={repo.repo_id}
+                      className="block text-left text-sm underline underline-offset-4"
+                      onClick={() => onOpenReview(null, `review-repository-${repo.repo_id}`)}
+                    >
+                      <RepositoryIdentity repoId={repo.repo_id} /> ·{' '}
+                      {repo.waiting_work_unit_ids?.length} {text('waiting')} ·{' '}
+                      {repo.candidate_commit?.slice(0, 8) ?? 'Unpinned revision'}
+                      {earlier
+                        ? ` · ${text('earlierReview')} ${earlier.head_commit.slice(0, 8)}`
+                        : ''}
+                    </button>
+                  )
+                })}
+            </div>
           ) : null}
         </section>
       ) : null}

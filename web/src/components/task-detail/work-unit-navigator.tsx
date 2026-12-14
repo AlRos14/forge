@@ -52,6 +52,7 @@ export function workUnitState(unit: WorkUnitResponse, dispatch?: WorkUnitDispatc
   if (!unit.assigned_actor) return 'Actor required'
   if (unit.readiness.unsatisfied_dependency_ids.length) return 'Dependencies pending'
   if (unit.readiness.awaiting_review_approval) return 'Review approval pending'
+  if (dispatch?.state === 'awaiting_review_checkpoint') return 'Waiting for prerequisite review'
   if (dispatch) return dispatch.reason ?? dispatch.state.replaceAll('_', ' ')
   return unit.readiness.runnable ? 'Ready for admission checks' : 'Needs attention'
 }
@@ -93,15 +94,22 @@ export function WorkUnitNavigator({
   const [expanded, setExpanded] = useState(false)
   const viewport = useRef<HTMLDivElement>(null)
   const running = units.filter((unit) => unit.readiness.active_execution_ids.length > 0)
-  const [activityOnly, setActivityOnly] = useState(false)
+  const [focusRunning, setActivityOnly] = useState(false)
+  const activityOnly = focusRunning && running.length > 0
   const queries = useQueries({
-    queries: units.map((unit) => ({
-      queryKey: ['work-unit-dependencies', unit.id, unit.version],
-      queryFn: () => apiFetch<WorkUnitDependencyResponse[]>(`/work-units/${unit.id}/dependencies`),
-      staleTime: 30_000,
-    })),
+    queries: units
+      .filter((unit) => unit.dependencies === undefined)
+      .map((unit) => ({
+        queryKey: ['work-unit-dependencies', unit.id, unit.version],
+        queryFn: () =>
+          apiFetch<WorkUnitDependencyResponse[]>(`/work-units/${unit.id}/dependencies`),
+        staleTime: 30_000,
+      })),
   })
-  const dependencies = queries.flatMap((query) => query.data ?? [])
+  const dependencies = [
+    ...units.flatMap((unit) => unit.dependencies ?? []),
+    ...queries.flatMap((query) => query.data ?? []),
+  ]
   const loading = queries.some((query) => query.isPending)
   const failed = queries.some((query) => query.isError)
   const needle = search.trim().toLocaleLowerCase()
@@ -365,7 +373,15 @@ export function WorkUnitNavigator({
       <div aria-label="Team activity" className="space-y-3 rounded-xl border bg-muted/20 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-semibold">Team activity · {running.length} running WorkUnits</h3>
-          <Button size="sm" variant="outline" onClick={() => setExpanded(true)}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setSearch('')
+              setActivityOnly(running.length > 0)
+              setExpanded(true)
+            }}
+          >
             Open team graph
           </Button>
         </div>
@@ -384,7 +400,7 @@ export function WorkUnitNavigator({
                 >
                   <span className="block text-xs font-semibold">● Running · {unit.role}</span>
                   <strong className="mt-1 block">{actorLabel(unit)}</strong>
-                  <span className="mt-1 block text-sm">{unit.title}</span>
+                  <span className="mt-1 block break-words text-sm">{unit.title}</span>
                   {execution ? (
                     <span className="mt-2 block text-xs">
                       Execution updated{' '}
@@ -399,8 +415,8 @@ export function WorkUnitNavigator({
           </div>
         ) : (
           <p className="text-sm text-muted-foreground">
-            No WorkUnit has an active Execution. Inspect the waiting work below; coordinator turns
-            are shown in Overview.
+            No worker is running. Inspect the waiting work below. Coordinator turns are shown in
+            Overview.
           </p>
         )}
       </div>
@@ -413,7 +429,7 @@ export function WorkUnitNavigator({
       <div
         role="list"
         aria-label="WorkUnit list"
-        className="grid max-h-72 gap-2 overflow-auto sm:grid-cols-2"
+        className="grid max-h-72 min-w-0 gap-2 overflow-auto break-words sm:grid-cols-2"
       >
         {visible.map((unit) => (
           <button
@@ -446,7 +462,7 @@ export function WorkUnitNavigator({
           open
           onOpenChange={setExpanded}
           ariaLabel="Team work graph"
-          className="max-h-[96vh] max-w-[96vw] p-5"
+          className="max-h-[96vh] w-[96vw] max-w-[96vw] overflow-auto p-3 sm:p-5"
         >
           {graphContent}
         </Dialog>

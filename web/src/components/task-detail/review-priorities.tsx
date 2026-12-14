@@ -104,6 +104,7 @@ export function ReviewPriorities({
                 <button
                   type="button"
                   className="text-xs underline underline-offset-4"
+                  id={`open-finding-${finding.id}`}
                   onClick={() => onOpenFinding(finding.id)}
                 >
                   {text('seeEvidence')}

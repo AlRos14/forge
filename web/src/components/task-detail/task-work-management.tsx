@@ -1386,6 +1386,7 @@ function WorkUnitCard(props: WorkUnitCardProps) {
   const reviewedUnit = units.find((item) => item.id === reviewSubject?.reviewed_work_unit_id)
   const dependenciesQuery = useQuery({
     queryKey: ['work-unit-dependencies', unit.id, unit.version],
+    enabled: unit.dependencies === undefined,
     queryFn: () => apiFetch<WorkUnitDependencyResponse[]>(`/work-units/${unit.id}/dependencies`),
   })
   const activeMembers = actorOptions(
@@ -1393,9 +1394,17 @@ function WorkUnitCard(props: WorkUnitCardProps) {
     agents,
     members,
   )
-  const completedExecutions = executions.filter(
-    (execution) => execution.status === 'completed' && execution.work_unit_id === unit.id,
-  )
+  const dependencies = unit.dependencies ?? dependenciesQuery.data
+  const completedIds =
+    unit.completed_execution_ids ??
+    executions
+      .filter((execution) => execution.status === 'completed' && execution.work_unit_id === unit.id)
+      .map((execution) => execution.id)
+  const [statusChange, setStatusChange] = useState<{
+    version: number
+    status: WorkUnitStatus
+  } | null>(null)
+  const targetStatus = statusChange?.version === unit.version ? statusChange.status : unit.status
   const readiness = props.readiness
   const isFormalReviewUnit = hasFormalReview(roles.find((role) => role.role === unit.role))
   const artifactPackageQuery = useWorkUnitArtifactPackageQuery(unit.id)
@@ -1540,6 +1549,20 @@ function WorkUnitCard(props: WorkUnitCardProps) {
           )}
         </div>
       ) : null}
+      {readiness.awaiting_acceptance ? (
+        <div className="rounded border border-amber-500 p-3 text-sm">
+          <strong>Result awaiting acceptance</strong>
+          <p>
+            Inspect the result before marking this work completed in Edit work details and status.
+            Integration is a separate step.
+          </p>
+          {completedIds.map((id) => (
+            <p key={id} className="break-all text-xs">
+              Completed execution · {id}
+            </p>
+          ))}
+        </div>
+      ) : null}
       <details className="space-y-3 rounded border p-3">
         <summary className="cursor-pointer text-sm font-medium">
           Edit work details and status
@@ -1558,8 +1581,13 @@ function WorkUnitCard(props: WorkUnitCardProps) {
             <span>WorkUnit status</span>
             <select
               className="h-9 rounded-md border bg-background px-2 text-sm"
-              value={unit.status}
-              onChange={(event) => props.onTransition(event.target.value as WorkUnitStatus)}
+              value={targetStatus}
+              onChange={(event) =>
+                setStatusChange({
+                  version: unit.version,
+                  status: event.target.value as WorkUnitStatus,
+                })
+              }
             >
               {WORK_UNIT_STATUSES.map((status) => (
                 <option key={status} value={status}>
@@ -1568,6 +1596,16 @@ function WorkUnitCard(props: WorkUnitCardProps) {
               ))}
             </select>
           </label>
+          {targetStatus !== unit.status ? (
+            <div className="md:col-span-2 flex items-center gap-2 text-sm">
+              <Button size="sm" onClick={() => props.onTransition(targetStatus)}>
+                Apply status change
+              </Button>
+              <Button size="sm" variant="outline" onClick={() => setStatusChange(null)}>
+                Discard change
+              </Button>
+            </div>
+          ) : null}
           <label className="space-y-1 text-xs md:col-span-2">
             <span>Scope</span>
             <Textarea
@@ -1702,7 +1740,7 @@ function WorkUnitCard(props: WorkUnitCardProps) {
               ? ` · unsatisfied: ${readiness.unsatisfied_dependency_ids.join(', ')}`
               : ''}
           </p>
-          {dependenciesQuery.isError ? (
+          {unit.dependencies === undefined && dependenciesQuery.isError ? (
             <p role="alert" className="text-xs text-destructive">
               {getApiErrorMessage(dependenciesQuery.error, 'Could not load dependencies')}{' '}
               <button
@@ -1714,7 +1752,7 @@ function WorkUnitCard(props: WorkUnitCardProps) {
               </button>
             </p>
           ) : null}
-          {dependenciesQuery.data?.map((dependency) => (
+          {dependencies?.map((dependency) => (
             <div
               key={dependency.depends_on_work_unit_id}
               className="flex items-center gap-2 text-xs"
@@ -1746,7 +1784,7 @@ function WorkUnitCard(props: WorkUnitCardProps) {
                 .filter(
                   (candidate) =>
                     candidate.id !== unit.id &&
-                    !dependenciesQuery.data?.some(
+                    !dependencies?.some(
                       (dependency) => dependency.depends_on_work_unit_id === candidate.id,
                     ),
                 )
@@ -1818,19 +1856,21 @@ function WorkUnitCard(props: WorkUnitCardProps) {
                 onChange={(event) => setIntegrationExecutionId(event.target.value)}
               >
                 <option value="">Select exact completed Execution</option>
-                {completedExecutions.map((execution) => (
-                  <option key={execution.id} value={execution.id}>
-                    {execution.role} · {execution.actor_ref?.kind}:{execution.actor_ref?.id} ·{' '}
-                    {execution.id}
-                  </option>
-                ))}
+                {completedIds.map((id) => {
+                  const attempt = executions.find((item) => item.id === id)
+                  return (
+                    <option key={id} value={id}>
+                      {attempt?.role ?? unit.role} · {id}
+                    </option>
+                  )
+                })}
               </select>
             </label>
             <Button
               size="sm"
               variant="outline"
               disabled={
-                !completedExecutions.some((execution) => execution.id === integrationExecutionId)
+                unit.status !== 'completed' || !completedIds.includes(integrationExecutionId)
               }
               onClick={() => {
                 if (integrationExecutionId) props.onIntegrate(integrationExecutionId)

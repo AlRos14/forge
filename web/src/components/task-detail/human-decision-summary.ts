@@ -68,6 +68,19 @@ export function groupHumanDecisionRequests(items: HumanDecisionResponse[]) {
   return [...groups.values()]
 }
 
+export function pendingRangeAuthorization(
+  decision: HumanDecisionResponse,
+  version: number | undefined,
+) {
+  return (
+    version == null &&
+    decision.state === 'open' &&
+    decision.source_kind === 'coordination_request' &&
+    decision.authorization_version != null &&
+    (decision.range_question ?? parseReviewFindingQuestion(decision) !== null)
+  )
+}
+
 /** Older range questions remain in history. A new team authorization cannot
  * apply a previous scope decision, even if its finding is still open. */
 export function isPriorRangeQuestion(
@@ -79,7 +92,7 @@ export function isPriorRangeQuestion(
     decision.source_kind === 'coordination_request' &&
     authorizationVersion !== undefined &&
     decision.authorization_version != null &&
-    decision.authorization_version < authorizationVersion &&
-    parseReviewFindingQuestion(decision) !== null
+    decision.authorization_version !== authorizationVersion &&
+    (decision.range_question ?? parseReviewFindingQuestion(decision) !== null)
   )
 }

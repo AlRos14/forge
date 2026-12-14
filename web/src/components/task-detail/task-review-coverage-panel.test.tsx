@@ -22,6 +22,7 @@ vi.mock('@/api/hooks', () => ({
           repo_id: 'repo',
           status: 'in_review',
           candidate_commit: 'head',
+          waiting_work_unit_ids: ['dependent-1', 'dependent-2'],
           open_findings: { p0: 0, p1: 1 },
           ranges: [],
         } as unknown as RepoReviewCoverageResponse,
@@ -68,7 +69,9 @@ function show() {
           {
             blockers: ['0', '1'].map((index) => ({
               code: 'integration.recovery.reviewing',
-              message: `WorkUnit result-${index} waits for review`,
+              work_unit_id: `result-${index}`,
+              repo_id: 'repo',
+              message: 'Integración pendiente de revisión',
               task_role_id: null,
               actor_ref: null,
             })),
@@ -89,6 +92,7 @@ describe('review coverage explanation', () => {
     screen.getByText('null claims')
     screen.getByText('RSA key')
     screen.getByText('Sol reviewer')
+    screen.getByText(/2 work items need a current passing review/)
     fireEvent.click(screen.getByRole('button', { name: 'Open reviewer work and activity' }))
     expect(open).toHaveBeenCalledWith('reviewer-work')
   })

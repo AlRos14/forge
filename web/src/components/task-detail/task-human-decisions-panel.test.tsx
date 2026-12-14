@@ -393,6 +393,7 @@ describe('TaskHumanDecisionCard', () => {
     })
     answer.coordinationRequest = sourceRequest
     answer.coordination = {
+      authorization_version: 1,
       review_triage: [
         reviewTriage({
           review_report_artifact_id: unrelatedReportId,
@@ -567,6 +568,24 @@ describe('TaskHumanDecisionsPanel', () => {
     fireEvent.click(summary)
     expect((summary.parentElement as HTMLDetailsElement).open).toBe(true)
     expect(screen.getByText('Chosen')).toBeTruthy()
+  })
+
+  it('never offers an old review decision while team authorization is loading', () => {
+    answer.items = [
+      reviewFindingDecision({
+        source_kind: 'coordination_request',
+        authorization_version: 1,
+        range_question: true,
+        question: '¿Cómo resolvemos esta revisión?',
+      }),
+    ]
+    const view = render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+    expect(screen.getByText(/Checking which review decisions/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
+    answer.coordination = { authorization_version: 2 }
+    view.rerender(<TaskHumanDecisionsPanel task={task} members={[]} />)
+    expect(screen.getByText('Decision history (1)')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Record answer' })).toBeNull()
   })
 
   it('retains previous authorization questions as read-only history without hiding new decisions', () => {

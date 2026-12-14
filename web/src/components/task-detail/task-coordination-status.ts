@@ -464,6 +464,8 @@ export type CoordinationRecoveryBlocker = {
   taskRoleId: string | null
   workUnitId: string | null
   checkpointId: string | null
+  repositoryId?: string
+  candidate?: string
   isRunning: boolean
   coveredResults?: string[]
   reviewStage?: 'running' | 'waiting' | 'findings' | 'reported'
@@ -477,13 +479,19 @@ export function coordinationRecoveryBlockers(
   coverage: RepoReviewCoverageResponse[] = [],
 ): CoordinationRecoveryBlocker[] {
   const projected = overview.blockers.flatMap<CoordinationRecoveryBlocker>((blocker) => {
-    const referencedId = /^WorkUnit (\S+)/.exec(blocker.message)?.[1]
+    const referencedId = blocker.work_unit_id ?? /^WorkUnit (\S+)/.exec(blocker.message)?.[1]
     const unit = units.find((item) => item.id === referencedId)
     const workerRunning = (unit?.readiness?.active_execution_ids.length ?? 0) > 0
+    const repositories = coverage.filter((repo) =>
+      blocker.repo_id
+        ? repo.repo_id === blocker.repo_id
+        : unit?.repository_ids?.includes(repo.repo_id),
+    )
+    const target = repositories.length === 1 ? repositories[0] : undefined
     const currentReview = checkpoints
       .filter(
         (checkpoint) =>
-          unit?.repository_ids?.includes(checkpoint.repo_id) &&
+          target?.repo_id === checkpoint.repo_id &&
           ['queued', 'pending', 'in_review', 'blocked', 'reviewed'].includes(checkpoint.state) &&
           coverage.some(
             (repository) =>
@@ -563,6 +571,8 @@ export function coordinationRecoveryBlockers(
           isRunning:
             blocker.code === 'integration.recovery.reviewing' ? reviewerRunning : workerRunning,
           reviewStage: blocker.code === 'integration.recovery.reviewing' ? reviewStage : undefined,
+          repositoryId: target?.repo_id,
+          candidate: target?.candidate_commit ?? undefined,
           summary:
             blocker.code === 'integration.recovery.reviewing' && reviewStage === 'findings'
               ? `Independent review returned findings: ${unit?.title ?? 'recovered integration'}`
@@ -618,18 +628,26 @@ export function coordinationRecoveryBlockers(
   }
   const grouped: CoordinationRecoveryBlocker[] = []
   for (const item of projected) {
-    if (item.code !== 'integration.recovery.reviewing' || !item.checkpointId) {
+    if (
+      item.code !== 'integration.recovery.reviewing' ||
+      (!item.checkpointId && !(item.repositoryId && item.candidate))
+    ) {
       grouped.push(item)
       continue
     }
     const title = units.find((unit) => unit.id === item.workUnitId)?.title ?? 'Recovered result'
     const shared = grouped.find(
-      (other) => other.code === item.code && other.checkpointId === item.checkpointId,
+      (other) =>
+        other.code === item.code &&
+        other.checkpointId === item.checkpointId &&
+        other.repositoryId === item.repositoryId &&
+        other.candidate === item.candidate,
     )
     if (shared) {
       shared.coveredResults = [...(shared.coveredResults ?? []), title]
-      shared.summary =
-        shared.reviewStage === 'findings'
+      shared.summary = !shared.checkpointId
+        ? `${shared.coveredResults.length} recovered results await a review of ${shared.candidate?.slice(0, 8)}`
+        : shared.reviewStage === 'findings'
           ? `One independent review returned findings for ${shared.coveredResults.length} recovered results`
           : shared.reviewStage === 'reported'
             ? `One independent report is recorded for ${shared.coveredResults.length} recovered results`

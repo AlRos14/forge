@@ -357,6 +357,8 @@ describe('TaskWorkManagement reviewer setup', () => {
   it('multirepo_lifecycle_terminal_conflict_is_visible_without_a_pending_retry', async () => {
     const unit = {
       ...sourceUnit(),
+      status: 'completed' as const,
+      completed_execution_ids: ['execution-1'],
       requires_integration: true,
       integrations: [
         {

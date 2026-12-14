@@ -281,23 +281,80 @@ export function TaskReviewCoveragePanel({
         const checkpoints = (checkpointsQuery.data?.items ?? []).filter(
           (checkpoint) => checkpoint.repo_id === repository.repo_id,
         )
-        const current =
-          checkpoints.find((checkpoint) => checkpoint.id === focusedCheckpointId) ??
-          checkpoints
-            .filter((checkpoint) => checkpoint.head_commit === repository.candidate_commit)
-            .sort((a, b) => b.created_at.localeCompare(a.created_at))[0]
+        const current = checkpoints
+          .filter((checkpoint) => checkpoint.head_commit === repository.candidate_commit)
+          .sort((a, b) => b.created_at.localeCompare(a.created_at))[0]
         return (
-          <article key={repository.repo_id} className="space-y-2 rounded-md border p-3">
+          <article
+            key={repository.repo_id}
+            id={`review-repository-${repository.repo_id}`}
+            tabIndex={-1}
+            className="min-w-0 space-y-2 rounded-md border p-3 focus:ring-2 focus:ring-ring"
+          >
             <div className="flex flex-wrap items-center gap-2">
               <h4 className="font-medium">
                 <RepositoryIdentity repoId={repository.repo_id} copy />
               </h4>
-              <Badge variant="outline">{repository.status.replaceAll('_', ' ')}</Badge>
+              <Badge variant="outline">Coverage · {repository.status.replaceAll('_', ' ')}</Badge>
+              {repository.checkpoints_used != null && effectivePolicy ? (
+                <span className="text-sm font-medium">
+                  Review budget · {repository.checkpoints_used} /{' '}
+                  {effectivePolicy.max_checkpoints_per_repo}
+                </span>
+              ) : null}
               <span className="text-xs text-muted-foreground">
                 {repository.unreviewed_commits} unreviewed commit(s)
               </span>
             </div>
-            {current ? (
+            <p className="text-sm">
+              Current revision · <code>{shortCommit(repository.candidate_commit)}</code>
+            </p>
+            {repository.waiting_work_unit_ids?.length ? (
+              <div className="rounded border border-amber-500 p-3 text-sm">
+                <strong>
+                  {repository.waiting_work_unit_ids.length} work items need a current passing review
+                </strong>
+                <p>
+                  Coverage includes earlier reports. These dependencies still require a pass under
+                  the current policy.
+                </p>
+                {onOpenWorkUnit ? (
+                  <ul>
+                    {repository.waiting_work_unit_ids.map((id) => (
+                      <li key={id}>
+                        <button
+                          type="button"
+                          className="text-left underline"
+                          onClick={() => onOpenWorkUnit(id)}
+                        >
+                          {workUnits.find((unit) => unit.id === id)?.title ?? id}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+              </div>
+            ) : null}
+            {checkpoints
+              .filter(
+                (item) =>
+                  item.id !== current?.id &&
+                  (item.id === focusedCheckpointId ||
+                    ['pending', 'in_review'].includes(item.state)),
+              )
+              .map((item) => (
+                <div key={item.id} className="text-sm">
+                  <p>Earlier review · {shortCommit(item.head_commit)}</p>
+                  {renderCheckpoint(item)}
+                </div>
+              ))}
+            {checkpointsQuery.isLoading ? (
+              <p role="status">Loading checkpoints…</p>
+            ) : checkpointsQuery.isError ? (
+              <Button variant="outline" onClick={() => void checkpointsQuery.refetch()}>
+                Retry loading review status
+              </Button>
+            ) : current ? (
               renderCheckpoint(current)
             ) : (
               <p className="text-sm">No checkpoint is pinned to the current integrated head.</p>
@@ -350,7 +407,12 @@ export function TaskReviewCoveragePanel({
                   <p className="text-muted-foreground">No checkpoint is recorded.</p>
                 ) : (
                   checkpoints
-                    .filter((checkpoint) => checkpoint.id !== current?.id)
+                    .filter(
+                      (checkpoint) =>
+                        checkpoint.id !== current?.id &&
+                        checkpoint.id !== focusedCheckpointId &&
+                        !['pending', 'in_review'].includes(checkpoint.state),
+                    )
                     .map(renderCheckpoint)
                 )}
               </div>

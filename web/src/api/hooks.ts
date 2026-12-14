@@ -495,7 +495,7 @@ export function useTaskCoordinationQuery(taskId: string) {
     enabled: Boolean(taskId),
     refetchInterval: (query) => {
       const state = query.state.data?.latest_request?.state
-      return state === 'requested' || state === 'running' ? 2_000 : false
+      return state === 'requested' || state === 'running' ? 10_000 : false
     },
   })
 }
@@ -503,6 +503,7 @@ export function useTaskCoordinationQuery(taskId: string) {
 export function useTaskCoordinationRequestQuery(taskId: string, requestId: string | null) {
   return useQuery({
     queryKey: qk.taskCoordinationRequest(taskId, requestId ?? ''),
+    staleTime: 30_000,
     queryFn: () =>
       apiFetch<TaskCoordinationRequestResponse>(
         `/tasks/${taskId}/coordination/requests/${requestId}`,
@@ -510,7 +511,7 @@ export function useTaskCoordinationRequestQuery(taskId: string, requestId: strin
     enabled: Boolean(taskId && requestId),
     refetchInterval: (query) => {
       const state = query.state.data?.state
-      return state === 'requested' || state === 'running' ? 2_000 : false
+      return state === 'requested' || state === 'running' ? 10_000 : false
     },
   })
 }
@@ -623,7 +624,8 @@ export function useTaskQualityRequestsQuery(taskId: string) {
     queryFn: () =>
       apiFetch<TaskQualityRequestsResponse>(`/tasks/${taskId}/coordination/quality-requests`),
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
   })
 }
 
@@ -665,7 +667,8 @@ export function useTaskInterventionsQuery(taskId: string) {
     queryFn: () =>
       apiFetch<TaskInterventionsResponse>(`/tasks/${taskId}/coordination/interventions`),
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
   })
 }
 
@@ -686,7 +689,8 @@ export function useTaskReviewLinesQuery(taskId: string) {
     queryKey: qk.reviewLines(taskId),
     queryFn: () => apiFetch<ReviewLineResponse[]>(`/tasks/${taskId}/review-lines`),
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
   })
 }
 
@@ -709,8 +713,23 @@ export function useTaskReviewCoverageQuery(taskId: string) {
 export function useTaskReviewCheckpointsQuery(taskId: string) {
   return useQuery({
     queryKey: qk.reviewCheckpoints(taskId),
-    queryFn: () =>
-      apiFetch<ListReviewCheckpointsResponse>(`/tasks/${taskId}/review-checkpoints?limit=50`),
+    queryFn: async ({ signal }) => {
+      const items: ListReviewCheckpointsResponse['items'] = []
+      const seen = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const page = await apiFetch<ListReviewCheckpointsResponse>(
+          `/tasks/${taskId}/review-checkpoints`,
+          { search: { limit: 100, cursor }, signal },
+        )
+        items.push(...page.items)
+        cursor = page.next_cursor ?? undefined
+        if (cursor && seen.has(cursor)) throw new Error('Review checkpoint pagination repeated')
+        if (cursor) seen.add(cursor)
+      } while (cursor)
+      return { items, next_cursor: null }
+    },
+    staleTime: 15_000,
     enabled: Boolean(taskId),
   })
 }
@@ -746,7 +765,8 @@ export function useTaskReviewFindingsQuery(taskId: string) {
     // beyond the first page is never silently omitted from decision details.
     queryFn: () => fetchAllTaskReviewFindings(taskId),
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
   })
 }
 
@@ -920,7 +940,8 @@ export function useTaskHumanDecisionsQuery(taskId: string) {
       return { items, next_cursor: null }
     },
     enabled: Boolean(taskId),
-    refetchInterval: 5_000,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
   })
 }
 

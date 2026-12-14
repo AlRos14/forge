@@ -216,7 +216,7 @@ export function ReviewFindingDetails({
               {finding.open ? 'Open on current revision' : 'No longer open'}
             </Badge>
             {finding.disposition ? (
-              <span>Current routing: {finding.disposition.replaceAll('_', ' ')}</span>
+              <span>Recorded triage: {finding.disposition.replaceAll('_', ' ')}</span>
             ) : null}
           </div>
         </div>

@@ -93,8 +93,14 @@ pub(crate) fn decision_response(
     // Expose the subject category without publishing the private resume binding.
     let binding = serde_json::from_str::<serde_json::Value>(&decision.resume_binding_json)
         .map_err(|_| ApiError::internal("Stored decision binding is invalid"))?;
-    let resumes_request_id = binding.get("request_id").and_then(serde_json::Value::as_str).map(str::to_owned);
-    let range_question = binding.pointer("/source_subject/kind").and_then(serde_json::Value::as_str) == Some("commit_range");
+    let resumes_request_id = binding
+        .get("request_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let range_question = binding
+        .pointer("/source_subject/kind")
+        .and_then(serde_json::Value::as_str)
+        == Some("commit_range");
     Ok(HumanDecisionResponse {
         range_question: Some(range_question),
         continuation_failed: None,
@@ -140,10 +146,22 @@ pub async fn list_task_decisions(
     let failures = sqlx::query_scalar::<_, String>(
         "SELECT id FROM task_coordination_request
          WHERE task_id=? AND kind='human_decision_resume' AND state='failed'",
-    ).bind(&task_id).fetch_all(state.db.pool()).await?.into_iter().collect::<std::collections::HashSet<_>>();
-    let mut items = page.items.into_iter().map(decision_response).collect::<ApiResult<Vec<_>>>()?;
+    )
+    .bind(&task_id)
+    .fetch_all(state.db.pool())
+    .await?
+    .into_iter()
+    .collect::<std::collections::HashSet<_>>();
+    let mut items = page
+        .items
+        .into_iter()
+        .map(decision_response)
+        .collect::<ApiResult<Vec<_>>>()?;
     for decision in &mut items {
-        decision.continuation_failed = decision.resume_request_id.as_ref().map(|id| failures.contains(id));
+        decision.continuation_failed = decision
+            .resume_request_id
+            .as_ref()
+            .map(|id| failures.contains(id));
     }
     Ok(Json(HumanDecisionListResponse {
         items,

@@ -235,6 +235,11 @@
     "estimateUnknown": "Estimación desconocida"
   },
   "operability": {
+    "reviewsPerRepo": "Revisiones por repositorio",
+    "reviewsLeft": "disponibles",
+    "usagePending": "Consumo no disponible",
+    "waiting": "en espera",
+    "earlierReview": "El revisor trabaja en una versión anterior",
     "openRisks": "Hallazgos que impiden la fusión",
     "correctionRunning": "Corrección en curso",
     "correctionWaiting": "Corrección pendiente del equipo",

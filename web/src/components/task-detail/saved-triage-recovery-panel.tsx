@@ -32,6 +32,14 @@ export function openTaskControl(id: string) {
     node = node.parentElement
   }
   control.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  if (
+    control.matches(
+      '[id^="review-finding-"], [id^="review-repository-"], [id^="review-checkpoint-"]',
+    )
+  ) {
+    control.focus({ preventScroll: true })
+    return
+  }
   control
     .querySelector<HTMLElement>(
       'select:not([disabled]), button:not([disabled]), input:not([disabled]), textarea:not([disabled])',
@@ -71,7 +79,8 @@ export function SavedTriageRecoveryPanel({
         `/tasks/${taskId}/coordination/requests/${requestId}/saved-effects`,
       ),
     enabled: request?.kind === 'review_findings' || request?.kind === 'human_decision_resume',
-    refetchInterval: 5_000,
+    staleTime: 15_000,
+    refetchInterval: 30_000,
   })
   const intent = useRef<RetrySavedTriageRequest | null>(null)
   const [error, setError] = useState<string | null>(null)

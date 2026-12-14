@@ -6298,7 +6298,10 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
             "SELECT DISTINCT work_unit_id FROM work_unit_integration WHERE task_id=? AND outcome='success'",
         ).bind(task_id).fetch_all(self.db.pool()).await?.into_iter().collect();
         for unit in units {
-            if unit.status != WorkUnitStatus::Completed || !unit.requires_integration || integrated.contains(&unit.id) {
+            if unit.status != WorkUnitStatus::Completed
+                || !unit.requires_integration
+                || integrated.contains(&unit.id)
+            {
                 continue;
             }
             let integrations = WorkUnitRepo::list_integrations(&*self.db, &unit.id).await?;
@@ -6405,8 +6408,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
                 .contains(&TaskRoleCapability::Orchestration)
             {
                 blockers.push(CoordinationBlocker {
-                work_unit_id: None,
-                repo_id: None,
+                    work_unit_id: None,
+                    repo_id: None,
                     code: "coordination.coordinator_capability_missing".to_owned(),
                     message: "the coordinator TaskRole no longer has orchestration capability"
                         .to_owned(),

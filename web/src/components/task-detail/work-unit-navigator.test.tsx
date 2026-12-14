@@ -48,6 +48,12 @@ beforeEach(() => {
   api.fetch.mockReset()
 })
 describe('WorkUnit navigation and declared dependencies', () => {
+  it('uses the Task dependency snapshot without per-unit requests', async () => {
+    show([unit('a', { dependencies: [] }), unit('b', { dependencies: [edge('a', 'b')] })])
+    const graph = await screen.findByRole('region', { name: 'WorkUnit dependency graph' })
+    expect(graph.querySelector('[data-work-unit-edge="a:b"]')).toBeTruthy()
+    expect(api.fetch).not.toHaveBeenCalled()
+  })
   it('draws a diamond with completed prerequisites, keeps declared direction, and selects existing work without writes', async () => {
     const edges = [edge('a', 'b'), edge('a', 'c'), edge('b', 'd'), edge('c', 'd')]
     api.fetch.mockImplementation((path: string) =>

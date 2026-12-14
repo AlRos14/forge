@@ -1462,16 +1462,12 @@ impl ReviewScheduler {
         // Re-read after inserting the queued checkpoint: its coverage trigger
         // has advanced the revision used by activation's CAS.
         let rows_after_queue = self.db.load_review_coverage_rows(task_id, repo_id).await?;
+        // Queued rows deliberately have no base. Freeze the same range used
+        // for contributor checks and attempt numbering, even at the frontier.
         let mut base_commit = checkpoint
             .base_commit
             .clone()
-            .or_else(|| {
-                coverage
-                    .frontier_commit
-                    .as_deref()
-                    .or(coverage.base_commit.as_deref())
-                    .map(str::to_owned)
-            })
+            .or(base_commit)
             .ok_or_else(|| coordination(BASE_UNKNOWN, "the Task review base is unknown"))?;
         let recheck_base = if reason == ReviewCheckpointReason::Recheck {
             self.recheck_review_base(&checkpoint).await?
