@@ -384,12 +384,19 @@ export function TaskJourneyPanel({
           aria-label="Actions needed to continue"
           className="space-y-3 rounded-md border border-amber-400/60 bg-amber-50/60 p-4 dark:bg-amber-950/20"
         >
-          <h3 className="font-semibold">Needs intervention · {recoveryBlockers.length} items</h3>
+          <h3 className="font-semibold">
+            {recoveryBlockers.every((blocker) => blocker.code === 'integration.recovering')
+              ? 'Team recovery'
+              : 'Needs intervention'}{' '}
+            · {recoveryBlockers.length} items
+          </h3>
           <p className="text-sm">
             {activeExecutionCount === 0 && workUnitsState === 'loaded'
               ? 'No worker Execution is running. '
               : ''}
-            These blockers require action before the affected work can continue.
+            {recoveryBlockers.every((blocker) => blocker.code === 'integration.recovering')
+              ? 'The orchestrator is handling these integration conflicts. Follow the linked recovery work.'
+              : 'These blockers require action before the affected work can continue.'}
           </p>
           <ul className="space-y-3">
             {recoveryBlockers.map((blocker, index) => (
@@ -399,7 +406,9 @@ export function TaskJourneyPanel({
                   {blocker.target === 'team'
                     ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
                     : blocker.target === 'work'
-                      ? 'The result is complete. Its integration needs attention before delivery can continue.'
+                      ? blocker.code === 'integration.recovering'
+                        ? 'The orchestrator owns the recovery. A new isolated WorkUnit preserves the original result, resolves conflicts and returns through independent review.'
+                        : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
                       : 'Review the Task checkpoint limit and its consumed budget.'}
                 </p>
                 <Button
@@ -420,9 +429,11 @@ export function TaskJourneyPanel({
                     ? 'Review reviewer assignment'
                     : blocker.target === 'review'
                       ? 'Review checkpoint policy'
-                      : blocker.code === 'integration.conflict'
-                        ? 'Inspect integration conflict'
-                        : 'Inspect integration'}
+                      : blocker.code === 'integration.recovering'
+                        ? 'View recovery work'
+                        : blocker.code === 'integration.conflict'
+                          ? 'Inspect integration conflict'
+                          : 'Inspect integration'}
                 </Button>
                 <details className="mt-2 text-xs text-muted-foreground">
                   <summary className="cursor-pointer">Technical details</summary>

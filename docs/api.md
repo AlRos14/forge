@@ -1163,3 +1163,13 @@ The UI uses existing versioned Project PATCH/Task PUT review-policy routes and
 WorkUnit allocation/create/cancel/prepare/complete/integrate, Proposal/Decision
 and PR approval APIs retain their current authority. Grouping duplicate question
 cards in the UI is presentation only and does not propagate an answer.
+
+### Integration recovery notifications
+
+SSE `task.coordination_integration_recovery_changed` projects only `task_id`,
+`recovery_id`, `work_unit_id` and `state`; instructions and conflict content are
+not public event payloads. Task coordination blockers use `integration.recovering`
+while the orchestrator owns reconciliation, integration, or independent review.
+The linked WorkUnit is the recovery work when materialized, otherwise the original
+completed result. Terminal failed attempts remain immutable. Existing WorkUnit,
+coordination-plan, repository integration and review endpoints retain authority.

@@ -407,6 +407,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
             'proposal.withdrawn',
             'decision.recorded',
             'task.coordination_authorized',
+            'task.coordination_integration_recovery_changed',
             'task.coordination_revoked',
             'task.coordination_requested',
             'task.coordination_turn_started',

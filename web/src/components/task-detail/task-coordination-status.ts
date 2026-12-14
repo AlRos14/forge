@@ -469,14 +469,22 @@ export function coordinationRecoveryBlockers(
       ]
     }
     if (
-      ['integration.conflict', 'integration.failed', 'integration.rejected'].includes(blocker.code)
+      [
+        'integration.conflict',
+        'integration.failed',
+        'integration.rejected',
+        'integration.recovering',
+      ].includes(blocker.code)
     ) {
       return [
         {
           ...common,
-          summary: unit
-            ? `Integration needs attention: ${unit.title}`
-            : 'Completed work needs integration attention',
+          summary:
+            blocker.code === 'integration.recovering'
+              ? `Orchestrator recovery: ${unit?.title ?? 'completed work integration'}`
+              : unit
+                ? `Integration needs attention: ${unit.title}`
+                : 'Completed work needs integration attention',
           target: 'work' as const,
         },
       ]
@@ -613,6 +621,28 @@ export function deriveCoordinationNextAction(
     }
   }
 
+  const orchestratedRecovery = overview.blockers.filter(
+    (blocker) => blocker.code === 'integration.recovering',
+  )
+  const humanRecovery = overview.blockers.some((blocker) =>
+    [
+      'review.checkpoint.reviewer_unavailable',
+      'review.checkpoint.limit_reached',
+      'integration.conflict',
+      'integration.failed',
+      'integration.rejected',
+    ].includes(blocker.code),
+  )
+  if (orchestratedRecovery.length && !humanRecovery && overview.dispatch.state === 'running') {
+    return {
+      summary: 'The orchestrator is recovering integration conflicts.',
+      detail:
+        'The team reconciles the completed results in isolated work, then Forge integrates and independently reviews them. Follow the recovery WorkUnits below; no repeated finding decision is needed.',
+      owner: 'Forge',
+      kind: 'wait',
+      tone: 'wait',
+    }
+  }
   const typedRequest = deriveTypedCoordinationProjection(overview, request)
   const recordedContinuation =
     typedRequest &&

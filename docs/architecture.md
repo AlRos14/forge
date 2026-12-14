@@ -2,7 +2,7 @@
 
 This document describes the current workspace implementation on the 0.9.3 source baseline, including multirepo delivery (V181–V183), review ranges (V184–V187), compatible plan execution (V188), and authorized local integration and dependency review barriers (V189–V190), exact range-correction continuation and recovery (V191–V195), explicit unanswered review-question supersession (V196), widened range
 rework-round storage (V197), and same-repository range-correction integration
-barriers (V198), Project autonomy defaults (V199), explicit saved-triage effect recovery (V200), and immutable Human review-context pins (V201), answered range-question reconciliation (V202), and exact saved Human-continuation effect recovery (V203), and current-head range triage and proof-bound obsolete-question retirement (V204), and ordered Task Execution history reads (V205), and indexed live-wake terminal recovery (V206). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
+barriers (V198), Project autonomy defaults (V199), explicit saved-triage effect recovery (V200), and immutable Human review-context pins (V201), answered range-question reconciliation (V202), and exact saved Human-continuation effect recovery (V203), and current-head range triage and proof-bound obsolete-question retirement (V204), and ordered Task Execution history reads (V205), and indexed live-wake terminal recovery (V206), and orchestrated integration recovery (V207). The ordered migration contract and invariants are in [Architecture V2](migration/architecture-v2.md); domain details are in [concepts](concepts/).
 
 > The Orchestrator owns work boundaries. The harness owns cognition.
 
@@ -432,3 +432,22 @@ event cursor. Review checkpoint budget exhaustion is local to that repository;
 it never disables the global event consumer. Manual coordinator probes are
 immutable Human intents for one next wake attempt, retaining INV-016, INV-017,
 INV-019 and INV-038 and all normal provider-Start fences.
+
+## Orchestrated integration recovery
+
+V207 links a terminal integration conflict to one durable recovery plan under the
+current `prepare_and_execute` authorization. The normal coordinator turn budget,
+team/envelope checks and plan materialization remain authoritative. The coordinator
+selects an eligible Agent for exactly one isolated repository WorkUnit in the
+original role and repository scope; instructions pin every original source commit.
+A result that drops original ancestry is rejected before integration. A declared
+checkpoint independently reviews the exact integrated head before a reserved,
+authority-checked ordinary integration records the original result as integrated.
+The prior failure, original Execution and Human decisions stay immutable.
+Recoveries serialize per Task and resume after restart; conflicts inside recovery
+produce another bounded source-linked plan rather than repeating a terminal
+receipt. No default-branch merge, external action or review waiver is granted.
+Touched invariants: INV-016/017 (scope/isolation), INV-018/020 (independent review),
+INV-019/022 (orchestrated work boundaries), INV-029/030 (durable idempotent
+admission), and INV-038 (current authority at materialization/provider Start and
+settlement admission).

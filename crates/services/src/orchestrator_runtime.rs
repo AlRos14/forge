@@ -597,6 +597,7 @@ impl OrchestratorRuntime {
                 Arc::clone(&self.event_bus),
             )
             .with_work_unit_service(Arc::new(self.task_service.orchestrator_work_unit_service()));
+            Box::pin(coordination.process_integration_recoveries(100)).await?;
             Box::pin(coordination.process_pending_external_feedback_requests(100)).await?;
             Box::pin(coordination.process_pending_external_feedback_effects(100)).await?;
             Box::pin(coordination.process_external_feedback_decision_effects(100)).await?;
@@ -1170,6 +1171,11 @@ impl OrchestratorRuntime {
             | "work_unit.integration_succeeded"
             | "work_unit.integration_conflicted"
             | "work_unit.integration_failed" => {
+                if event.event_type == "work_unit.integration_conflicted"
+                    && coordination.as_ref().is_some_and(|c| c.mode == db::TaskCoordinationMode::PrepareAndExecute && c.revoked_at.is_none() && !c.team_stale)
+                {
+                    return Ok(None);
+                }
                 let (unit_id, unit_task) = if event.entity_type == "work_unit" {
                     let Some(unit) = WorkUnitRepo::get_by_id(&*self.db, &event.entity_id).await?
                     else {

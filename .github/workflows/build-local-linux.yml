@@ -146,6 +146,9 @@ jobs:
         run: cargo test --locked -p forge-client --test login_password
       - name: Exact correction and integration cycle
         run: cargo test --locked -p services --test review_range_correction_cycle
+      - name: Orchestrated integration recovery
+        run: cargo test --locked -p services --test task_coordination integration_recovery
+
 
   rust-checks:
     if: inputs.run_checks

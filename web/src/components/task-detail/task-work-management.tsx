@@ -599,12 +599,14 @@ export function TaskWorkManagement({
         'POST',
         body,
       )
-      const partial = result.repositories.some((repository) => repository.outcome !== 'success')
-      toast.success(
-        partial
-          ? `Repository integration is partial (${result.repositories.length} repository results). Retry with the same Execution to continue pending repositories.`
-          : 'WorkUnit integration completed for every selected repository',
+      const partial = result.repositories.some(
+        (repository) => !['success', 'unchanged'].includes(repository.outcome),
       )
+      if (partial)
+        toast.error(
+          'Integration has a recorded conflict or failure. It needs reconciliation; repeating the same attempt does not resolve it.',
+        )
+      else toast.success('WorkUnit integration completed for every selected repository')
       await onChanged()
     } catch (error) {
       toast.error(getApiErrorMessage(error, 'Could not integrate WorkUnit'))
@@ -1768,8 +1770,8 @@ function WorkUnitCard(props: WorkUnitCardProps) {
       {unit.requires_integration ? (
         <>
           {(() => {
-            const retryExecutionId = unit.integrations?.find((integration) =>
-              ['conflict', 'failed', 'rejected'].includes(integration.outcome),
+            const retryExecutionId = unit.integrations?.find(
+              (integration) => integration.outcome === 'running',
             )?.execution_id
             return retryExecutionId ? (
               <Button
@@ -1798,8 +1800,10 @@ function WorkUnitCard(props: WorkUnitCardProps) {
                 ))}
               </ul>
               <p className="text-muted-foreground">
-                Repository results remain visible after a partial conflict. Select the same
-                completed Execution again to retry pending repositories.
+                Terminal conflicts and failures remain historical evidence. In authorized automatic
+                mode, the orchestrator plans isolated reconciliation work; its result must retain
+                the original commits and pass independent review. Pending repository operations can
+                continue, but replaying a terminal attempt does not fix a conflict.
               </p>
             </section>
           ) : null}

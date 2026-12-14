@@ -388,3 +388,21 @@ the authorized integration/recovery path can establish the next action without a
 repository-wide permanent blockade. Across reports, a correct finding already
 owned by a pending correction is deferred through its exact triage row, preserving
 instructions and report provenance without a duplicate WorkUnit or rework round.
+
+## Recovering an integration conflict
+
+In an authorized running `prepare_and_execute` Task, Forge presents terminal
+integration conflicts to the coordinator as exact bounded recovery plans. A new
+isolated WorkUnit reconciles the recorded source commits with the current Task
+branch, preserving the original commits in its ancestry and later Task changes.
+The coordinator selects an eligible existing member; the Human does not repeat
+the original finding decisions. The integrated recovery must receive independent
+passing commit-range coverage before the original result receives a new successful
+integration record. The original conflict remains historical evidence.
+
+Recovery uses the existing coordinator budget and role/repository envelope. A
+pause, revocation, stale team, changed target or missing review prevents automatic
+settlement. Restart reuses durable requests and work; it neither duplicates a
+recovery nor merges a terminal attempt again. Work shows recovery progress and
+links to the new WorkUnit. A terminal conflict is not a successful or retryable
+repository operation; pending rows and unchanged successes are displayed distinctly.

@@ -8,6 +8,16 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- V207 routes authorized integration conflicts into bounded coordinator recovery
+  plans and isolated, explicitly allocated WorkUnits. Original commit ancestry and
+  independent passing review are required before a new integration receipt can
+  release the original result; failed receipts and Human decisions are preserved.
+- Task UI distinguishes team-owned integration recovery from Human intervention,
+  links to recovery work, and stops presenting terminal conflicts as successful
+  partial integrations or suggesting that replay resolves their code conflicts.
+- SSE adds `task.coordination_integration_recovery_changed` with bounded recovery
+  identifiers and state for live UI updates.
+
 - Coordinator terminal recovery starts with indexed live wakes (V206), retaining
   exact current-attempt, Task and terminal-event bindings instead of scanning
   historical Execution events on every recovery tick.

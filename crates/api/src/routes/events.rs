@@ -147,6 +147,7 @@ fn project_domain_event(event: &DomainEvent) -> Option<PublicEventEnvelope> {
                 "version",
             ],
         ),
+        "task.coordination_integration_recovery_changed" => project_fields(&source, &["task_id","recovery_id","work_unit_id","state"]),
         "task.repository_merge_batch_changed" => project_fields(
             &source,
             &[
@@ -665,6 +666,7 @@ fn public_domain_event_type(event_type: &str) -> Option<PublicEventType> {
         | "project.plan_dependencies_changed"
         | "project.plan_batch_authorized"
         | "project.plan_batch_updated" => PublicEventType::ProjectPlanChanged,
+        "task.coordination_integration_recovery_changed" => PublicEventType::TaskCoordinationIntegrationRecoveryChanged,
         "task.coordination_authorized" => PublicEventType::TaskCoordinationAuthorized,
         "task.coordination_revoked" => PublicEventType::TaskCoordinationRevoked,
         "task.coordination_requested" => PublicEventType::TaskCoordinationRequested,

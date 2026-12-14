@@ -18,6 +18,9 @@ pub enum PublicEventType {
     #[serde(rename = "work_unit.repository_integration_changed")]
     #[ts(rename = "work_unit.repository_integration_changed")]
     WorkUnitRepositoryIntegrationChanged,
+    #[serde(rename = "task.coordination_integration_recovery_changed")]
+    #[ts(rename = "task.coordination_integration_recovery_changed")]
+    TaskCoordinationIntegrationRecoveryChanged,
     #[serde(rename = "task.repository_merge_batch_changed")]
     #[ts(rename = "task.repository_merge_batch_changed")]
     TaskRepositoryMergeBatchChanged,
@@ -248,6 +251,7 @@ impl PublicEventType {
             Self::WorkUnitRepositoryIntegrationChanged => {
                 "work_unit.repository_integration_changed"
             }
+            Self::TaskCoordinationIntegrationRecoveryChanged => "task.coordination_integration_recovery_changed",
             Self::TaskRepositoryMergeBatchChanged => "task.repository_merge_batch_changed",
             Self::TaskRepositoryPrStatusChanged => "task.repository_pr_status_changed",
             Self::GateCreated => "gate.created",
