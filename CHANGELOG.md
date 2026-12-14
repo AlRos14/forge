@@ -8,6 +8,12 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Following up an exact WorkUnit after selecting a different profile for the
+  same Agent and harness now starts a fresh session with the retained original
+  instructions. Prior sessions and failed attempts remain unchanged; ordinary
+  same-profile follow-up and model-override continuity remain strict.
+
+
 - Invalid-review authorization now completes its exact coordinator action receipt
   in the same transaction. Recovery reconciles a previously retained receipt
   only from its existing exact authorization and typed action digest.

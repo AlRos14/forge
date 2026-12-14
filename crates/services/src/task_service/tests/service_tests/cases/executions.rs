@@ -8887,6 +8887,61 @@ async fn ordinary_repository_launch_workspace_readiness_race_rolls_back_lifecycl
 }
 
 #[tokio::test]
+async fn follow_up_after_selected_profile_change_starts_fresh_same_work_unit() {
+    let fixture = blocked_recovery_fixture_for_executor(false, "opencode").await;
+    let parent = ExecutionRepo::record_harness_session_result(
+        &*fixture.db, &fixture.parent.id, "original-profile-session", &now_rfc3339(),
+    ).await.unwrap();
+    let original_session = parent.harness_session_id.clone().unwrap();
+    let actor = parent.agent_id.as_deref().unwrap();
+    let before = admission_side_effect_snapshot(&fixture.db, &fixture.task.id, &fixture.work_unit.id).await;
+    let overridden = fixture.service.follow_up_execution(
+        &parent.id, "Use another model without selecting a profile".to_owned(), None,
+        Some(ExecutionOverrides { model_id: Some("opencode-go/deepseek-v4.1-flash".to_owned()), reasoning_effort: None, permission_policy: None }),
+        "profile-change-override-is-not-selection".to_owned(),
+    ).await;
+    assert!(overridden.is_err(), "a model override cannot discard an explicit native session");
+    assert_admission_side_effects_unchanged(&fixture.db, &fixture.task.id, &fixture.work_unit.id, &before).await;
+    let agent = AgentRepo::get_by_id(&*fixture.db, actor).await.unwrap().unwrap();
+    let profile = db::AgentProfileRepo::get_profile(&*fixture.db, &agent.profile_id).await.unwrap().unwrap();
+    let profile_id = new_uuid_v4();
+    let now = now_rfc3339();
+    db::AgentProfileRepo::create_and_select_profile(
+        &*fixture.db,
+        db::CreateAgentProfile {
+            id: profile_id.clone(), identity_id: agent.id.clone(),
+            backend_kind: profile.backend_kind, executor_type: profile.executor_type,
+            provider: profile.provider, model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+            reasoning_effort: Some("max".to_owned()), permission_policy: profile.permission_policy,
+            prompt_template: profile.prompt_template, capabilities_json: profile.capabilities_json,
+            tool_policy_json: profile.tool_policy_json, config_json: profile.config_json,
+            credential_ref: profile.credential_ref, daemon_id: profile.daemon_id,
+            created_at: now.clone(), updated_at: now.clone(),
+        },
+        db::SelectAgentProfile { identity_id: agent.id.clone(), profile_id: profile_id.clone(), expected_version: agent.version, updated_at: now },
+    ).await.unwrap();
+    let child = fixture.service.follow_up_execution(
+        &parent.id, "Continue the same work with the selected profile".to_owned(), None, None,
+        "selected-profile-fresh-follow-up".to_owned(),
+    ).await.unwrap();
+    assert_eq!(child.execution.parent_execution_id.as_deref(), Some(parent.id.as_str()));
+    assert_eq!(child.execution.actor_ref(), parent.actor_ref());
+    assert_eq!(child.execution.work_unit_id, parent.work_unit_id);
+    assert_eq!(child.execution.workspace_id, parent.workspace_id);
+    assert!(child.execution.harness_session_id.is_none(), "the prior profile's session must not be resumed");
+    assert!(child.execution.summary.as_deref().unwrap().contains("exact blocked parent"));
+    assert!(child.execution.summary.as_deref().unwrap().contains("Continue the same work"));
+    let snapshot: Value = serde_json::from_str(child.execution.executor_config_snapshot_json.as_deref().unwrap()).unwrap();
+    assert_eq!(snapshot["profile_id"].as_str(), Some(profile_id.as_str()));
+    assert_eq!(crate::task_service::execution::harness_invocation_for_execution(&fixture.db, &child.execution, None).await.unwrap(), api_types::HarnessInvocation::Start);
+    let original = ExecutionRepo::get_by_id(&*fixture.db, &parent.id).await.unwrap().unwrap();
+    assert_eq!(original.status, ExecutionStatus::Failed);
+    assert_eq!(original.harness_session_id.as_deref(), Some(original_session.as_str()));
+    assert_eq!(child.task.lifecycle_state, TaskLifecycleState::Active);
+    assert!(child.task.error_annotation.is_none() && child.task.blocked_json.is_none());
+}
+
+#[tokio::test]
 async fn follow_up_rejects_ended_harness_session_without_clearing_recovery_annotation() {
     let fixture = blocked_recovery_fixture_for_executor(false, "codex").await;
     let parent = ExecutionRepo::record_harness_session_result(

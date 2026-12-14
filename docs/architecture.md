@@ -46,7 +46,7 @@ Project policies win;
 existing Tasks are not retrofitted. Coverage and checkpoint scheduling remain
 deterministic services, separate from reviewer judgment and Actor authority.
 
-An Execution records one Actor, Role, and Task, with an explicit WorkUnit, Workspace, and HarnessSession when applicable. Execution purpose is retired; historical purpose values remain migration evidence only. Parent Execution records lineage; it does not grant authority or imply session reuse. Execution identity and configuration snapshots are historical.
+An Execution records one Actor, Role, and Task, with an explicit WorkUnit, Workspace, and HarnessSession when applicable. Execution purpose is retired; historical purpose values remain migration evidence only. Parent Execution records lineage; it does not grant authority or imply session reuse. A same-harness follow-up after an explicitly selected Agent profile change starts fresh, preserves the exact parent instructions and WorkUnit, and revalidates current Actor, membership, workspace, lease and provider-Start authority. An unchanged profile retains strict explicit-session continuity. Execution identity and configuration snapshots are historical.
 
 Tasks have no classification or Task-level repository access mode. An Agent
 that passes the current TaskRole, ownership, and WorkspaceLease checks receives

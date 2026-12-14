@@ -932,7 +932,7 @@ impl TaskService {
         // exact rendered source prompt, including formal review/result schema
         // and pinned inputs, rather than a generic retry instruction. Keep the
         // receipt digest above bound to the caller's original request.
-        let message = if continuation == FollowUpContinuation::ExecutorUnavailable {
+        let mut message = if continuation == FollowUpContinuation::ExecutorUnavailable {
             parent_execution
                 .prompt
                 .as_ref()
@@ -981,6 +981,26 @@ impl TaskService {
             parent_execution.actor_ref(),
             Some(db::ActorRef::Agent(ref parent_agent_id)) if parent_agent_id == &resolved_agent_id
         );
+        // A selected profile is a durable configuration choice, not authority
+        // to resume the old profile's native session. Keep its exact lineage
+        // and work scope, but start the same harness with fresh continuity.
+        let selected_profile_changed = continuation == FollowUpContinuation::Ordinary
+            && parent_actor_matches
+            && parent_execution.executor_config_snapshot_json.as_deref()
+                .and_then(|snapshot| serde_json::from_str::<Value>(snapshot).ok())
+                .is_some_and(|snapshot| {
+                    snapshot.get("executor_type").and_then(Value::as_str)
+                        == Some(agent.executor_type.as_str())
+                        && snapshot.get("profile_id").and_then(Value::as_str)
+                            .is_some_and(|profile| !profile.is_empty() && profile != agent.profile_id)
+                });
+        if selected_profile_changed {
+            if let Some(prompt) = parent_execution.prompt.as_deref().filter(|prompt| !prompt.trim().is_empty()) {
+                if !message.contains(prompt) {
+                    message = format!("{prompt}\n\nHuman follow-up after the selected Agent profile changed:\n{message}");
+                }
+            }
+        }
         let availability_continuation = if continuation == FollowUpContinuation::ExecutorUnavailable
         {
             if !parent_actor_matches {
@@ -1004,6 +1024,7 @@ impl TaskService {
         let reusable_session = match availability_continuation {
             Some(ExecutorUnavailableSessionContinuation::Resume(session)) => Some(*session),
             Some(ExecutorUnavailableSessionContinuation::Fresh) => None,
+            None if selected_profile_changed => None,
             None if parent_actor_matches => {
                 reusable_harness_session_for_agent(
                     &self.db,
@@ -1017,6 +1038,7 @@ impl TaskService {
         };
         if continuation == FollowUpContinuation::Ordinary
             && parent_actor_matches
+            && !selected_profile_changed
             && parent_execution.harness_session_id.is_some()
             && reusable_session.is_none()
         {
