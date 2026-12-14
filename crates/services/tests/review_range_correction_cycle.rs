@@ -1710,6 +1710,15 @@ async fn normal_integration_after_correction(
     fixture: &CycleFixture,
     before_sha: &str,
 ) -> (String, String) {
+    normal_integration_change(fixture, before_sha, "later.txt", "later normal integration\n").await
+}
+
+async fn normal_integration_change(
+    fixture: &CycleFixture,
+    before_sha: &str,
+    file: &str,
+    content: &str,
+) -> (String, String) {
     let now = now_rfc3339();
     let owner = ActorRef::Human(fixture.owner_id.clone());
     let task = TaskRepo::get_by_id(&*fixture.db, &fixture.task_id, false)
@@ -1877,12 +1886,7 @@ async fn normal_integration_after_correction(
     )
     .await
     .expect("normal Execution admits");
-    let later_head = commit_file(
-        &later_path,
-        "later.txt",
-        "later normal integration\n",
-        "normal integration after correction",
-    );
+    let later_head = commit_file(&later_path, file, content, "normal integration after correction");
     ExecutionRepo::record_repository_results(
         &*fixture.db,
         &execution_id,
@@ -3072,12 +3076,14 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
         .await
         .unwrap()
         .unwrap();
-    let later = commit_file(
-        Path::new(&target.worktree_path),
+    let (later, _) = normal_integration_change(
+        &f,
+        &f.boundary_head,
         "boundary.txt",
         "later Task change\n",
-        "later Task change",
-    );
+    )
+    .await;
+    git(Path::new(&target.worktree_path), &["merge", "--ff-only", &later]);
     let source = complete_correction_result(
         &f,
         task_service.clone(),
