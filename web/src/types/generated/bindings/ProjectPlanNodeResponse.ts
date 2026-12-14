@@ -10,6 +10,8 @@ export type ProjectPlanNodeResponse = {
   unsatisfied_task_ids: Array<string>
   parallel_level: number
   running_executions: number
+  planned_work_units: number
+  completed_planned_work_units: number
   estimate_min_minutes: number | null
   estimate_max_minutes: number | null
   phase: string | null

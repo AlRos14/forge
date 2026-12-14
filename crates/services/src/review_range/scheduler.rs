@@ -279,7 +279,9 @@ impl ReviewScheduler {
                                         Err(error)
                                             if matches!(
                                                 error_code(&error),
-                                                Some(NOTHING_TO_REVIEW | "coordination.turn_running")
+                                                Some(
+                                                    NOTHING_TO_REVIEW | "coordination.turn_running"
+                                                )
                                             ) => {}
                                         Err(error) => reconciliation_error = Some(error),
                                     }

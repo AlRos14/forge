@@ -106,6 +106,7 @@ fn work_unit_response(
                 .collect(),
         ),
         completed_execution_ids: None,
+        progress_kind: None,
         readiness: readiness_to_api(readiness),
         review_subject,
         review_range,
@@ -283,6 +284,14 @@ pub async fn list_work_units(
     .await?
     .into_iter()
     .collect();
+    let mut kinds: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT work_unit_id, progress_kind FROM work_unit_progress WHERE task_id=?",
+    )
+    .bind(&task_id)
+    .fetch_all(state.db.pool())
+    .await?
+    .into_iter()
+    .collect();
     let mut completed = HashMap::<(String, i64), Vec<String>>::new();
     for (unit, version, id) in sqlx::query_as::<_, (String, i64, String)>(
         "SELECT work_unit_id,work_unit_version,id FROM execution WHERE task_id=?
@@ -320,6 +329,7 @@ pub async fn list_work_units(
             .unwrap_or_default();
         let mut response = work_unit_response(unit, readiness, subject, review, repos, receipts);
         response.completed_execution_ids = Some(ids);
+        response.progress_kind = kinds.remove(&response.id);
         result.push(response);
     }
     Ok(Json(result))

@@ -3371,6 +3371,14 @@ async fn execute_plan_approves_and_materializes_the_exact_plan_without_a_planner
             .await
             .unwrap();
     assert_eq!(work_unit_count_after_replay, 1);
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT progress_kind FROM work_unit_progress WHERE task_id = ? ORDER BY work_unit_id",
+    )
+    .bind(&fixture.task_id)
+    .fetch_all(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(kinds, vec!["planned"]);
     let binding_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM task_coordination_plan_authorization_binding
          WHERE plan_artifact_id = ?",

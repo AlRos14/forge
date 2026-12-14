@@ -73,6 +73,8 @@ function planNode(
     unsatisfied_task_ids: [],
     parallel_level: 0,
     running_executions: 0,
+    planned_work_units: 0,
+    completed_planned_work_units: 0,
     estimate_min_minutes: 10,
     estimate_max_minutes: 20,
     phase: 'build',

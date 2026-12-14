@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Project and Task progress now distinguish planned work across all plans from
+  corrections, independent reviews and integration recovery. V213 indexes
+  activity and review dependencies and retains the original checkpoint ordering.
+
 - A review reserved during a coordinator turn can resume under its original
   checkpoint after workspace authority is released. Task navigation groups
   event refreshes and renews expiring browser credentials before parallel reads.
