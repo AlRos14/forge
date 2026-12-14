@@ -9006,7 +9006,10 @@ async fn follow_up_after_selected_profile_change_starts_fresh_same_work_unit() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(fresh_session.profile_id.as_deref(), Some(profile_id.as_str()));
+    assert_eq!(
+        fresh_session.profile_id.as_deref(),
+        Some(profile_id.as_str())
+    );
     assert!(fresh_session.external_session_id.is_none());
     assert!(child
         .execution
