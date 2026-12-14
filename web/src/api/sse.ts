@@ -1,12 +1,12 @@
 import { useEffect } from 'react'
 import { matchQuery, type InvalidateQueryFilters, type QueryClient } from '@tanstack/react-query'
 
-type InvalidationTarget = Pick<QueryClient, 'invalidateQueries'>
 import { qk } from '@/api/query-keys'
 import { apiFetch } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import type { EventTicketResponse, ForgeEvent, PublicEventType } from '@/types/generated'
 
+type InvalidationTarget = Pick<QueryClient, 'invalidateQueries'>
 type SsePayload = ForgeEvent
 
 type BrowserEvents = { dispatch: (name: string, detail: SsePayload) => void }
@@ -169,6 +169,15 @@ export function routeSsePayload(
       void queryClient.invalidateQueries({ queryKey: qk.reviewPolicy(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.reviewCoverage(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.reviewCheckpoints(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
+      if (
+        eventType === 'review.range_reported' ||
+        eventType === 'review.findings_triaged' ||
+        eventType === 'review.finding_resolved'
+      ) {
+        void queryClient.invalidateQueries({ queryKey: qk.reviewFindings(taskId) })
+      }
       void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })

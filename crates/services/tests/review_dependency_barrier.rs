@@ -2599,6 +2599,15 @@ async fn stale_unstarted_boundary_is_reserved_once_at_the_current_head() {
 
 #[tokio::test]
 async fn stale_policy_pass_refreshes_once_without_releasing_consumers() {
+    check_policy_refresh(false).await;
+}
+
+#[tokio::test]
+async fn resume_policy_refresh_after_interrupted_activation() {
+    check_policy_refresh(true).await;
+}
+
+async fn check_policy_refresh(interrupted: bool) {
     let repository = tempfile::tempdir().expect("repository tempdir");
     let (base, boundary_head) = initialize_git_repository(repository.path());
     let fixture = fixture_with(
@@ -2640,6 +2649,36 @@ async fn stale_policy_pass_refreshes_once_without_releasing_consumers() {
     .expect("policy revision advances");
     let (state, _) = preflight_state(&fixture, &fixture.dependent_id).await;
     assert_eq!(state, "awaiting_review_checkpoint");
+    if interrupted {
+        let reserved = ReviewCheckpointRepo::upsert_queued_review_checkpoint(
+            &*fixture.db,
+            UpsertQueuedReviewCheckpoint {
+                checkpoint: ReviewCheckpoint {
+                    id: new_uuid_v4(),
+                    task_id: fixture.task_id.clone(),
+                    repo_id: fixture.repo_id.clone(),
+                    state: ReviewCheckpointState::Queued,
+                    reasons: vec![ReviewCheckpointReason::AfterWorkUnit],
+                    attempt: 2,
+                    base_commit: None,
+                    head_commit: boundary_head.clone(),
+                    range_id: None,
+                    policy_revision: fixture.policy_revision + 1,
+                    blocked_code: None,
+                    blocked_detail_json: None,
+                    version: 1,
+                    created_at: now_rfc3339(),
+                    updated_at: now_rfc3339(),
+                },
+                request: None,
+                supersede: Vec::new(),
+                events: Vec::new(),
+            },
+        )
+        .await
+        .expect("queued review checkpoint inserts");
+        assert_eq!(reserved.state, ReviewCheckpointState::Queued);
+    }
     let scheduler = ReviewScheduler::new(
         Arc::clone(&fixture.db),
         std::env::temp_dir().join("forge-review-barrier"),

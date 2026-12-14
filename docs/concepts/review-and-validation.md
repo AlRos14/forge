@@ -304,6 +304,8 @@ When a policy revision invalidates a pass at the coverage frontier and an
 open consumer still depends on it, the scheduler requests a new review from
 the pinned base to the latest integrated head. It preserves the old verdict,
 charges the ordinary repository budget and uses normal reviewer admission.
+When an active coordinator turn prevents activation, the next reconciliation
+reuses the exact queued reservation for that policy, reason and integrated head.
 The overview distinguishes historical coverage from consumers waiting for
 a current pass. Only live Executions count as running work.
 

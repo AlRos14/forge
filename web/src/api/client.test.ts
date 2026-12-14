@@ -115,6 +115,17 @@ describe('API authentication recovery', () => {
     vi.restoreAllMocks()
     useAuthStore.getState().clearAuth()
   })
+  it('rotates a known expiring token once before parallel Task requests', async () => {
+    useAuthStore.getState().setAuth({ ...credentials('expired'), expires_in: 1 }, user)
+    const fetch = vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/auth/refresh'))
+        return new Response(JSON.stringify(credentials('current')))
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer current')
+      return new Response('{"ok":true}')
+    })
+    await Promise.all(Array.from({ length: 40 }, (_, i) => apiFetch(`/tasks/${i}`)))
+    expect(fetch).toHaveBeenCalledTimes(41)
+  })
   it('reuses the current token when an older concurrent request returns a late 401', async () => {
     login()
     const late = deferred<Response>()

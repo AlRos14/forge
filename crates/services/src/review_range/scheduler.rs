@@ -239,7 +239,17 @@ impl ReviewScheduler {
                                     latest_head,
                                 )
                                 .await?
-                                .map(|(reason, head)| (reason, head, None))
+                                .map(|(reason, head)| {
+                                    // A coordinator turn can race activation after
+                                    // reservation. Re-admit that exact charged row.
+                                    let queued = rows.checkpoints.iter().find(|c| {
+                                        c.state == ReviewCheckpointState::Queued
+                                            && c.policy_revision == policy.revision
+                                            && c.head_commit == head
+                                            && c.reasons.contains(&reason)
+                                    });
+                                    (reason, head, queued.cloned())
+                                })
                             };
                             if let Some((reason, head, existing_checkpoint)) = trigger {
                                 if self.checkpoint_count(task_id, &repository.repo_id).await?
@@ -267,7 +277,10 @@ impl ReviewScheduler {
                                         Ok(Some(_)) => count += 1,
                                         Ok(None) => {}
                                         Err(error)
-                                            if error_code(&error) == Some(NOTHING_TO_REVIEW) => {}
+                                            if matches!(
+                                                error_code(&error),
+                                                Some(NOTHING_TO_REVIEW | "coordination.turn_running")
+                                            ) => {}
                                         Err(error) => reconciliation_error = Some(error),
                                     }
                                 }
@@ -872,7 +885,9 @@ impl ReviewScheduler {
                 && c.policy_revision == revision
                 && !matches!(
                     c.state,
-                    ReviewCheckpointState::Blocked | ReviewCheckpointState::Superseded
+                    ReviewCheckpointState::Blocked
+                        | ReviewCheckpointState::Superseded
+                        | ReviewCheckpointState::Queued
                 )
         }) || !rows.checkpoints.iter().any(|c| {
             c.head_commit == head

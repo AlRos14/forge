@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- A review reserved during a coordinator turn can resume under its original
+  checkpoint after workspace authority is released. Task navigation groups
+  event refreshes and renews expiring browser credentials before parallel reads.
+
 - A plan prerequisite with a historical pass now gets an independent review
   under the current policy. Range triage accepts up to 256 KiB of input and
   recovers unstarted requests stranded by the previous 64 KiB input limit.

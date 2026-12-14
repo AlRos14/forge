@@ -76,17 +76,34 @@ async function apiResponse(path: string, init?: ApiFetchInit): Promise<Response>
 
   const original = useAuthStore.getState()
   const sessionEpoch = original.sessionEpoch
-  const sentToken = original.accessToken
+  let sentToken = original.accessToken
   const explicitAuthorization = new Headers(headers).has('authorization')
   const requireSameSession = () => {
     if (useAuthStore.getState().sessionEpoch !== sessionEpoch) {
       throw new ApiError('Authentication session changed', 401)
     }
   }
+  // Fan-out on a Task page must share the refresh before sending a known
+  // expired credential. Older sessions without timing still use 401 recovery.
+  const expiring =
+    !explicitAuthorization &&
+    original.accessToken &&
+    original.refreshToken &&
+    original.accessExpiresAt != null &&
+    original.accessExpiresAt <= Date.now() + 10_000 &&
+    !path.startsWith('/auth/')
+  if (expiring) {
+    sentToken = await refreshAccess()
+    requireSameSession()
+  }
   let response = await fetch(url, { ...fetchInit, headers: makeHeaders() })
   requireSameSession()
 
   if (response.status === 401 && !explicitAuthorization) {
+    if (expiring && useAuthStore.getState().accessToken === sentToken) {
+      useAuthStore.getState().clearAuth()
+      throw new ApiError('Unauthorized', 401)
+    }
     let newToken: string
     try {
       // A slow 401 may belong to a token another request already replaced.

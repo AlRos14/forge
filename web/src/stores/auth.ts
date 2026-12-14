@@ -5,6 +5,7 @@ import type { AuthResponse, UserResponse } from '@/types/generated'
 type AuthState = {
   sessionEpoch: number
   accessToken: string | null
+  accessExpiresAt: number | null
   refreshToken: string | null
   user: UserResponse | null
   setAuth: (auth: AuthResponse, user: UserResponse) => void
@@ -18,18 +19,21 @@ export const useAuthStore = create<AuthState>()(
     (set) => ({
       sessionEpoch: 0,
       accessToken: null,
+      accessExpiresAt: null,
       refreshToken: null,
       user: null,
       setAuth: (auth, user) =>
         set((state) => ({
           sessionEpoch: state.sessionEpoch + 1,
           accessToken: auth.access_token,
+          accessExpiresAt: Date.now() + auth.expires_in * 1000,
           refreshToken: auth.refresh_token,
           user,
         })),
       updateTokens: (auth) =>
         set({
           accessToken: auth.access_token,
+          accessExpiresAt: Date.now() + auth.expires_in * 1000,
           refreshToken: auth.refresh_token,
         }),
       updateUser: (user) => set({ user }),
@@ -37,6 +41,7 @@ export const useAuthStore = create<AuthState>()(
         set((state) => ({
           sessionEpoch: state.sessionEpoch + 1,
           accessToken: null,
+          accessExpiresAt: null,
           refreshToken: null,
           user: null,
         })),
@@ -46,6 +51,7 @@ export const useAuthStore = create<AuthState>()(
       storage: createJSONStorage(() => window.localStorage),
       partialize: (state) => ({
         accessToken: state.accessToken,
+        accessExpiresAt: state.accessExpiresAt,
         refreshToken: state.refreshToken,
         user: state.user,
       }),
