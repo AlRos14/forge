@@ -596,6 +596,7 @@ impl OrchestratorRuntime {
                 Arc::clone(&self.db),
                 Arc::clone(&self.event_bus),
             )
+            .with_workspace_root(self.task_service.workspace_root().to_path_buf())
             .with_work_unit_service(Arc::new(self.task_service.orchestrator_work_unit_service()));
             Box::pin(coordination.process_integration_recoveries(100)).await?;
             Box::pin(coordination.process_pending_external_feedback_requests(100)).await?;

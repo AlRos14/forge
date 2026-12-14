@@ -27,7 +27,7 @@ async fn recovery_fixture(suffix:&str)->RecoveryFixture {
     .expect("repo");
     let current=db::TaskRepositorySetRepo::get_current(&*fixture.db,&fixture.task_id).await.unwrap().unwrap();
     let task=TaskRepo::get_by_id(&*fixture.db,&fixture.task_id,false).await.unwrap().unwrap();
-    let repositories=vec![db::TaskRepositoryWrite{repo_id:repo_id.clone(),role:db::TaskRepositoryRole::Primary,position:0}];
+    let repositories=vec![db::TaskRepositoryWrite{repo_id:repo_id.clone(),role:db::TaskRepositoryRole::Primary}];
     let mut tx=fixture.db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
     let task=TaskRepo::replace_repositories_in_tx(&*fixture.db,&mut tx,&fixture.task_id,task.version,&repositories,&now).await.unwrap();
     db::TaskRepositorySetRepo::create_revision_in_tx(&*fixture.db,&mut tx,db::CreateTaskRepositorySetRevision{
@@ -243,5 +243,6 @@ async fn integration_recovery_settlement_requires_reviewed_target_and_current_au
     let id:String=sqlx::query_scalar("SELECT id FROM work_unit_integration_recovery WHERE task_id=?").bind(&f.fixture.task_id).fetch_one(f.fixture.db.pool()).await.unwrap();
     let result=sqlx::query("INSERT INTO work_unit_integration(id,task_id,work_unit_id,execution_id,source_workspace_id,source_branch,source_sha,target_workspace_id,target_branch,target_before_sha,operation_idempotency_key,outcome,version,started_at,created_at,updated_at) VALUES(?,?,?,?,?,'source','result-sha',?,'target','unreviewed',?,'running',1,?,?,?)")
         .bind(new_uuid_v4()).bind(&f.fixture.task_id).bind(&f.unit_id).bind(&f.execution_id).bind(&f.source_workspace_id).bind(&f.target_workspace_id).bind(format!("integration-recovery-settle:{id}")).bind(now_rfc3339()).bind(now_rfc3339()).bind(now_rfc3339()).execute(f.fixture.db.pool()).await;
-    assert!(result.is_err(),"no current review/target proof can be fabricated by replaying the old result");
+    let error=result.expect_err("no review/target proof may be fabricated");
+    assert!(error.to_string().contains("integration recovery settlement authority"),"{error}");
 }

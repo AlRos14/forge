@@ -1085,7 +1085,7 @@ impl TaskCoordinationService {
         }
     }
 
-    pub(crate) fn with_workspace_root(mut self, workspace_root: PathBuf) -> Self {
+    pub fn with_workspace_root(mut self, workspace_root: PathBuf) -> Self {
         self.workspace_root = workspace_root;
         self
     }

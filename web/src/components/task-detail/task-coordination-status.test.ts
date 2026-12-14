@@ -1151,6 +1151,8 @@ it('keeps orchestrated integration recovery with Forge instead of asking the Hum
       },
     ],
   })
+  current.dispatch.state = 'running'
+  current.mode = 'prepare_and_execute'
   const next = deriveCoordinationNextAction(current, request({ state: 'materialized' }), null)
   expect(next.owner).toBe('Forge')
   expect(next.kind).toBe('wait')

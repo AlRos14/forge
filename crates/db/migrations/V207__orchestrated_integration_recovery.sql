@@ -4,7 +4,7 @@ CREATE TABLE work_unit_integration_recovery (
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
     integration_id TEXT NOT NULL UNIQUE REFERENCES work_unit_integration(id) ON DELETE RESTRICT,
-    source_work_unit_id TEXT NOT NULL REFERENCES work_unit(id) ON DELETE RESTRICT,
+    source_work_unit_id TEXT NOT NULL UNIQUE REFERENCES work_unit(id) ON DELETE RESTRICT,
     source_execution_id TEXT NOT NULL REFERENCES execution(id) ON DELETE RESTRICT,
     source_work_unit_version INTEGER NOT NULL,
     sources_json TEXT NOT NULL CHECK (json_valid(sources_json)),
@@ -49,6 +49,8 @@ WHEN NEW.idempotency_key LIKE 'integration-recovery-plan:%'
  JOIN task_lifecycle l ON l.task_id=r.task_id
  JOIN work_unit_integration i ON i.id=r.integration_id
  JOIN work_unit u ON u.id=r.source_work_unit_id
+ JOIN execution e ON e.id=r.source_execution_id AND e.task_id=r.task_id
+   AND e.work_unit_id=u.id AND e.work_unit_version=u.version-1 AND e.status='completed'
  WHERE NEW.idempotency_key='integration-recovery-plan:'||r.id
  AND NEW.task_id=r.task_id AND NEW.authorization_version=r.authorization_version
  AND NEW.kind='work_unit_plan' AND NEW.brief_json=r.brief_json
@@ -77,7 +79,11 @@ WHEN NEW.operation_idempotency_key LIKE 'integration-recovery-settle:%'
  JOIN task_lifecycle l ON l.task_id=r.task_id
  JOIN work_unit u ON u.id=r.source_work_unit_id
  JOIN work_unit recovered ON recovered.id=r.recovery_work_unit_id
- WHERE NEW.operation_idempotency_key='integration-recovery-settle:'||r.id
+ JOIN task_coordination_request request ON request.id=r.request_id AND request.task_id=r.task_id
+ JOIN task_coordination_materialization m ON m.plan_artifact_id=request.plan_artifact_id
+   AND m.task_id=r.task_id AND m.authorization_version=r.authorization_version
+ WHERE recovered.id IN (SELECT value FROM json_each(m.work_unit_ids_json))
+ AND NEW.operation_idempotency_key='integration-recovery-settle:'||r.id
  AND NEW.task_id=r.task_id AND NEW.work_unit_id=r.source_work_unit_id
  AND NEW.execution_id=r.source_execution_id AND u.version=r.source_work_unit_version
  AND u.status='completed' AND recovered.status='completed' AND r.state='finalizing'

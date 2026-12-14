@@ -34,9 +34,6 @@ impl TaskCoordinationService {
             .bind(limit.clamp(1,100)).fetch_all(self.db.pool()).await?;
         for task_id in tasks {
             if let Err(error) = Box::pin(self.advance_integration_recovery(&task_id)).await {
-                let pending:Option<String>=sqlx::query_scalar("SELECT id FROM work_unit_integration_recovery WHERE task_id=? AND state!='resolved' ORDER BY created_at DESC,id DESC LIMIT 1")
-                    .bind(&task_id).fetch_optional(self.db.pool()).await?;
-                if let Some(id)=pending { self.recovery_progress(&id,"blocked",&error.to_string().chars().take(4000).collect::<String>()).await?; }
                 tracing::warn!(%task_id,%error,"integration recovery remains durable for its next authorized tick");
             }
         }
@@ -45,31 +42,33 @@ impl TaskCoordinationService {
 
     async fn advance_integration_recovery(&self, task_id: &str) -> Result<()> {
         let coordination = self.require_coordination(task_id).await?;
-        // Reuse a pending source, including a request whose provider was paused.
-        let row = sqlx::query("SELECT id FROM work_unit_integration_recovery r WHERE task_id=? AND state!='resolved'
+        // Queue all exact conflicts durably, but advance only one plan/work
+        // chain. The UI can show the remaining conflicts as team-owned waits.
+        let candidates=sqlx::query("SELECT i.id,i.work_unit_id,i.execution_id,u.version,u.title,u.role FROM work_unit_integration i JOIN work_unit u ON u.id=i.work_unit_id
+            WHERE i.task_id=? AND i.outcome='conflict' AND u.status='completed'
+            AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=u.id AND s.outcome='success')
+            AND NOT EXISTS(SELECT 1 FROM work_unit_integration_recovery r WHERE r.source_work_unit_id=u.id)
+            ORDER BY i.created_at,i.id LIMIT 64")
+            .bind(task_id).fetch_all(self.db.pool()).await?;
+        for candidate in candidates {
+            let known:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration_recovery WHERE source_work_unit_id=?)")
+                .bind(candidate.try_get::<String,_>("work_unit_id")?).fetch_one(self.db.pool()).await?;
+            if !known {self.queue_integration_recovery(task_id,&coordination,&candidate).await?;}
+        }
+        let id:Option<String>=sqlx::query_scalar("SELECT r.id FROM work_unit_integration_recovery r WHERE r.task_id=? AND r.state!='resolved'
             AND NOT EXISTS(SELECT 1 FROM work_unit_integration i WHERE i.work_unit_id=r.recovery_work_unit_id AND i.outcome='conflict'
                 AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=i.work_unit_id AND s.outcome='success'))
-            ORDER BY created_at DESC,id DESC LIMIT 1")
+            ORDER BY EXISTS(SELECT 1 FROM work_unit_integration_recovery parent WHERE parent.recovery_work_unit_id=r.source_work_unit_id) DESC,r.created_at,r.id LIMIT 1")
             .bind(task_id).fetch_optional(self.db.pool()).await?;
-        let recovery_id: String = if let Some(row) = row {
-            row.try_get("id")?
-        } else {
-            // Do not replace an in-flight human/quality plan or start a parallel
-            // plan while another recovery already owns this Task.
-            let busy: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_coordination_request WHERE task_id=? AND state IN ('requested','running'))")
-                .bind(task_id).fetch_one(self.db.pool()).await?;
-            if busy {
-                return Ok(());
-            }
-            let candidate=sqlx::query("SELECT i.id,i.work_unit_id,i.execution_id,u.version,u.title,u.role FROM work_unit_integration i JOIN work_unit u ON u.id=i.work_unit_id
-                WHERE i.task_id=? AND i.outcome='conflict' AND u.status='completed'
-                AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=u.id AND s.outcome='success')
-                AND NOT EXISTS(SELECT 1 FROM work_unit_integration_recovery r WHERE r.integration_id=i.id)
-                ORDER BY EXISTS(SELECT 1 FROM work_unit_integration_recovery parent WHERE parent.recovery_work_unit_id=u.id) DESC,i.created_at,i.id LIMIT 1")
-                .bind(task_id).fetch_optional(self.db.pool()).await?;
-            let Some(candidate) = candidate else {
-                return Ok(());
-            };
+        let Some(id)=id else{return Ok(());};
+        let result=Box::pin(self.advance_recovery_row(&id,&coordination)).await;
+        if let Err(error)=result.as_ref() {
+            self.recovery_progress(&id,"blocked",&error.to_string().chars().take(4000).collect::<String>()).await?;
+        }
+        result
+    }
+
+    async fn queue_integration_recovery(&self,task_id:&str,coordination:&TaskCoordination,candidate:&sqlx::sqlite::SqliteRow)->Result<String>{
             let integration_id: String = candidate.try_get("id")?;
             let unit_id: String = candidate.try_get("work_unit_id")?;
             let execution_id: String = candidate.try_get("execution_id")?;
@@ -101,17 +100,15 @@ impl TaskCoordinationService {
             };
             let id = new_uuid_v4();
             let now = now_rfc3339();
-            sqlx::query("INSERT INTO work_unit_integration_recovery(id,task_id,integration_id,source_work_unit_id,source_execution_id,source_work_unit_version,sources_json,authorization_version,team_digest,envelope_digest,brief_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?) ON CONFLICT(integration_id) DO NOTHING")
-                .bind(&id).bind(task_id).bind(&integration_id).bind(unit_id).bind(execution_id).bind(candidate.try_get::<i64,_>("version")?).bind(sources_json)
+            sqlx::query("INSERT INTO work_unit_integration_recovery(id,task_id,integration_id,source_work_unit_id,source_execution_id,source_work_unit_version,sources_json,authorization_version,team_digest,envelope_digest,brief_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?) ON CONFLICT DO NOTHING")
+                .bind(&id).bind(task_id).bind(&integration_id).bind(&unit_id).bind(execution_id).bind(candidate.try_get::<i64,_>("version")?).bind(sources_json)
                 .bind(coordination.authorization_version).bind(&coordination.team_digest).bind(&coordination.envelope_digest).bind(canonical_json(&brief)?).bind(&now).bind(&now).execute(self.db.pool()).await?;
-            sqlx::query_scalar(
-                "SELECT id FROM work_unit_integration_recovery WHERE integration_id=?",
+            Ok(sqlx::query_scalar(
+                "SELECT id FROM work_unit_integration_recovery WHERE source_work_unit_id=?",
             )
-            .bind(integration_id)
+            .bind(unit_id)
             .fetch_one(self.db.pool())
-            .await?
-        };
-        self.advance_recovery_row(&recovery_id, &coordination).await
+            .await?)
     }
 
     async fn recovery_progress(&self, id: &str, state: &str, detail: &str) -> Result<()> {
@@ -154,6 +151,9 @@ impl TaskCoordinationService {
                 .await?
                 .ok_or_else(|| invalid_plan("recovery request missing"))?
         } else {
+            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_coordination_request WHERE task_id=? AND state IN ('requested','running') AND idempotency_key!=?)")
+                .bind(&task_id).bind(format!("integration-recovery-plan:{id}")).fetch_one(self.db.pool()).await?;
+            if busy{return Ok(());}
             let brief = serde_json::from_str(&row.try_get::<String, _>("brief_json")?)
                 .map_err(|_| invalid_plan("invalid recovery brief"))?;
             let key = format!("integration-recovery-plan:{id}");
