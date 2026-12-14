@@ -5602,7 +5602,8 @@ async fn blocked_recovery_fixture_for_executor(
                 &*db,
                 db::UpdateDaemonReport {
                     id: daemon_id,
-                    detected_clis_json: r#"[{"kind":"opencode","availability":"authenticated"}]"#.to_owned(),
+                    detected_clis_json: r#"[{"kind":"opencode","availability":"authenticated"}]"#
+                        .to_owned(),
                     labels_json: None,
                     status: db::DaemonStatus::Online,
                     last_report_at: now.clone(),
