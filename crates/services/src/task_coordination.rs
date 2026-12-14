@@ -1259,7 +1259,9 @@ impl TaskCoordinationService {
                     actor_ref: None,
                 });
             }
-            if lifecycle.state == TaskLifecycleState::Blocked && lifecycle.reason_kind.as_deref() == Some("retry_budget_exhausted") {
+            if lifecycle.state == TaskLifecycleState::Blocked
+                && lifecycle.reason_kind.as_deref() == Some("retry_budget_exhausted")
+            {
                 blockers.push(CoordinationBlocker {
                     code: "coordination.failure_retry_exhausted".to_owned(),
                     message: "The Task failure-retry budget is exhausted. Existing running work can still record its result; new starts require an exact Human-approved retry recovery. Open failure retry budgets and the pending exhaustion controls.".to_owned(),
@@ -1270,9 +1272,9 @@ impl TaskCoordinationService {
                 WHERE task_id=? AND state IN ('queued','authorized')")
                 .bind(&task.id).fetch_all(self.db.pool()).await?;
             for repair in repairs {
-                let work_unit_id:String=repair.try_get("work_unit_id")?;
-                let state:String=repair.try_get("state")?;
-                let source_id:String=repair.try_get("source_execution_id")?;
+                let work_unit_id: String = repair.try_get("work_unit_id")?;
+                let state: String = repair.try_get("state")?;
+                let source_id: String = repair.try_get("source_execution_id")?;
                 blockers.push(CoordinationBlocker {code:format!("review.report_repair.{state}"),
                     message:format!("WorkUnit {work_unit_id} has invalid report recovery {state} for source Execution {source_id}. The orchestrator authorizes the exact reviewer to regenerate its report. The original range and failure are retained."),task_role_id:None,actor_ref:None});
             }

@@ -1045,10 +1045,18 @@ pub async fn retry_coordinator_availability(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-
 pub async fn get_failure_retry_status(
-    State(state): State<AppState>, Path(task_id): Path<String>, user: AuthenticatedUser,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+    user: AuthenticatedUser,
 ) -> ApiResult<Json<api_types::TaskFailureRetryStatus>> {
-    tasks::require_task_visible(&state,&task_id,&user).await?;
-    Ok(Json(services::task_failure_retry::TaskFailureRetryService::new(state.db.clone(),state.event_bus.clone()).status(&task_id).await?))
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(
+        services::task_failure_retry::TaskFailureRetryService::new(
+            state.db.clone(),
+            state.event_bus.clone(),
+        )
+        .status(&task_id)
+        .await?,
+    ))
 }

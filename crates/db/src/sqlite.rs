@@ -391,6 +391,7 @@ pub(super) fn work_unit_execution_admission_error(error: &sqlx::Error) -> Option
         "FORGE_WU_ADMISSION_TASK_AT_CAPACITY" => Some(DbError::TaskAtCapacity),
         "FORGE_WU_ADMISSION_TASK_PAUSED" => Some(DbError::TaskDispatchPaused),
         "FORGE_WU_ADMISSION_RECOVERY_PENDING" => Some(DbError::WorkUnitRecoveryPending),
+        "FORGE_REVIEW_REPORT_REPAIR_NOT_AUTHORIZED" => Some(DbError::WorkUnitRecoveryPending),
         "FORGE_WU_ADMISSION_AGENT_MISSING" | "FORGE_WU_ADMISSION_WORK_UNIT_MISSING" => {
             Some(DbError::NotFound)
         }

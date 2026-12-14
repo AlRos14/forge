@@ -726,7 +726,6 @@ pub struct RetryCoordinatorAvailabilityRequest {
     pub idempotency_key: String,
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct TaskFailureRetryBudget {

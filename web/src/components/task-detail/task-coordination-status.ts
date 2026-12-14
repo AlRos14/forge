@@ -443,6 +443,10 @@ export function isIntegrationRecoveryCode(code: string): boolean {
   return code.startsWith('integration.recovery.')
 }
 
+export function isTeamRecoveryCode(code: string): boolean {
+  return isIntegrationRecoveryCode(code) || code.startsWith('review.report_repair.')
+}
+
 const recoveryPhaseLabels: Record<string, string> = {
   queued: 'Recovery queued',
   planning: 'Recovery planning',

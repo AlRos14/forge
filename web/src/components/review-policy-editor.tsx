@@ -23,7 +23,7 @@ const defaultPolicy: ReviewPolicyDocument = {
   require_human: false,
   size_threshold: { changed_lines: 800, changed_files: 25 },
   coordinator_may_request: true,
-  max_checkpoints_per_repo: 12,
+  max_checkpoints_per_repo: 64,
 }
 
 export function ReviewPolicyEditor({

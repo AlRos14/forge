@@ -410,20 +410,14 @@ impl TaskService {
         Ok(())
     }
 
-    pub(super) async fn verify_active_workspace_lease(
+    pub(super) async fn verify_active_workspace_lease_inner(
         &self,
         task: &db::Task,
         workspace: &db::Workspace,
         role: &str,
         principal_id: Option<&str>,
         execution_id: &str,
-    ) -> Result<db::WorkspaceLease> {
-        self.verify_active_workspace_lease_inner(task, workspace, role, principal_id, execution_id, false).await
-    }
-
-    pub(super) async fn verify_active_workspace_lease_inner(
-        &self, task: &db::Task, workspace: &db::Workspace, role: &str,
-        principal_id: Option<&str>, execution_id: &str, result_capture: bool,
+        result_capture: bool,
     ) -> Result<db::WorkspaceLease> {
         let scope = WorkUnitWorkspaceRepo::get_scope_by_id(&*self.db, &workspace.id)
             .await?
@@ -721,14 +715,19 @@ impl TaskService {
         &self,
         execution: &db::Execution,
     ) -> Result<Option<db::WorkspaceLease>> {
-        self.verify_execution_workspace_authority_inner(execution, false).await
+        self.verify_execution_workspace_authority_inner(execution, false)
+            .await
     }
 
     pub(super) async fn verify_execution_workspace_authority_inner(
-        &self, execution: &db::Execution, result_capture: bool,
+        &self,
+        execution: &db::Execution,
+        result_capture: bool,
     ) -> Result<Option<db::WorkspaceLease>> {
         if result_capture && execution.status != ExecutionStatus::Running {
-            return Err(ServiceError::invalid_operation("result capture requires the exact running Execution"));
+            return Err(ServiceError::invalid_operation(
+                "result capture requires the exact running Execution",
+            ));
         }
         if crate::role_capabilities::execution_has_capability(
             &self.db,

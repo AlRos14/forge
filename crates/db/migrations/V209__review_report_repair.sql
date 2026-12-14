@@ -197,9 +197,12 @@ CREATE TRIGGER review_report_repair_dispatch_guard BEFORE INSERT ON execution
 WHEN NEW.work_unit_id IS NOT NULL AND EXISTS(
  SELECT 1 FROM execution source JOIN work_unit_review_range frozen ON frozen.review_work_unit_id=source.work_unit_id
  WHERE source.work_unit_id=NEW.work_unit_id AND source.status='failed'
+  AND source.work_unit_version=NEW.work_unit_version
+  AND source.actor_kind=NEW.actor_kind AND source.actor_id=NEW.actor_id
   AND source.id=(SELECT latest.id FROM execution latest WHERE latest.work_unit_id=NEW.work_unit_id
                  ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
   AND instr(source.error,'completed Review Execution result could not be materialized: coordination review.report.invalid_findings:')=1
+  AND EXISTS(SELECT 1 FROM task_coordination c WHERE c.task_id=source.task_id AND c.mode!='manual' AND c.coordinator_actor_kind='agent' AND c.revoked_at IS NULL AND c.team_stale=0)
   AND NOT EXISTS(SELECT 1 FROM review_report_repair_source_current current
     WHERE current.source_execution_id=source.id AND current.state='authorized')
 )

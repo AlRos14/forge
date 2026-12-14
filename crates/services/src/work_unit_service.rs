@@ -1555,9 +1555,11 @@ impl WorkUnitService {
             !crate::executor_availability::work_unit_executor_availability(&self.db, &unit)
                 .await?
                 .blocks_readiness();
-        let report_repair_wait = formal_review && frozen_range.is_some()
+        let report_repair_wait = formal_review
+            && frozen_range.is_some()
             && crate::review_report_repair::blocks_dispatch(&self.db, id).await?;
-        let scope_ready = !report_repair_wait && unit.status == WorkUnitStatus::Open
+        let scope_ready = !report_repair_wait
+            && unit.status == WorkUnitStatus::Open
             && !awaiting_review_checkpoint
             && executor_available
             && active_execution_ids.is_empty()

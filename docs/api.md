@@ -1204,7 +1204,7 @@ completed result. Terminal failed attempts remain immutable. Existing WorkUnit,
 coordination-plan, repository integration and review endpoints retain authority.
 
 
-### Failure retry status and invalid-report recovery (V209–V210)
+### Failure retry status and invalid-report recovery (V209–V211)
 
 `GET /api/v1/tasks/{id}/failure-retries` requires current Task visibility and
 returns `TaskFailureRetryStatus`: current policy version, per-kind consumed

@@ -229,6 +229,19 @@ pub(crate) async fn work_unit_consumption_context(
     if let Some(feedback) = crate::review_report_repair::feedback(db, &work_unit.id).await? {
         sections.push(feedback);
     }
+    let interrupted_capture: Option<String> = sqlx::query_scalar(
+        "SELECT source.id FROM execution source WHERE source.work_unit_id=?
+         AND source.work_unit_version=? AND source.status='failed'
+         AND source.actor_kind=? AND source.actor_id=?
+         AND instr(source.error,'repository result capture failed before terminalization: invalid operation: Task retry budget is exhausted')=1
+         AND source.id=(SELECT latest.id FROM execution latest WHERE latest.work_unit_id=? ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)",
+    ).bind(&work_unit.id).bind(work_unit.version)
+        .bind(work_unit.assigned_actor.as_ref().map(|actor|actor.kind().to_string()))
+        .bind(work_unit.assigned_actor.as_ref().map(|actor|actor.id()))
+        .bind(&work_unit.id).fetch_optional(db.pool()).await?;
+    if let Some(source_id) = interrupted_capture {
+        sections.push(format!("RETAINED RESULT RECOVERY: your prior Execution {source_id} completed its provider work, but Forge could not capture its repository result because another failure exhausted the Task retry budget. Inspect and preserve the existing files, commits and delivery evidence in this exact WorkUnit workspace before making changes. Continue the existing scope and Human instructions. Verify the retained result and report it through the ordinary delivery contract; do not repeat external actions or treat the previous attempt as accepted."));
+    }
     if let Some(frozen) =
         crate::work_unit_service::range_review::frozen_range(db, &work_unit.id).await?
     {

@@ -2215,7 +2215,9 @@ async fn insert_range_triage_request(
 }
 
 async fn insert_range_triage_request_inner(
-    fixture: &CycleFixture, report_id: &str, report_digest: &str,
+    fixture: &CycleFixture,
+    report_id: &str,
+    report_digest: &str,
     repair_event: Option<db::DomainEvent>,
 ) -> (String, String) {
     let repair_only = repair_event.is_some();
@@ -2311,18 +2313,22 @@ async fn insert_range_triage_request_inner(
         .await
         .expect("current coordinator role reads")
         .expect("current coordinator role exists");
-    let source_event = if let Some(event) = repair_event { event } else { db::DomainEventRepo::append_event(
-        &*fixture.db,
-        event(
-            "task.updated",
-            "task",
-            &fixture.task_id,
-            &fixture.task_id,
-            &ActorRef::Human(fixture.owner_id.clone()),
-        ),
-    )
-    .await
-    .expect("coordinator source event appends") };
+    let source_event = if let Some(event) = repair_event {
+        event
+    } else {
+        db::DomainEventRepo::append_event(
+            &*fixture.db,
+            event(
+                "task.updated",
+                "task",
+                &fixture.task_id,
+                &fixture.task_id,
+                &ActorRef::Human(fixture.owner_id.clone()),
+            ),
+        )
+        .await
+        .expect("coordinator source event appends")
+    };
     let wake_id = new_uuid_v4();
     db::OrchestratorWakeRepo::admit_orchestrator_wake(
         &*fixture.db,
@@ -2448,7 +2454,9 @@ async fn insert_range_triage_request_inner(
     )
     .await
     .expect("completed fixture wake records");
-    if repair_only { return (String::new(), coordinator_execution_id); }
+    if repair_only {
+        return (String::new(), coordinator_execution_id);
+    }
     let review_producer_execution_id: String = sqlx::query_scalar(
         "SELECT execution_id FROM review_range_report WHERE report_artifact_id = ?",
     )
@@ -3533,82 +3541,318 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     );
 }
 
-
 #[tokio::test]
 async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject() {
-    let f=fixture().await;
-    let setup_event=DomainEventRepo::append_event(&*f.db,event("task.updated","task",&f.task_id,&f.task_id,&ActorRef::Human(f.owner_id.clone()))).await.unwrap();
-    let (_,old_coordinator)=insert_range_triage_request_inner(&f,"","",Some(setup_event)).await;
-    let (checkpoint,range_id,review_unit_id,_)=activate_or_reuse_checkpoint(&f,&f.base_commit,&f.boundary_head,&f.boundary_integration_id).await;
-    work_unit_service(&f).prepare_range_review_workspaces(&f.task_id,Some(&f.owner_id)).await.unwrap();
-    let service=task_service(&f);
-    let first=service.launch_work_unit_execution(&review_unit_id,1,"Review the exact frozen subject".to_owned(),Vec::new(),None).await.unwrap();
+    let f = fixture().await;
+    let setup_event = DomainEventRepo::append_event(
+        &*f.db,
+        event(
+            "task.updated",
+            "task",
+            &f.task_id,
+            &f.task_id,
+            &ActorRef::Human(f.owner_id.clone()),
+        ),
+    )
+    .await
+    .unwrap();
+    let (_, old_coordinator) =
+        insert_range_triage_request_inner(&f, "", "", Some(setup_event)).await;
+    let (checkpoint, range_id, review_unit_id, _) = activate_or_reuse_checkpoint(
+        &f,
+        &f.base_commit,
+        &f.boundary_head,
+        &f.boundary_integration_id,
+    )
+    .await;
+    AgentRepo::set_paused(&*f.db, &f.reviewer_id, true).await.unwrap();
+    run_dispatch(&f, Arc::new(task_service(&f))).await.unwrap();
+    AgentRepo::set_paused(&*f.db, &f.reviewer_id, false).await.unwrap();
+    let service = task_service(&f);
+    let first = service
+        .launch_work_unit_execution(
+            &review_unit_id,
+            1,
+            "Review the exact frozen subject".to_owned(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
     let failure="completed Review Execution result could not be materialized: coordination review.report.invalid_findings: unknown variant `A finding title`, expected P0, P1, P2 or P3";
-    let mut failed_event=event("execution.failed","execution",&first.execution.id,&f.task_id,&ActorRef::Agent(f.reviewer_id.clone()));
-    failed_event.payload_json=serde_json::json!({"task_id":f.task_id}).to_string();
-    let (_,failure_event)=ExecutionRepo::update_with_event(&*f.db,db::UpdateExecution{
-        id:first.execution.id.clone(),status:Some(ExecutionStatus::Failed),error:Some(Some(failure.to_owned())),
-        summary:Some(Some("Original invalid review output is retained".to_owned())),updated_at:now_rfc3339(),
-        stop_reason:None,stopped_by:None,resume_policy:None,stopped_at:None,external_session_id:None,agent_message_id:None,last_activity_at:None,logs_path:None,before_sha:None,after_sha:None,executor_config_snapshot_json:None
-    },failed_event).await.unwrap();
-    let retry=services::task_failure_retry::TaskFailureRetryService::new(Arc::clone(&f.db),Arc::new(EventBus::new(32)));
+    let mut failed_event = event(
+        "execution.failed",
+        "execution",
+        &first.execution.id,
+        &f.task_id,
+        &ActorRef::Agent(f.reviewer_id.clone()),
+    );
+    failed_event.payload_json = serde_json::json!({"task_id":f.task_id}).to_string();
+    let (_, failure_event) = ExecutionRepo::update_with_event(
+        &*f.db,
+        db::UpdateExecution {
+            id: first.execution.id.clone(),
+            status: Some(ExecutionStatus::Failed),
+            error: Some(Some(failure.to_owned())),
+            summary: Some(Some(
+                "Original invalid review output is retained".to_owned(),
+            )),
+            updated_at: now_rfc3339(),
+            stop_reason: None,
+            stopped_by: None,
+            resume_policy: None,
+            stopped_at: None,
+            external_session_id: None,
+            agent_message_id: None,
+            last_activity_at: None,
+            logs_path: None,
+            before_sha: None,
+            after_sha: None,
+            executor_config_snapshot_json: None,
+        },
+        failed_event,
+    )
+    .await
+    .unwrap();
+    let retry = services::task_failure_retry::TaskFailureRetryService::new(
+        Arc::clone(&f.db),
+        Arc::new(EventBus::new(32)),
+    );
     retry.process_domain_event(&failure_event).await.unwrap();
-    let status=retry.status(&f.task_id).await.unwrap();
-    assert_eq!(status.report_repairs.len(),1);
-    assert_eq!(status.report_repairs[0].state,"queued");
-    assert!(service.launch_work_unit_execution(&review_unit_id,1,"Must wait for the coordinator".to_owned(),Vec::new(),None).await.is_err(),"ordinary admission cannot bypass repair authorization");
-    let request_id:String=sqlx::query_scalar("SELECT requested_event_id FROM review_report_repair WHERE source_execution_id=?")
-        .bind(&first.execution.id).fetch_one(f.db.pool()).await.unwrap();
-    let request=DomainEventRepo::get_event(&*f.db,&request_id).await.unwrap().unwrap();
-    let (_,coordinator)=insert_range_triage_request_inner(&f,"","",Some(request)).await;
-    assert!(services::review_report_repair::authorize(&f.db,&first.execution.id,&old_coordinator).await.is_err(),"an unrelated earlier coordinator cannot authorize this source");
-    services::review_report_repair::authorize(&f.db,&first.execution.id,&coordinator).await.unwrap();
-    services::review_report_repair::authorize(&f.db,&first.execution.id,&coordinator).await.unwrap();
-    let child=service.launch_work_unit_execution(&review_unit_id,1,"Regenerate the report".to_owned(),Vec::new(),None).await.unwrap();
-    let frozen=ReviewCheckpointRepo::get_work_unit_review_range(&*f.db,&review_unit_id).await.unwrap().unwrap();
-    assert_eq!(frozen.range_id,range_id);assert_eq!(frozen.checkpoint_id,checkpoint.id);
-    assert_eq!(child.execution.actor_ref(),first.execution.actor_ref());
-    assert_eq!(child.execution.work_unit_id,first.execution.work_unit_id);
-    assert!(child.execution.executor_config_snapshot_json.as_deref().unwrap_or_default().contains("REPAIR YOUR INVALID REVIEW REPORT"),"fresh worker receives exact feedback and the frozen review contract");
-    let row:(String,String)=sqlx::query_as("SELECT state,retry_execution_id FROM review_report_repair WHERE source_execution_id=?")
-        .bind(&first.execution.id).fetch_one(f.db.pool()).await.unwrap();
-    assert_eq!(row,("retrying".to_owned(),child.execution.id.clone()));
-    let source=ExecutionRepo::get_by_id(&*f.db,&first.execution.id).await.unwrap().unwrap();
-    assert_eq!(source.status,ExecutionStatus::Failed);assert_eq!(source.error.as_deref(),Some(failure));
-    assert_eq!(source.summary.as_deref(),Some("Original invalid review output is retained"));
-    assert!(service.launch_work_unit_execution(&review_unit_id,1,"No duplicate retry".to_owned(),Vec::new(),None).await.is_err());
-    let reports:i64=sqlx::query_scalar("SELECT COUNT(*) FROM review_range_report WHERE checkpoint_id=?")
-        .bind(&checkpoint.id).fetch_one(f.db.pool()).await.unwrap();
-    assert_eq!(reports,0,"repair admission never invents or passes a review report");
+    let status = retry.status(&f.task_id).await.unwrap();
+    assert_eq!(status.report_repairs.len(), 1);
+    assert_eq!(status.report_repairs[0].state, "queued");
+    assert!(
+        service
+            .launch_work_unit_execution(
+                &review_unit_id,
+                1,
+                "Must wait for the coordinator".to_owned(),
+                Vec::new(),
+                None
+            )
+            .await
+            .is_err(),
+        "ordinary admission cannot bypass repair authorization"
+    );
+    let request_id: String = sqlx::query_scalar(
+        "SELECT requested_event_id FROM review_report_repair WHERE source_execution_id=?",
+    )
+    .bind(&first.execution.id)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    let request = DomainEventRepo::get_event(&*f.db, &request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, coordinator) = insert_range_triage_request_inner(&f, "", "", Some(request)).await;
+    assert!(
+        services::review_report_repair::authorize(&f.db, &first.execution.id, &old_coordinator)
+            .await
+            .is_err(),
+        "an unrelated earlier coordinator cannot authorize this source"
+    );
+    services::review_report_repair::authorize(&f.db, &first.execution.id, &coordinator)
+        .await
+        .unwrap();
+    services::review_report_repair::authorize(&f.db, &first.execution.id, &coordinator)
+        .await
+        .unwrap();
+    let child = service
+        .launch_work_unit_execution(
+            &review_unit_id,
+            1,
+            "Regenerate the report".to_owned(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let frozen = ReviewCheckpointRepo::get_work_unit_review_range(&*f.db, &review_unit_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(frozen.range_id, range_id);
+    assert_eq!(frozen.checkpoint_id, checkpoint.id);
+    assert_eq!(child.execution.actor_ref(), first.execution.actor_ref());
+    assert_eq!(child.execution.work_unit_id, first.execution.work_unit_id);
+    assert!(
+        child
+            .execution
+            .executor_config_snapshot_json
+            .as_deref()
+            .unwrap_or_default()
+            .contains("REPAIR YOUR INVALID REVIEW REPORT"),
+        "fresh worker receives exact feedback and the frozen review contract"
+    );
+    let row: (String, String) = sqlx::query_as(
+        "SELECT state,retry_execution_id FROM review_report_repair WHERE source_execution_id=?",
+    )
+    .bind(&first.execution.id)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(row, ("retrying".to_owned(), child.execution.id.clone()));
+    let source = ExecutionRepo::get_by_id(&*f.db, &first.execution.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(source.status, ExecutionStatus::Failed);
+    assert_eq!(source.error.as_deref(), Some(failure));
+    assert_eq!(
+        source.summary.as_deref(),
+        Some("Original invalid review output is retained")
+    );
+    assert!(service
+        .launch_work_unit_execution(
+            &review_unit_id,
+            1,
+            "No duplicate retry".to_owned(),
+            Vec::new(),
+            None
+        )
+        .await
+        .is_err());
+    let reports: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM review_range_report WHERE checkpoint_id=?")
+            .bind(&checkpoint.id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(
+        reports, 0,
+        "repair admission never invents or passes a review report"
+    );
 }
 
 #[tokio::test]
 async fn report_repair_result_capture_survives_retry_exhaustion_but_not_revoked_lease() {
-    let f=fixture().await;
-    let (report,digest,_)=publish_range_review(&f,&f.base_commit,&f.boundary_head,&f.boundary_integration_id,ReviewVerdict::RequestChanges,Some(("F-1",ReviewFindingSeverity::P2)),&[]).await;
-    let finding:String=sqlx::query_scalar("SELECT id FROM review_finding WHERE report_artifact_id=?").bind(&report).fetch_one(f.db.pool()).await.unwrap();
-    let correction=complete_range_triage(&f,&report,&digest,&finding).await;
-    let service=Arc::new(task_service(&f));
-    AgentRepo::set_paused(&*f.db,&f.implementer_id,true).await.unwrap();
-    run_dispatch(&f,Arc::clone(&service)).await.unwrap();
-    AgentRepo::set_paused(&*f.db,&f.implementer_id,false).await.unwrap();
-    let worker=service.launch_work_unit_execution(&correction,1,"Preserve this running result".to_owned(),Vec::new(),None).await.unwrap();
-    let path:String=sqlx::query_scalar("SELECT worktree_path FROM workspace WHERE id=?").bind(worker.execution.workspace_id.as_deref().unwrap()).fetch_one(f.db.pool()).await.unwrap();
-    let sha=commit_file(Path::new(&path),"retained.txt","retained work\n","completed before another failure");
-    let retry=services::task_failure_retry::TaskFailureRetryService::new(Arc::clone(&f.db),Arc::new(EventBus::new(32)));
+    let f = fixture().await;
+    let (report, digest, _) = publish_range_review(
+        &f,
+        &f.base_commit,
+        &f.boundary_head,
+        &f.boundary_integration_id,
+        ReviewVerdict::RequestChanges,
+        Some(("F-1", ReviewFindingSeverity::P2)),
+        &[],
+    )
+    .await;
+    let finding: String =
+        sqlx::query_scalar("SELECT id FROM review_finding WHERE report_artifact_id=?")
+            .bind(&report)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    let correction = complete_range_triage(&f, &report, &digest, &finding).await;
+    let service = Arc::new(task_service(&f));
+    AgentRepo::set_paused(&*f.db, &f.implementer_id, true)
+        .await
+        .unwrap();
+    run_dispatch(&f, Arc::clone(&service)).await.unwrap();
+    AgentRepo::set_paused(&*f.db, &f.implementer_id, false)
+        .await
+        .unwrap();
+    let worker = service
+        .launch_work_unit_execution(
+            &correction,
+            1,
+            "Preserve this running result".to_owned(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    let path: String = sqlx::query_scalar("SELECT worktree_path FROM workspace WHERE id=?")
+        .bind(worker.execution.workspace_id.as_deref().unwrap())
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+    let sha = commit_file(
+        Path::new(&path),
+        "retained.txt",
+        "retained work\n",
+        "completed before another failure",
+    );
+    let retry = services::task_failure_retry::TaskFailureRetryService::new(
+        Arc::clone(&f.db),
+        Arc::new(EventBus::new(32)),
+    );
     for i in 0..=32 {
-        let id=new_uuid_v4();let now=now_rfc3339();
-        let (_,event)=ExecutionRepo::create_with_event(&*f.db,CreateExecution{
-            id:id.clone(),task_id:f.task_id.clone(),agent_id:None,actor_ref:None,role:"implementer".to_owned(),status:ExecutionStatus::Failed,
-            stop_reason:None,stopped_by:None,resume_policy:None,stopped_at:None,parent_execution_id:None,harness_session_id:None,agent_message_id:None,last_activity_at:None,
-            summary:None,logs_path:None,before_sha:None,after_sha:None,error:Some(format!("unrelated failure {i}")),executor_config_snapshot_json:None,workspace_id:None,created_at:now.clone(),updated_at:now,
-        },event("execution.failed","execution",&id,&f.task_id,&ActorRef::Human(f.owner_id.clone()))).await.unwrap();
+        let id = new_uuid_v4();
+        let now = now_rfc3339();
+        let (_, event) = ExecutionRepo::create_with_event(
+            &*f.db,
+            CreateExecution {
+                id: id.clone(),
+                task_id: f.task_id.clone(),
+                agent_id: None,
+                actor_ref: None,
+                role: "implementer".to_owned(),
+                status: ExecutionStatus::Failed,
+                stop_reason: None,
+                stopped_by: None,
+                resume_policy: None,
+                stopped_at: None,
+                parent_execution_id: None,
+                harness_session_id: None,
+                agent_message_id: None,
+                last_activity_at: None,
+                summary: None,
+                logs_path: None,
+                before_sha: None,
+                after_sha: None,
+                error: Some(format!("unrelated failure {i}")),
+                executor_config_snapshot_json: None,
+                workspace_id: None,
+                created_at: now.clone(),
+                updated_at: now,
+            },
+            event(
+                "execution.failed",
+                "execution",
+                &id,
+                &f.task_id,
+                &ActorRef::Human(f.owner_id.clone()),
+            ),
+        )
+        .await
+        .unwrap();
         retry.process_domain_event(&event).await.unwrap();
     }
-    let results=service.record_execution_repository_results(&worker.execution.id).await.unwrap();
-    assert_eq!(results.len(),1);assert_eq!(results[0].after_sha.as_deref(),Some(sha.as_str()));
-    assert!(service.launch_work_unit_execution(&correction,1,"New dispatch remains fenced".to_owned(),Vec::new(),None).await.is_err());
-    let lease=db::WorkspaceLeaseRepo::get_active_for_execution_workspace(&*f.db,&worker.execution.id,worker.execution.workspace_id.as_deref().unwrap()).await.unwrap().unwrap();
-    db::WorkspaceLeaseRepo::revoke(&*f.db,&lease.id,lease.version,&now_rfc3339()).await.unwrap();
-    assert!(service.record_execution_repository_results(&worker.execution.id).await.is_err(),"capture retains the exact lease fence even after recording a result");
+    let results = service
+        .record_execution_repository_results(&worker.execution.id)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].after_sha.as_deref(), Some(sha.as_str()));
+    assert!(service
+        .launch_work_unit_execution(
+            &correction,
+            1,
+            "New dispatch remains fenced".to_owned(),
+            Vec::new(),
+            None
+        )
+        .await
+        .is_err());
+    let lease = db::WorkspaceLeaseRepo::get_active_for_execution_workspace(
+        &*f.db,
+        &worker.execution.id,
+        worker.execution.workspace_id.as_deref().unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::WorkspaceLeaseRepo::revoke(&*f.db, &lease.id, lease.version, &now_rfc3339())
+        .await
+        .unwrap();
+    assert!(
+        service
+            .record_execution_repository_results(&worker.execution.id)
+            .await
+            .is_err(),
+        "capture retains the exact lease fence even after recording a result"
+    );
 }

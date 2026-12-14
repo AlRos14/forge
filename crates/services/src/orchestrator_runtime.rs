@@ -581,7 +581,11 @@ impl OrchestratorRuntime {
         )
         .with_workspace_root(self.task_service.workspace_root().to_path_buf());
         Box::pin(review_findings.process_pending_review_findings_requests(100)).await?;
-        Box::pin(crate::review_report_repair::recover(&self.db, &self.event_bus)).await?;
+        Box::pin(crate::review_report_repair::recover(
+            &self.db,
+            &self.event_bus,
+        ))
+        .await?;
         {
             // Terminal catalog checks and answered human decisions are durable
             // sources; the request is the receipt, so retries charge no turn.
@@ -1122,7 +1126,9 @@ impl OrchestratorRuntime {
                     &self.db, event,
                 )
                 .await?
-                    && crate::review_report_repair::context(&self.db, task_id, &event.id).await?.is_none()
+                    && crate::review_report_repair::context(&self.db, task_id, &event.id)
+                        .await?
+                        .is_none()
                 {
                     return Ok(None);
                 }
@@ -2863,7 +2869,8 @@ impl OrchestratorRuntime {
         let recovery_rows=sqlx::query("SELECT id,source_work_unit_id,recovery_work_unit_id,request_id,state FROM work_unit_integration_recovery WHERE task_id=? AND state NOT IN ('resolved','superseded') ORDER BY created_at,id LIMIT 16")
             .bind(&task.id).fetch_all(self.db.pool()).await?;
         let integration_recoveries=recovery_rows.into_iter().map(|row|Ok::<_,ServiceError>(json!({"id":row.try_get::<String,_>("id")?,"source_work_unit_id":row.try_get::<String,_>("source_work_unit_id")?,"recovery_work_unit_id":row.try_get::<Option<String>,_>("recovery_work_unit_id")?,"request_id":row.try_get::<Option<String>,_>("request_id")?,"state":row.try_get::<String,_>("state")?}))).collect::<Result<Vec<_>>>()?;
-        let report_repair = crate::review_report_repair::context(&self.db, &task.id, &event.id).await?;
+        let report_repair =
+            crate::review_report_repair::context(&self.db, &task.id, &event.id).await?;
         Ok(json!({
             "review_report_repair": report_repair,
             "integration_recoveries":integration_recoveries,
@@ -3616,8 +3623,14 @@ impl OrchestratorRuntime {
         let collaboration =
             CollaborationService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
         let work_units = self.task_service.orchestrator_work_unit_service();
-        if crate::review_report_repair::context(&self.db, &wake.task_id, &wake.event_id).await?.is_some()
-            && response.actions.iter().any(|action| matches!(action, OrchestratorAction::CreateWorkUnit { .. })) {
+        if crate::review_report_repair::context(&self.db, &wake.task_id, &wake.event_id)
+            .await?
+            .is_some()
+            && response
+                .actions
+                .iter()
+                .any(|action| matches!(action, OrchestratorAction::CreateWorkUnit { .. }))
+        {
             return Err(invalid_action("An invalid-report recovery must repair its exact review; it cannot create replacement WorkUnits"));
         }
         if response
@@ -3731,8 +3744,15 @@ impl OrchestratorRuntime {
                         "typed outputs require a typed coordination request turn",
                     ));
                 }
-                OrchestratorAction::RepairReviewReport { source_execution_id } => {
-                    crate::review_report_repair::authorize(&self.db, &source_execution_id, &execution.id).await?;
+                OrchestratorAction::RepairReviewReport {
+                    source_execution_id,
+                } => {
+                    crate::review_report_repair::authorize(
+                        &self.db,
+                        &source_execution_id,
+                        &execution.id,
+                    )
+                    .await?;
                 }
                 OrchestratorAction::Message {
                     target,
@@ -4775,7 +4795,7 @@ fn orchestrator_action_examples(
 ) -> OrchestratorResponse {
     // Describe the existing typed output, rather than asking the harness to
     // guess required fields from action names alone.
-    OrchestratorResponse {
+    let mut response = OrchestratorResponse {
         actions: vec![
             OrchestratorAction::Message {
                 target: ActionTarget::Task,
@@ -4800,9 +4820,6 @@ fn orchestrator_action_examples(
                 }),
                 requires_integration: false,
                 review_subject: None,
-            },
-            OrchestratorAction::RepairReviewReport {
-                source_execution_id: context["review_report_repair"]["source_execution_id"].as_str().unwrap_or("exact-invalid-review-execution-id").to_owned(),
             },
             OrchestratorAction::Proposal {
                 target: ProposalTarget {
@@ -4835,7 +4852,12 @@ fn orchestrator_action_examples(
                 target_digest: None,
             },
         ],
+    };
+    if let Some(source) = context["review_report_repair"]["source_execution_id"].as_str() {
+        response.actions.retain(|action| matches!(action, OrchestratorAction::Message { .. } | OrchestratorAction::Proposal { .. }));
+        response.actions.insert(0, OrchestratorAction::RepairReviewReport { source_execution_id: source.to_owned() });
     }
+    response
 }
 
 fn render_orchestrator_prompt(wake: &OrchestratorWake, context: &Value) -> String {

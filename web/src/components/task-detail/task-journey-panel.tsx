@@ -37,6 +37,7 @@ import {
   deriveTypedCoordinationProjection,
   coordinationRecoveryBlockers,
   isIntegrationRecoveryCode,
+  isTeamRecoveryCode,
 } from './task-coordination-status'
 import { deriveReviewFindingsProjection, type ReviewFindingsDataState } from './task-review-triage'
 
@@ -391,9 +392,9 @@ export function TaskJourneyPanel({
           className="space-y-3 rounded-md border border-amber-400/60 bg-amber-50/60 p-4 dark:bg-amber-950/20"
         >
           <h3 className="font-semibold">
-            {recoveryBlockers.every((blocker) => isIntegrationRecoveryCode(blocker.code))
+            {recoveryBlockers.every((blocker) => isTeamRecoveryCode(blocker.code))
               ? 'Team recovery'
-              : recoveryBlockers.some((blocker) => isIntegrationRecoveryCode(blocker.code))
+              : recoveryBlockers.some((blocker) => isTeamRecoveryCode(blocker.code))
                 ? 'Team progress and actions'
                 : 'Needs intervention'}{' '}
             · {recoveryBlockers.length} items
@@ -402,9 +403,9 @@ export function TaskJourneyPanel({
             {activeExecutionCount === 0 && workUnitsState === 'loaded'
               ? 'No worker Execution is running. '
               : ''}
-            {recoveryBlockers.every((blocker) => isIntegrationRecoveryCode(blocker.code))
+            {recoveryBlockers.every((blocker) => isTeamRecoveryCode(blocker.code))
               ? 'The recorded recovery stages are shown below. Queued work and review waits are not active Agent executions.'
-              : recoveryBlockers.some((blocker) => isIntegrationRecoveryCode(blocker.code))
+              : recoveryBlockers.some((blocker) => isTeamRecoveryCode(blocker.code))
                 ? 'Action controls and automatic recovery stages are listed together below. A queued stage is not a request for a Human decision.'
                 : 'These blockers require action before the affected work can continue.'}
           </p>
