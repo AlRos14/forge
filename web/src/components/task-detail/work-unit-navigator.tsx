@@ -1,3 +1,4 @@
+import { currentWorkerModel } from './worker-activity'
 import { useId, useRef, useState } from 'react'
 import { useQueries } from '@tanstack/react-query'
 import { apiFetch } from '@/api/client'
@@ -79,10 +80,12 @@ export function WorkUnitNavigator({
   units,
   selectedId,
   onSelect,
-  actorLabel,
+  actorLabel: assignedLabel,
   dispatchUnits = [],
   executions = [],
 }: Props) {
+  const actorLabel = (unit: WorkUnitResponse) =>
+    currentWorkerModel(unit, executions) ?? assignedLabel(unit)
   const marker = useId().replaceAll(':', '')
   const [search, setSearch] = useState('')
   const [history, setHistory] = useState(false)

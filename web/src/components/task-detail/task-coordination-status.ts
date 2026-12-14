@@ -726,6 +726,36 @@ export function deriveCoordinationNextAction(
       tone: 'blocked',
     }
   }
+  const transport = overview.blockers.find(
+    (blocker) => blocker.code === 'execution.transport_recovery',
+  )
+  if (
+    transport &&
+    overview.lifecycle.state === 'blocked' &&
+    overview.dispatch.state === 'running'
+  ) {
+    return {
+      summary: 'A worker lost its connection. Forge will retry the same session.',
+      detail: transport.message,
+      owner: 'Forge',
+      kind: 'wait',
+      tone: 'wait',
+    }
+  }
+  if (
+    overview.lifecycle.state === 'blocked' &&
+    overview.lifecycle.reason_kind === 'executor_failed' &&
+    overview.dispatch.state === 'running'
+  ) {
+    return {
+      summary: 'A worker stopped. Recovery needs attention.',
+      detail:
+        'Inspect the failed attempt before continuing. This technical stop is separate from pending review decisions.',
+      owner: 'You',
+      kind: 'blocked',
+      tone: 'blocked',
+    }
+  }
   const reportRepair = overview.blockers.find((blocker) =>
     blocker.code.startsWith('review.report_repair.'),
   )

@@ -67,3 +67,19 @@ export function groupHumanDecisionRequests(items: HumanDecisionResponse[]) {
   }
   return [...groups.values()]
 }
+
+/** Older range questions remain in history. A new team authorization cannot
+ * apply a previous scope decision, even if its finding is still open. */
+export function isPriorRangeQuestion(
+  decision: HumanDecisionResponse,
+  authorizationVersion: number | undefined,
+) {
+  return (
+    decision.state === 'open' &&
+    decision.source_kind === 'coordination_request' &&
+    authorizationVersion !== undefined &&
+    decision.authorization_version != null &&
+    decision.authorization_version < authorizationVersion &&
+    parseReviewFindingQuestion(decision) !== null
+  )
+}

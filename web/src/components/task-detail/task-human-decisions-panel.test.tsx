@@ -24,7 +24,10 @@ const answer = vi.hoisted(() => ({
   isLoading: false,
   isError: false,
   refetch: vi.fn(),
-  coordination: null as { review_triage?: TaskReviewTriageResponse[] } | null,
+  coordination: null as {
+    authorization_version?: number
+    review_triage?: TaskReviewTriageResponse[]
+  } | null,
   coordinationRequest: null as TaskCoordinationRequestResponse | null,
 }))
 
@@ -564,6 +567,28 @@ describe('TaskHumanDecisionsPanel', () => {
     fireEvent.click(summary)
     expect((summary.parentElement as HTMLDetailsElement).open).toBe(true)
     expect(screen.getByText('Chosen')).toBeTruthy()
+  })
+
+  it('retains previous authorization questions as read-only history without hiding new decisions', () => {
+    answer.coordination = { authorization_version: 2 }
+    answer.items = [
+      reviewFindingDecision({
+        id: 'old-question',
+        source_kind: 'coordination_request',
+        authorization_version: 1,
+      }),
+      decision({
+        id: 'current-question',
+        authorization_version: 2,
+        question: 'Deploy this revision?',
+      }),
+    ]
+    render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+    expect(screen.getByText('Deploy this revision?')).toBeTruthy()
+    fireEvent.click(screen.getByText('Decision history (1)'))
+    expect(screen.getByText('Previous authorization')).toBeTruthy()
+    expect(screen.getAllByRole('button', { name: 'Record answer' })).toHaveLength(1)
+    expect(screen.getByText(/cannot be applied now/)).toBeTruthy()
   })
 
   it('keeps distinct open questions separate even when they name the same finding', () => {

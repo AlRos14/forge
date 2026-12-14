@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Task Overview separates team progress from decisions, identifies the active
+  model and work, and links unresolved P0/P1 findings to evidence. Review
+  questions from earlier team authorizations appear as read-only history.
+
 - V212 schedules outstanding plan reviews at the current integrated revision
   and releases only superseded, unstarted automatic reviewer reservations.
   Historical attempts are preserved. The dispatcher can resume a confirmed

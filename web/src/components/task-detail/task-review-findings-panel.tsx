@@ -61,7 +61,7 @@ function FindingReportGroup({
       ) : null}
       <ul className="space-y-2">
         {group.findings.map((finding) => (
-          <li key={finding.id} className="min-w-0">
+          <li id={`review-finding-${finding.id}`} key={finding.id} className="min-w-0 scroll-mt-20">
             <ReviewFindingDetails finding={finding} />
           </li>
         ))}

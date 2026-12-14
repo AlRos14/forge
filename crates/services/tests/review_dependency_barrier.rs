@@ -2527,24 +2527,45 @@ async fn stale_unstarted_boundary_is_reserved_once_at_the_current_head() {
         Arc::clone(&fixture.db),
         std::env::temp_dir().join("forge-review-barrier"),
     );
-    scheduler.reconcile_task(&fixture.task_id).await.expect("first reservation");
-    let head = commit_git_file(repository.path(), "later.txt", "later\n", "independent delta");
+    scheduler
+        .reconcile_task(&fixture.task_id)
+        .await
+        .expect("first reservation");
+    let head = commit_git_file(
+        repository.path(),
+        "later.txt",
+        "later\n",
+        "independent delta",
+    );
     let (unit, execution, workspace, branch) =
         completed_repository_work_unit(&fixture, "Independent delta", &boundary, &head).await;
     integrate_work_unit_success(
-        &fixture, &unit, &execution, &workspace, &branch, &head, &boundary, &head,
+        &fixture,
+        &unit,
+        &execution,
+        &workspace,
+        &branch,
+        &head,
+        &boundary,
+        &head,
         &format!("independent:{}", fixture.task_id),
     )
     .await;
     for _ in 0..4 {
-        scheduler.reconcile_task(&fixture.task_id).await.expect("repeat reconciliation");
+        scheduler
+            .reconcile_task(&fixture.task_id)
+            .await
+            .expect("repeat reconciliation");
     }
     let history: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_checkpoint WHERE task_id=?")
         .bind(&fixture.task_id)
         .fetch_one(fixture.db.pool())
         .await
         .expect("history");
-    assert_eq!(history, 2, "one cancelled reservation and one current review");
+    assert_eq!(
+        history, 2,
+        "one cancelled reservation and one current review"
+    );
     let chargeable: Vec<(String, String)> = sqlx::query_as(
         "SELECT head_commit,state FROM chargeable_review_checkpoint WHERE task_id=?",
     )

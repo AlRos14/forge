@@ -197,3 +197,11 @@ plan review with a cancelled reviewer and no request, Execution or report
 releases its reservation. An actual attempt still counts. New automatic plan
 reviews cover the latest integrated revision. The independent reviewer still
 has to resolve findings before the relevant dependent work can start.
+
+Overview separates actionable requests from team recovery. A running WorkUnit
+links to its work and shows the model from the matching active Execution when
+available. Plan totals live under progress details. Open P0/P1 findings link
+to evidence, with prior correction approval, integration and review closure
+shown separately. Questions from a previous coordination authorization remain
+available under decision history without an answer button. A scope decision
+on corrections does not authorize an external operation.

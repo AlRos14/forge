@@ -160,6 +160,7 @@ export { parseReviewFindingQuestion } from './human-decision-summary'
 import {
   parseReviewFindingQuestion,
   groupHumanDecisionRequests,
+  isPriorRangeQuestion,
   humanDecisionSummary,
   type ReviewFindingQuestion,
 } from './human-decision-summary'
@@ -331,11 +332,12 @@ export function TaskHumanDecisionCard({
   const [optionId, setOptionId] = useState(decision.recommended_option_id ?? '')
   const [note, setNote] = useState('')
   const [message, setMessage] = useState<string | null>(null)
-  const open = isDecisionOpen(decision)
+  const coordinationQuery = useTaskCoordinationQuery(task.id)
+  const prior = isPriorRangeQuestion(decision, coordinationQuery.data?.authorization_version)
+  const open = isDecisionOpen(decision) && !prior
   const selected = decision.options.find((option) => option.id === optionId)
   const chosen = decision.options.find((option) => option.id === decision.answered_option_id)
   const reviewFindingQuestion = parseReviewFindingQuestion(decision)
-  const coordinationQuery = useTaskCoordinationQuery(task.id)
   const reviewSourceRequest = useTaskCoordinationRequestQuery(
     task.id,
     decision.source_kind === 'coordination_request' ? decision.source_id : null,
@@ -456,7 +458,7 @@ export function TaskHumanDecisionCard({
             <>
               <p className="break-words text-sm text-muted-foreground">
                 {open
-                  ? 'The review found issues in this Task. Review the findings, then choose how to handle them.'
+                  ? 'Decide whether to request additional correction work. This choice grants no external access and does not close a finding.'
                   : 'The findings referenced by this earlier request.'}
               </p>
               <ReviewFindingSummary
@@ -468,7 +470,7 @@ export function TaskHumanDecisionCard({
           ) : null}
         </div>
         <Badge variant={open ? 'secondary' : 'outline'}>
-          {decisionStateLabels[decision.state]}
+          {prior ? 'Previous authorization' : decisionStateLabels[decision.state]}
         </Badge>
       </div>
 
@@ -536,9 +538,11 @@ export function TaskHumanDecisionCard({
               <>
                 <p className="font-medium">No answer was recorded.</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {decision.state === 'superseded'
-                    ? 'A newer request replaced this one.'
-                    : 'This request was cancelled.'}
+                  {prior
+                    ? 'This question belongs to an earlier team authorization. It cannot be applied now. The finding keeps its independent review status.'
+                    : decision.state === 'superseded'
+                      ? 'A newer request replaced this one.'
+                      : 'This request was cancelled.'}
                 </p>
               </>
             )}
@@ -657,10 +661,17 @@ export function TaskHumanDecisionsPanel({
   const items = [...(query.data?.items ?? [])].sort(
     (left, right) => Number(right.state === 'open') - Number(left.state === 'open'),
   )
-  const openItems = items.filter((decision) => decision.state === 'open')
-  const summary = humanDecisionSummary(items)
+  const coordination = useTaskCoordinationQuery(task.id)
+  const version = coordination.data?.authorization_version
+  const [historyVisible, setHistoryVisible] = useState(false)
+  const openItems = items.filter(
+    (decision) => decision.state === 'open' && !isPriorRangeQuestion(decision, version),
+  )
+  const summary = humanDecisionSummary(openItems)
   const groups = groupHumanDecisionRequests(openItems)
-  const closedItems = items.filter((decision) => decision.state !== 'open')
+  const closedItems = items.filter(
+    (decision) => decision.state !== 'open' || isPriorRangeQuestion(decision, version),
+  )
   const showHeading = openItems.length > 0 || query.isLoading || query.isError
   if (!query.isLoading && !query.isError && items.length === 0) return null
   return (
@@ -737,22 +748,27 @@ export function TaskHumanDecisionsPanel({
         </div>
       ))}
       {closedItems.length ? (
-        <details className="min-w-0">
+        <details
+          className="min-w-0"
+          onToggle={(event) => setHistoryVisible(event.currentTarget.open)}
+        >
           <summary
+            onClick={() => setHistoryVisible(true)}
             id={showHeading ? undefined : 'human-decisions-title'}
             className="cursor-pointer text-sm font-medium"
           >
             Decision history ({closedItems.length})
           </summary>
           <div className="mt-3 space-y-3">
-            {closedItems.map((decision) => (
-              <TaskHumanDecisionEntry
-                key={`${decision.id}:${decision.version}`}
-                task={task}
-                decision={decision}
-                canAuthority={canAuthority}
-              />
-            ))}
+            {historyVisible &&
+              closedItems.map((decision) => (
+                <TaskHumanDecisionEntry
+                  key={`${decision.id}:${decision.version}`}
+                  task={task}
+                  decision={decision}
+                  canAuthority={canAuthority}
+                />
+              ))}
           </div>
         </details>
       ) : null}

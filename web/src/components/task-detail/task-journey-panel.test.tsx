@@ -5,6 +5,7 @@ vi.mock('./coordinator-availability-recovery-panel', () => ({
 import type { ComponentProps, ReactNode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type {
+  ExecutionResponse,
   HumanDecisionResponse,
   RepoReviewCoverageResponse,
   ReviewCheckpointResponse,
@@ -406,9 +407,9 @@ describe('TaskJourneyPanel', () => {
     expect(within(status).getByText('Blocked · needs intervention')).toBeTruthy()
     const actions = screen.getByRole('region', { name: 'Actions needed to continue' })
     expect(actions.closest('details')).toBeNull()
-    expect(within(actions).getByText('Needs intervention · 3 items')).toBeTruthy()
-    expect(within(actions).getByText(/4 dependent work items/)).toBeTruthy()
-    expect(within(actions).getByText(/No worker Execution is running/)).toBeTruthy()
+    expect(within(actions).getByText('Actions needed · 3')).toBeTruthy()
+    expect(within(actions).getByText(/Work items waiting for review · 4/)).toBeTruthy()
+    expect(within(screen.getByRole('status')).getByText(/No workers running/)).toBeTruthy()
     fireEvent.click(within(actions).getByRole('button', { name: 'Review reviewer assignment' }))
     expect(onRole).toHaveBeenCalledWith('reviewer-role')
     const conflicts = within(actions).getAllByRole('button', {
@@ -469,7 +470,8 @@ it('shows the screenshot review block ahead of queued team recovery and opens it
     within(screen.getByRole('status')).getByText(/Independent review is blocked/i),
   ).toBeTruthy()
   const actions = screen.getByRole('region', { name: 'Actions needed to continue' })
-  expect(within(actions).getByText('Team progress and actions · 3 items')).toBeTruthy()
+  expect(within(actions).getByText('Actions needed · 1')).toBeTruthy()
+  expect(within(actions).getByText('Team progress · 2')).toBeTruthy()
   expect(
     within(actions).getByText(/Reconciliation integrated; independent review pending/i),
   ).toBeTruthy()
@@ -479,4 +481,100 @@ it('shows the screenshot review block ahead of queued team recovery and opens it
   ).toBeNull()
   fireEvent.click(within(actions).getByRole('button', { name: 'Inspect blocked review' }))
   expect(onReview).toHaveBeenCalledWith('blocked-1')
+})
+
+it('separates a previous correction choice from current verification and a transport wait', () => {
+  const report = '11111111-1111-4111-8111-111111111111'
+  const finding = '22222222-2222-4222-8222-222222222222'
+  const source = {
+    question: `Choose how to handle the Human-routed findings in ReviewReport ${report}: ${finding}`,
+    evidence_links: [{ kind: 'review_report', id: report }],
+  }
+  data.decisions = [
+    { ...decision('answered'), ...source, answered_option_id: 'correct' },
+    { ...decision('open'), ...source, id: 'later' },
+  ]
+  data.findings = [
+    {
+      id: finding,
+      title: 'Provider evidence missing',
+      severity: 'P1',
+      open: true,
+      repo_id: 'repo',
+      correction_work_unit_ids: ['correction'],
+    },
+  ]
+  const current = overview({
+    authorization_version: 2,
+    blockers: [
+      {
+        code: 'execution.transport_recovery',
+        message: 'Same-session retry 3/32',
+        actor_ref: null,
+        task_role_id: null,
+      },
+    ],
+  })
+  current.lifecycle = {
+    ...current.lifecycle,
+    state: 'blocked',
+    reason_kind: 'executor_failed',
+    reason_ref: 'failed',
+  }
+  current.dispatch.state = 'running'
+  const onOpenFinding = vi.fn()
+  renderPanel({
+    coordination: current,
+    onOpenFinding,
+    workUnits: [
+      {
+        id: 'correction',
+        status: 'completed',
+        readiness: { active_execution_ids: [] },
+        integrations: [{ repo_id: 'repo', outcome: 'success' }],
+      } as unknown as WorkUnitResponse,
+    ],
+  })
+  expect(within(screen.getByRole('status')).getByText('Same-session retry 3/32')).toBeTruthy()
+  expect(screen.getByText('No decision requests pending')).toBeTruthy()
+  expect(screen.getByText(/Correction previously approved/)).toBeTruthy()
+  expect(screen.getByText(/reviewer has yet to confirm closure/)).toBeTruthy()
+  expect(screen.queryByText(/Blocked · needs intervention/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'View evidence' }))
+  expect(onOpenFinding).toHaveBeenCalledWith(finding)
+})
+
+it('shows only the active execution model and opens its exact work', () => {
+  data.decisions = []
+  data.findings = []
+  const actor = { kind: 'agent', id: 'worker' }
+  const onOpenWorkUnit = vi.fn()
+  renderPanel({
+    onOpenWorkUnit,
+    workUnits: [
+      {
+        id: 'unit',
+        task_id: 'task-1',
+        title: 'Fix pagination',
+        status: 'open',
+        role: 'implementation',
+        assigned_actor: actor,
+        readiness: { active_execution_ids: ['current'] },
+      } as unknown as WorkUnitResponse,
+    ],
+    executions: ['old', 'current'].map(
+      (id) =>
+        ({
+          id,
+          task_id: 'task-1',
+          work_unit_id: 'unit',
+          actor_ref: actor,
+          status: 'running',
+          executor_config_snapshot: { model: id === 'current' ? 'current-model' : 'old-model' },
+        }) as unknown as ExecutionResponse,
+    ),
+  })
+  fireEvent.click(screen.getByRole('button', { name: /current-model.*Fix pagination/ }))
+  expect(screen.queryByText('old-model')).toBeNull()
+  expect(onOpenWorkUnit).toHaveBeenCalledWith('unit')
 })

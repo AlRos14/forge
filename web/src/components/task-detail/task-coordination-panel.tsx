@@ -1,3 +1,4 @@
+import { isPriorRangeQuestion } from './human-decision-summary'
 import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
@@ -278,7 +279,9 @@ export function TaskCoordinationPanel({
       ? 'loading'
       : 'loaded'
   const reviewFindingItems = reviewFindingsQuery.data?.items ?? []
-  const humanDecisions = humanDecisionsQuery.data?.items ?? []
+  const humanDecisions = (humanDecisionsQuery.data?.items ?? []).filter(
+    (item) => !isPriorRangeQuestion(item, overview?.authorization_version),
+  )
   const authorize = useAuthorizeTaskCoordination()
   const requestTurn = useRequestTaskCoordinationTurn()
   const createIntervention = useCreateTaskIntervention()

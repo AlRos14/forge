@@ -42,12 +42,13 @@ impl TaskDispatcher {
             match result {
                 Ok(true) => started += 1,
                 Ok(false) => {}
-                Err(error) => tracing::warn!(parent, %error, "exact worker transport recovery deferred"),
+                Err(error) => {
+                    tracing::warn!(parent, %error, "exact worker transport recovery deferred")
+                }
             }
         }
         Ok(started)
     }
-
 
     /// Finish admitted Agent WorkUnit Starts that were durably committed but
     /// have not yet crossed the provider boundary. The provider attempt

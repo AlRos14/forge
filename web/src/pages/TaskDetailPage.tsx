@@ -753,6 +753,11 @@ export function TaskDetailPage({
             {coordinationQuery.data ? (
               <TaskJourneyPanel
                 task={task}
+                executions={executions}
+                onOpenFinding={(id) => {
+                  setActiveTab('review')
+                  requestAnimationFrame(() => openTaskControl(`review-finding-${id}`))
+                }}
                 coordination={coordinationQuery.data}
                 dispatch={dispatch}
                 workUnits={workUnits}

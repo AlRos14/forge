@@ -1,6 +1,9 @@
 import { CoordinatorAvailabilityRecoveryPanel } from './coordinator-availability-recovery-panel'
 import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
-import { humanDecisionSummary } from './human-decision-summary'
+import { currentWorkerModel } from './worker-activity'
+import { ReviewPriorities } from './review-priorities'
+import { useOperabilityText } from '@/lib/operability-copy'
+import { humanDecisionSummary, isPriorRangeQuestion } from './human-decision-summary'
 import { Link } from '@tanstack/react-router'
 import {
   useTaskHumanDecisionsQuery,
@@ -14,6 +17,7 @@ import { Button } from '@/components/ui/button'
 import { resolveActorIdentity } from '@/features/task-roles/ActorIdentity'
 import type {
   AgentResponse,
+  ExecutionResponse,
   DaemonResponse,
   GateResponse,
   ProjectMemberResponse,
@@ -151,6 +155,8 @@ function openHumanDecisionLabel(count: number) {
 
 export function TaskJourneyPanel({
   task,
+  executions = [],
+  onOpenFinding,
   coordination,
   dispatch,
   workUnits,
@@ -172,6 +178,8 @@ export function TaskJourneyPanel({
   onOpenResults,
 }: {
   task: Task
+  executions?: ExecutionResponse[]
+  onOpenFinding?: (id: string) => void
   coordination: TaskCoordinationOverviewResponse
   dispatch: TaskLaunchPreflightResponse | undefined
   workUnits: WorkUnitResponse[]
@@ -192,6 +200,7 @@ export function TaskJourneyPanel({
   onOpenReview: (checkpointId?: string | null) => void
   onOpenResults: () => void
 }) {
+  const text = useOperabilityText()
   const qualityQuery = useTaskQualityRequestsQuery(task.id)
   const interventionsQuery = useTaskInterventionsQuery(task.id)
   const reworkAutomationQuery = useTaskReworkAutomationQuery(task.id)
@@ -214,7 +223,9 @@ export function TaskJourneyPanel({
       ? 'loading'
       : 'loaded'
   const reviewFindingItems = reviewFindingsQuery.data?.items ?? []
-  const humanDecisions = humanDecisionsQuery.data?.items ?? []
+  const humanDecisions = (humanDecisionsQuery.data?.items ?? []).filter(
+    (item) => !isPriorRangeQuestion(item, coordination.authorization_version),
+  )
   const reviewFindings = deriveReviewFindingsProjection({
     overview: coordination,
     request: coordination.latest_request,
@@ -265,7 +276,23 @@ export function TaskJourneyPanel({
   const pendingReviews = coordination.blockers.filter(
     (blocker) => blocker.code === 'review.checkpoint.pending',
   )
-  const needsIntervention = journey.nextTone === 'blocked'
+  const workerFailed =
+    coordination.lifecycle.state === 'blocked' &&
+    coordination.lifecycle.reason_kind === 'executor_failed'
+  const transport =
+    workerFailed && coordination.dispatch.state === 'running'
+      ? coordination.blockers.find((item) => item.code === 'execution.transport_recovery')
+      : undefined
+  const stoppedId = workerFailed ? coordination.lifecycle.reason_ref : null
+  const stopped = stoppedId ? executions.find((item) => item.id === stoppedId) : undefined
+  const stoppedUnit = stopped
+    ? workUnits.find((unit) => unit.id === stopped.work_unit_id)
+    : undefined
+  const needsIntervention = journey.nextTone === 'blocked' && !transport
+  const recoveryGroups = [
+    { team: false, items: recoveryBlockers.filter((item) => !isTeamRecoveryCode(item.code)) },
+    { team: true, items: recoveryBlockers.filter((item) => isTeamRecoveryCode(item.code)) },
+  ].filter((group) => group.items.length)
   const objectiveStage = journey.stages.find((stage) => stage.id === 'objective')
   const workStages = journey.stages.filter(
     (stage) => stage.id === 'execution' || stage.id === 'quality' || stage.id === 'delivery',
@@ -285,9 +312,12 @@ export function TaskJourneyPanel({
   ).size
   const openHumanDecisionCount =
     humanDecisionsState === 'loaded' ? humanDecisionSummary(humanDecisions).actions : 0
-  const activeActors = journey.activeActors.map(
-    (actor) => `${resolveActorIdentity(actor, agents, members, daemons).name} (${actor.kind})`,
-  )
+  const activeWorkers =
+    workUnitsState === 'loaded'
+      ? workUnits.filter(
+          (unit) => unit.status === 'open' && unit.readiness?.active_execution_ids.length,
+        )
+      : []
   const continuationError =
     automationIntentsState === 'error' ||
     workUnitsState === 'error' ||
@@ -338,19 +368,63 @@ export function TaskJourneyPanel({
       >
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs font-medium uppercase tracking-wide opacity-80">
-            Next step · {journey.nextOwner}
+            Next step · {transport ? 'Forge' : journey.nextOwner}
           </p>
           {needsIntervention ? (
-            <Badge variant="destructive">Blocked · needs intervention</Badge>
+            <Badge variant="destructive">
+              {workerFailed ? text('technicalStop') : 'Blocked · needs intervention'}
+            </Badge>
           ) : journey.escalatedToHuman ? (
             <Badge variant="destructive">Needs you</Badge>
           ) : null}
         </div>
-        <p className="mt-1 break-words text-base font-semibold sm:text-lg">{journey.nextSummary}</p>
-        {activeActors.length ? (
-          <p className="mt-1 break-words text-sm opacity-90">
-            Working now: {activeActors.join(', ')}
-          </p>
+        <p className="mt-1 break-words text-base font-semibold sm:text-lg">
+          {transport ? text('transportWait') : journey.nextSummary}
+        </p>
+        {transport ? <p className="mt-1 text-sm">{transport.message}</p> : null}
+        {stoppedId ? (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+            <span className="break-words">{stoppedUnit?.title ?? text('workerStopped')}</span>
+            <Link
+              to="/tasks/$taskId/executions/$executionId"
+              params={{ taskId: task.id, executionId: stoppedId }}
+              className="text-xs underline underline-offset-4"
+            >
+              {text('seeAttempt')}
+            </Link>
+          </div>
+        ) : null}
+        {activeWorkers.length ? (
+          <ul aria-label={text('workersRunning')} className="mt-3 grid gap-2 sm:grid-cols-2">
+            {activeWorkers.map((unit) => {
+              const model = currentWorkerModel(unit, executions)
+              const actor = unit.assigned_actor
+                ? resolveActorIdentity(unit.assigned_actor, agents, members, daemons).name
+                : null
+              return (
+                <li key={unit.id}>
+                  <button
+                    type="button"
+                    className="w-full rounded-md border bg-background p-3 text-left text-sm text-foreground hover:border-primary"
+                    onClick={() =>
+                      onOpenWorkUnit ? onOpenWorkUnit(unit.id) : onOpenAdvancedWork()
+                    }
+                  >
+                    <span className="flex items-center gap-2 text-xs font-medium">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" aria-hidden="true" />
+                      {text('workersRunning')} · {unit.role}
+                    </span>
+                    <strong className="mt-1 block break-words">
+                      {model ?? actor ?? unit.role}
+                    </strong>
+                    <span className="block break-words text-muted-foreground">{unit.title}</span>
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        ) : workUnitsState === 'loaded' ? (
+          <p className="mt-2 text-sm opacity-80">{text('noWorkers')}</p>
         ) : null}
         {isCorrectionBudgetFailure(currentRequest) ? (
           <Button
@@ -379,134 +453,136 @@ export function TaskJourneyPanel({
             {openHumanDecisionLabel(openHumanDecisionCount)}
           </a>
         ) : null}
-        <p className="mt-2 break-words text-xs opacity-80">
-          {planRepositoryProgress ?? workStages.find((stage) => stage.id === 'execution')?.summary}
-          {workUnitsState === 'loaded' ? ` · ${activeExecutionCount} active worker executions` : ''}
-        </p>
+        {humanDecisionsState === 'loaded' &&
+        !openHumanDecisionCount &&
+        !journey.escalatedToHuman ? (
+          <p className="mt-1 text-sm opacity-80">{text('noPendingAnswers')}</p>
+        ) : null}
       </div>
 
-      {recoveryBlockers.length &&
+      {(recoveryBlockers.length > 0 || pendingReviews.length > 0) &&
       !['done', 'cancelled', 'merging', 'ready_to_merge'].includes(task.lifecycle.state) ? (
-        <section
-          aria-label="Actions needed to continue"
-          className="space-y-3 rounded-md border border-amber-400/60 bg-amber-50/60 p-4 dark:bg-amber-950/20"
-        >
-          <h3 className="font-semibold">
-            {recoveryBlockers.every((blocker) => isTeamRecoveryCode(blocker.code))
-              ? 'Team recovery'
-              : recoveryBlockers.some((blocker) => isTeamRecoveryCode(blocker.code))
-                ? 'Team progress and actions'
-                : 'Needs intervention'}{' '}
-            · {recoveryBlockers.length} items
-          </h3>
-          <p className="text-sm">
-            {activeExecutionCount === 0 && workUnitsState === 'loaded'
-              ? 'No worker Execution is running. '
-              : ''}
-            {recoveryBlockers.every((blocker) => isTeamRecoveryCode(blocker.code))
-              ? 'The recorded recovery stages are shown below. Queued work and review waits are not active Agent executions.'
-              : recoveryBlockers.some((blocker) => isTeamRecoveryCode(blocker.code))
-                ? 'Action controls and automatic recovery stages are listed together below. A queued stage is not a request for a Human decision.'
-                : 'These blockers require action before the affected work can continue.'}
-          </p>
-          <ul className="space-y-3">
-            {recoveryBlockers.map((blocker, index) => (
-              <li key={`${blocker.code}:${index}`} className="rounded border bg-background p-3">
-                <p className="text-sm font-medium">{blocker.summary}</p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {blocker.target === 'retry'
-                    ? 'New starts are fenced by the failure retry budget. Open its exact recovery controls; the coordinator turn budget is separate.'
-                    : blocker.target === 'decision'
-                      ? 'Your answer remains saved. Inspect the recovery control in Decisions for you; a running reviewer does not apply the failed continuation.'
-                      : blocker.target === 'team'
-                        ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
-                        : blocker.target === 'work'
-                          ? isIntegrationRecoveryCode(blocker.code)
-                            ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
-                            : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
-                          : blocker.code === 'integration.recovery.reviewing'
-                            ? blocker.reviewStage === 'findings'
-                              ? 'The review has returned findings. Open its report and the recorded correction decisions; recovery is waiting for those findings to be resolved.'
-                              : 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, report or exact blocker.'
-                            : blocker.code === 'review.checkpoint.blocked'
-                              ? blocker.detail
-                              : blocker.code.startsWith('review.report_repair.')
-                                ? blocker.detail
-                                : 'Review the Task checkpoint limit and its consumed budget.'}
-                </p>
-                {blocker.coveredResults && blocker.coveredResults.length > 1 ? (
-                  <ul
-                    className="mt-2 list-disc space-y-1 pl-4 text-sm"
-                    aria-label="Results covered by this review"
-                  >
-                    {blocker.coveredResults.map((title, resultIndex) => (
-                      <li key={resultIndex}>{title}</li>
-                    ))}
-                  </ul>
-                ) : null}
-                <Button
-                  className="mt-2"
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    if (blocker.target === 'retry') openTaskControl('task-retry-exhaustions')
-                    else if (blocker.target === 'decision') openTaskControl('task-human-decisions')
-                    else if (blocker.target === 'team') {
-                      if (onOpenTaskRole) onOpenTaskRole(blocker.taskRoleId)
-                      else onOpenAdvancedWork()
-                    } else if (blocker.target === 'review') onOpenReview(blocker.checkpointId)
-                    else if (blocker.workUnitId && onOpenWorkUnit)
-                      onOpenWorkUnit(blocker.workUnitId)
-                    else onOpenAdvancedWork()
-                  }}
-                >
-                  {blocker.target === 'retry'
-                    ? 'Open failure retry recovery'
-                    : blocker.target === 'decision'
-                      ? 'Recover saved answer'
-                      : blocker.target === 'team'
-                        ? 'Review reviewer assignment'
-                        : blocker.target === 'review'
-                          ? blocker.code === 'integration.recovery.reviewing'
-                            ? 'Open independent review'
-                            : blocker.code === 'review.checkpoint.blocked'
-                              ? 'Inspect blocked review'
-                              : blocker.code.startsWith('review.report_repair.')
-                                ? 'Inspect reviewer report recovery'
-                                : 'Review checkpoint policy'
-                          : isIntegrationRecoveryCode(blocker.code)
-                            ? [
-                                'integration.recovery.queued',
-                                'integration.recovery.planning',
-                              ].includes(blocker.code)
-                              ? 'View completed result'
-                              : 'View recovery work'
-                            : blocker.code === 'integration.conflict'
-                              ? 'Inspect integration conflict'
-                              : 'Inspect integration'}
-                </Button>
-                <details className="mt-2 text-xs text-muted-foreground">
-                  <summary className="cursor-pointer">Technical details</summary>
-                  <p className="mt-1 break-words">{blocker.detail}</p>
-                </details>
-              </li>
-            ))}
-          </ul>
+        <section aria-label="Actions needed to continue" className="space-y-3">
+          {recoveryGroups.map(({ team, items }) => (
+            <div
+              key={String(team)}
+              className={
+                team
+                  ? 'rounded-md border bg-muted/20 p-3'
+                  : 'rounded-md border border-amber-400/60 bg-amber-50/60 p-3 dark:bg-amber-950/20'
+              }
+            >
+              <h3 className="mb-2 text-sm font-semibold">
+                {team ? text('teamQueue') : text('operatorControls')} · {items.length}
+              </h3>
+              <ul className="space-y-2">
+                {items.map((blocker, index) => (
+                  <li key={`${blocker.code}:${index}`} className="rounded border bg-background p-3">
+                    <p className="text-sm font-medium">{blocker.summary}</p>
+                    {!team || blocker.reviewStage === 'findings' ? (
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {blocker.target === 'retry'
+                          ? 'New starts are fenced by the failure retry budget. Open its exact recovery controls; the coordinator turn budget is separate.'
+                          : blocker.target === 'decision'
+                            ? 'Your answer remains saved. Inspect the recovery control in Decisions for you; a running reviewer does not apply the failed continuation.'
+                            : blocker.target === 'team'
+                              ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
+                              : blocker.target === 'work'
+                                ? isIntegrationRecoveryCode(blocker.code)
+                                  ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
+                                  : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
+                                : blocker.code === 'integration.recovery.reviewing'
+                                  ? blocker.reviewStage === 'findings'
+                                    ? 'The review has returned findings. Open its report and the recorded correction decisions; recovery is waiting for those findings to be resolved.'
+                                    : 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, report or exact blocker.'
+                                  : blocker.code === 'review.checkpoint.blocked'
+                                    ? blocker.detail
+                                    : blocker.code.startsWith('review.report_repair.')
+                                      ? blocker.detail
+                                      : blocker.detail}
+                      </p>
+                    ) : null}
+                    {blocker.coveredResults && blocker.coveredResults.length > 1 ? (
+                      <ul
+                        className="mt-2 list-disc space-y-1 pl-4 text-sm"
+                        aria-label="Results covered by this review"
+                      >
+                        {blocker.coveredResults.map((title, resultIndex) => (
+                          <li key={resultIndex}>{title}</li>
+                        ))}
+                      </ul>
+                    ) : null}
+                    <Button
+                      className="mt-2"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        if (blocker.target === 'retry') openTaskControl('task-retry-exhaustions')
+                        else if (blocker.target === 'decision')
+                          openTaskControl('task-human-decisions')
+                        else if (blocker.target === 'team') {
+                          if (onOpenTaskRole) onOpenTaskRole(blocker.taskRoleId)
+                          else onOpenAdvancedWork()
+                        } else if (blocker.target === 'review') onOpenReview(blocker.checkpointId)
+                        else if (blocker.workUnitId && onOpenWorkUnit)
+                          onOpenWorkUnit(blocker.workUnitId)
+                        else onOpenAdvancedWork()
+                      }}
+                    >
+                      {blocker.target === 'retry'
+                        ? 'Open failure retry recovery'
+                        : blocker.target === 'decision'
+                          ? 'Recover saved answer'
+                          : blocker.target === 'team'
+                            ? 'Review reviewer assignment'
+                            : blocker.target === 'review'
+                              ? blocker.code === 'integration.recovery.reviewing'
+                                ? 'Open independent review'
+                                : blocker.code === 'review.checkpoint.blocked'
+                                  ? 'Inspect blocked review'
+                                  : blocker.code.startsWith('review.report_repair.')
+                                    ? 'Inspect reviewer report recovery'
+                                    : 'Review checkpoint policy'
+                              : isIntegrationRecoveryCode(blocker.code)
+                                ? [
+                                    'integration.recovery.queued',
+                                    'integration.recovery.planning',
+                                  ].includes(blocker.code)
+                                  ? 'View completed result'
+                                  : 'View recovery work'
+                                : blocker.code === 'integration.conflict'
+                                  ? 'Inspect integration conflict'
+                                  : 'Inspect integration'}
+                    </Button>
+                    {blocker.target !== 'review' || team ? (
+                      <details className="mt-2 text-xs text-muted-foreground">
+                        <summary className="cursor-pointer">Technical details</summary>
+                        <p className="mt-1 break-words">{blocker.detail}</p>
+                      </details>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ))}
           {pendingReviews.length ? (
-            <p className="text-sm">
-              {pendingReviews.length} dependent work items are waiting for prerequisite reviews.{' '}
+            <p className="text-sm text-muted-foreground">
+              {text('waitReview')} · {pendingReviews.length}{' '}
               <button type="button" className="underline" onClick={() => onOpenReview()}>
-                Open review checkpoints
+                {text('openReviews')}
               </button>
             </p>
           ) : null}
-          {planRepositoryProgress ? (
-            <p className="text-xs text-muted-foreground">
-              The plan counter covers the original planned repository work. Corrections, reviews and
-              integration have separate progress.
-            </p>
-          ) : null}
         </section>
+      ) : null}
+
+      {reviewFindingsState === 'loaded' ? (
+        <ReviewPriorities
+          findings={reviewFindingItems}
+          decisions={humanDecisions}
+          units={workUnits}
+          onOpenFinding={onOpenFinding}
+        />
       ) : null}
 
       {continuationError ? (
@@ -540,7 +616,9 @@ export function TaskJourneyPanel({
       <details className={disclosureClass}>
         <summary>Progress and technical details</summary>
         <div className="mt-3 space-y-3">
-          <p className="break-words text-sm text-muted-foreground">{journey.nextDetail}</p>
+          {!transport ? (
+            <p className="break-words text-sm text-muted-foreground">{journey.nextDetail}</p>
+          ) : null}
           {objectiveStage ? (
             <p className="text-xs text-muted-foreground">Team · {objectiveStage.summary}</p>
           ) : null}
