@@ -257,6 +257,8 @@ fn coverage_status(
 fn coverage_response(
     coverage: services::review_range::RepoCoverage,
     rows: db::ReviewCoverageRows,
+    checkpoints_used: u32,
+    waiting_work_unit_ids: Vec<String>,
 ) -> RepoReviewCoverageResponse {
     let ranges = coverage
         .ranges
@@ -286,6 +288,8 @@ fn coverage_response(
         })
         .collect();
     RepoReviewCoverageResponse {
+        checkpoints_used: Some(checkpoints_used),
+        waiting_work_unit_ids: Some(waiting_work_unit_ids),
         repo_id: coverage.repo_id,
         status: coverage_status(coverage.status),
         reason_code: coverage.reason_code,
@@ -490,6 +494,7 @@ pub async fn get_task_review_coverage(
         .map(|repository| repository.repo_id)
         .collect::<Vec<_>>();
     repositories.sort();
+    let mut waiting = services::review_range::barrier::waiting_by_repository(&state.db, &task_id).await.map_err(ApiError::from)?;
     let mut rows = Vec::with_capacity(repositories.len());
     let mut policy_revision = None;
     for repo_id in repositories {
@@ -504,7 +509,8 @@ pub async fn get_task_review_coverage(
             .as_ref()
             .map(|policy| policy.revision)
             .or(policy_revision);
-        rows.push(coverage_response(coverage, source_rows));
+        let used = service.checkpoint_usage(&task_id, &repo_id).await.map_err(ApiError::from)?;
+        rows.push(coverage_response(coverage, source_rows, used, waiting.remove(&repo_id).unwrap_or_default()));
     }
     Ok(Json(TaskReviewCoverageResponse {
         task_id,

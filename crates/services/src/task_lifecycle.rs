@@ -9,7 +9,7 @@ use db::{
     TaskDispatch, TaskDispatchOperation, TaskDispatchState, TaskDispatchWrite,
     TaskIntegrationOperationRepo, TaskLifecycle, TaskLifecycleRepo, TaskLifecycleState,
     TaskLifecycleTransitionWrite, TaskRepo, TaskRepositoryMergeBatchRepo, TaskRepositorySetRepo,
-    TransitionTaskDispatch, ValidationRunRepo, WorkUnitIntegrationOutcome, WorkUnitRepo,
+    TransitionTaskDispatch, ValidationRunRepo, WorkUnitRepo,
     WorkUnitStatus, WorkUnitWorkspaceRepo, WorkspaceRepo, WorkspaceScopeKind, WorkspaceStatus,
 };
 use events::EventBus;
@@ -186,18 +186,60 @@ impl TaskLifecycleService {
             });
             fatal = true;
         }
+        let mut facts = self.db.task_work_unit_facts(task_id).await?;
         for unit in work_units {
-            let active_execution_ids =
-                WorkUnitRepo::list_active_execution_ids(&*self.db, &unit.id).await?;
-            let correction_barrier =
-                crate::review_range::correction_barrier::pending(&self.db, &unit.task_id, &unit.id)
-                    .await?;
-            let dependencies = WorkUnitRepo::list_dependencies(&*self.db, &unit.id).await?;
+            let facts = facts.remove(&unit.id).unwrap_or_default();
+            let active_execution_ids = facts.running_ids;
+            let dependencies = facts.dependencies;
+            let integration_succeeded = facts.integrated;
             let unsatisfied_dependency_ids = dependencies
                 .iter()
                 .filter(|dependency| !dependency.satisfied)
                 .map(|dependency| dependency.depends_on_work_unit_id.clone())
                 .collect::<Vec<_>>();
+            let awaiting_review_approval = if let (Some(gate_id), Some(line_id)) = (
+                unit.review_approval_gate_id.as_deref(),
+                unit.review_approval_line_id.as_deref(),
+            ) {
+                let current_approval: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                        SELECT 1 FROM work_unit_review_line line
+                        JOIN gate gate ON gate.id = ? AND gate.task_id = line.task_id
+                        JOIN gate_evaluation evaluation
+                          ON evaluation.gate_id = gate.id AND evaluation.task_id = gate.task_id
+                         AND evaluation.outcome = 'satisfied'
+                         AND evaluation.policy_revision = gate.active_policy_revision
+                        JOIN gate_evaluation_input input
+                          ON input.evaluation_id = evaluation.id AND input.task_id = evaluation.task_id
+                         AND input.input_kind = 'review_line' AND input.input_id = line.id
+                         AND input.input_version = line.revision AND input.status = 'pass'
+                        WHERE line.id = ? AND line.latest_verdict = 'pass'
+                          AND line.current_result_execution_id IS NOT NULL
+                          AND evaluation.id = (
+                              SELECT latest.id FROM gate_evaluation latest
+                              WHERE latest.gate_id = gate.id
+                          ORDER BY latest.evaluated_at DESC, latest.id DESC LIMIT 1
+                          )
+                    )",
+                )
+                .bind(gate_id)
+                .bind(line_id)
+                .fetch_one(self.db.pool())
+                .await?;
+                !current_approval
+            } else {
+                false
+            };
+            // Closed work still exposes dependencies and approval evidence.
+            // Never probe its runtime, workspace or reviewer eligibility.
+            let (state, reason, blocker, allocation_eligible) = match unit.status {
+                WorkUnitStatus::Cancelled => ("cancelled", Some("WorkUnit is cancelled".to_owned()), None, false),
+                WorkUnitStatus::Completed if unit.requires_integration && !integration_succeeded =>
+                    ("awaiting_integration", Some("completed result requires explicit integration".to_owned()), None, false),
+                WorkUnitStatus::Completed => ("completed", None, None, false),
+                WorkUnitStatus::Open => {
+                    let correction_barrier =
+                        crate::review_range::correction_barrier::pending(&self.db, &unit.task_id, &unit.id).await?;
             let mut executor_wait = None;
             let (allocation_eligible, agent_unavailable) = match unit.assigned_actor.as_ref() {
                 Some(db::ActorRef::Agent(agent_id)) => {
@@ -319,14 +361,6 @@ impl TaskLifecycleService {
             } else {
                 true
             };
-            let integration_succeeded = if unit.requires_integration {
-                WorkUnitRepo::list_integrations(&*self.db, &unit.id)
-                    .await?
-                    .iter()
-                    .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success)
-            } else {
-                true
-            };
             let has_result_requirement: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM work_unit_result_requirement WHERE work_unit_id = ?)",
             )
@@ -383,56 +417,11 @@ impl TaskLifecycleService {
                 true
             };
             let review_barrier_message = review_barrier_messages.get(&unit.id).cloned();
-            let awaiting_review_approval = if let (Some(gate_id), Some(line_id)) = (
-                unit.review_approval_gate_id.as_deref(),
-                unit.review_approval_line_id.as_deref(),
-            ) {
-                let current_approval: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM work_unit_review_line line
-                        JOIN gate gate ON gate.id = ? AND gate.task_id = line.task_id
-                        JOIN gate_evaluation evaluation
-                          ON evaluation.gate_id = gate.id AND evaluation.task_id = gate.task_id
-                         AND evaluation.outcome = 'satisfied'
-                         AND evaluation.policy_revision = gate.active_policy_revision
-                        JOIN gate_evaluation_input input
-                          ON input.evaluation_id = evaluation.id AND input.task_id = evaluation.task_id
-                         AND input.input_kind = 'review_line' AND input.input_id = line.id
-                         AND input.input_version = line.revision AND input.status = 'pass'
-                        WHERE line.id = ? AND line.latest_verdict = 'pass'
-                          AND line.current_result_execution_id IS NOT NULL
-                          AND evaluation.id = (
-                              SELECT latest.id FROM gate_evaluation latest
-                              WHERE latest.gate_id = gate.id
-                          ORDER BY latest.evaluated_at DESC, latest.id DESC LIMIT 1
-                          )
-                    )",
-                )
-                .bind(gate_id)
-                .bind(line_id)
-                .fetch_one(self.db.pool())
-                .await?;
-                !current_approval
-            } else {
-                false
-            };
-            let (state, reason, blocker) = match unit.status {
-                WorkUnitStatus::Cancelled => ("cancelled", Some("WorkUnit is cancelled"), None),
-                WorkUnitStatus::Completed => {
-                    if unit.requires_integration && !integration_succeeded {
-                        (
-                            "awaiting_integration",
-                            Some("completed result requires explicit integration"),
-                            None,
-                        )
-                    } else {
-                        ("completed", None, None)
-                    }
-                }
-                WorkUnitStatus::Open if !active_execution_ids.is_empty() => {
+            let (state, reason, blocker) = match () {
+                () if !active_execution_ids.is_empty() => {
                     ("running", Some("an Execution is active"), None)
                 }
-                WorkUnitStatus::Open if !review_subject_ready => (
+                () if !review_subject_ready => (
                     "waiting_dependency",
                     Some(if frozen_range.is_some() {
                         "the range review checkpoint or its read-only checkout is not ready"
@@ -441,22 +430,22 @@ impl TaskLifecycleService {
                     }),
                     None,
                 ),
-                WorkUnitStatus::Open if awaiting_acceptance => (
+                () if awaiting_acceptance => (
                     "awaiting_acceptance",
                     Some("a completed Execution result awaits WorkUnit acceptance"),
                     None,
                 ),
-                WorkUnitStatus::Open if awaiting_review_approval => (
+                () if awaiting_review_approval => (
                     "awaiting_review_approval",
                     Some("the latest exact review line does not have a current satisfied Gate evaluation"),
                     None,
                 ),
-                WorkUnitStatus::Open if recovery_required_work_units.contains(&unit.id) => (
+                () if recovery_required_work_units.contains(&unit.id) => (
                     "awaiting_recovery",
                     Some("an exact interrupted attempt must be resumed or resolved before fresh work"),
                     None,
                 ),
-                WorkUnitStatus::Open if unit.assigned_actor.is_none() => (
+                () if unit.assigned_actor.is_none() => (
                     "unassigned",
                     Some("WorkUnit has no exact assigned Actor"),
                     Some((
@@ -464,7 +453,7 @@ impl TaskLifecycleService {
                         "WorkUnit has no exact assigned Actor; allocation is required",
                     )),
                 ),
-                WorkUnitStatus::Open
+                ()
                     if matches!(unit.assigned_actor, Some(db::ActorRef::Human(_))) =>
                 {
                     (
@@ -473,12 +462,12 @@ impl TaskLifecycleService {
                         None,
                     )
                 }
-                WorkUnitStatus::Open if agent_unavailable => (
+                () if agent_unavailable => (
                     "blocked",
                     Some("assigned Agent is missing or paused"),
                     Some(("agent_unavailable", "assigned Agent is missing or paused")),
                 ),
-                WorkUnitStatus::Open if !allocation_eligible => (
+                () if !allocation_eligible => (
                     "blocked",
                     Some("assigned Actor has no active TaskRole membership"),
                     Some((
@@ -486,17 +475,17 @@ impl TaskLifecycleService {
                         "assigned Actor has no active TaskRole membership",
                     )),
                 ),
-                WorkUnitStatus::Open if !unsatisfied_dependency_ids.is_empty() => (
+                () if !unsatisfied_dependency_ids.is_empty() => (
                     "waiting_dependency",
                     Some("one or more prerequisites are unsatisfied"),
                     None,
                 ),
-                WorkUnitStatus::Open if review_barrier_message.is_some() => (
+                () if review_barrier_message.is_some() => (
                     "awaiting_review_checkpoint",
                     review_barrier_message.as_deref(),
                     None,
                 ),
-                WorkUnitStatus::Open if correction_barrier.is_some() => {
+                () if correction_barrier.is_some() => {
                     let reason = if correction_barrier
                         .as_ref()
                         .is_some_and(|barrier| barrier.reason == "stale_integrated_base")
@@ -507,12 +496,12 @@ impl TaskLifecycleService {
                     };
                     ("waiting_dependency", Some(reason), None)
                 }
-                WorkUnitStatus::Open if executor_wait.is_some() => (
+                () if executor_wait.is_some() => (
                     "waiting_dependency",
                     executor_wait.as_deref(),
                     None,
                 ),
-                WorkUnitStatus::Open if !result_available => (
+                () if !result_available => (
                     "blocked",
                     Some("exact consumed result is not available"),
                     Some((
@@ -520,7 +509,7 @@ impl TaskLifecycleService {
                         "WorkUnit requires an exact completed source result",
                     )),
                 ),
-                WorkUnitStatus::Open if !workspace_ready => (
+                () if !workspace_ready => (
                     "blocked",
                     Some("repository Workspace is not prepared"),
                     Some((
@@ -528,7 +517,10 @@ impl TaskLifecycleService {
                         "repository WorkUnit Workspace must be prepared before launch",
                     )),
                 ),
-                WorkUnitStatus::Open => ("ready", None, None),
+                () => ("ready", None, None),
+            };
+                    (state, reason.map(str::to_owned), blocker, allocation_eligible)
+                }
             };
             if let Some((code, message)) = blocker {
                 fatal = true;
@@ -562,7 +554,7 @@ impl TaskLifecycleService {
                     awaiting_review_approval,
                 },
                 state: state.to_owned(),
-                reason: reason.map(str::to_owned),
+                reason,
             });
         }
 

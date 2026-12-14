@@ -758,6 +758,14 @@ pub enum WorkUnitProvenance {
     LegacyActor(String),
 }
 
+/// Task-scoped read projection. Never used as launch or integration authority.
+#[derive(Default)]
+pub struct WorkUnitFacts {
+    pub dependencies: Vec<WorkUnitDependency>,
+    pub running_ids: Vec<String>,
+    pub integrated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkUnitDependency {
     pub task_id: String,

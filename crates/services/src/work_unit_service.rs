@@ -38,6 +38,7 @@ pub struct WorkUnitReadiness {
     pub ready_for_allocation: bool,
     pub active_execution_ids: Vec<String>,
     pub unsatisfied_dependency_ids: Vec<String>,
+    pub dependencies: Vec<WorkUnitDependency>,
     pub awaiting_integration: bool,
     pub awaiting_acceptance: bool,
     pub awaiting_review_approval: bool,
@@ -1445,7 +1446,7 @@ impl WorkUnitService {
         id: &str,
     ) -> Result<WorkUnitReadiness> {
         let unit = self.get(source, id).await?;
-        self.readiness_for_unit(&unit, None).await
+        self.readiness_for_unit(&unit, None, None).await
     }
 
     /// The dependency barrier expands the whole Task graph. Read it once per
@@ -1465,10 +1466,11 @@ impl WorkUnitService {
         .await?
         .into_iter()
         .collect::<std::collections::HashSet<_>>();
+        let mut facts = self.db.task_work_unit_facts(task_id).await?;
         let mut result = Vec::with_capacity(units.len());
         for unit in units {
             let waiting = blocked.contains(&unit.id);
-            let readiness = self.readiness_for_unit(&unit, Some(waiting)).await?;
+            let readiness = self.readiness_for_unit(&unit, Some(waiting), Some(facts.remove(&unit.id).unwrap_or_default())).await?;
             result.push((unit, readiness));
         }
         Ok(result)
@@ -1478,14 +1480,18 @@ impl WorkUnitService {
         &self,
         unit: &WorkUnit,
         checkpoint_wait: Option<bool>,
+        facts: Option<db::WorkUnitFacts>,
     ) -> Result<WorkUnitReadiness> {
         let id = unit.id.as_str();
-        let dependencies = WorkUnitRepo::list_dependencies(&*self.db, id).await?;
-        let active_execution_ids = WorkUnitRepo::list_active_execution_ids(&*self.db, id).await?;
+        let (dependencies, active_execution_ids, integrated) = match facts {
+            Some(facts) => (facts.dependencies, facts.running_ids, Some(facts.integrated)),
+            None => (WorkUnitRepo::list_dependencies(&*self.db, id).await?,
+                WorkUnitRepo::list_active_execution_ids(&*self.db, id).await?, None),
+        };
         let unsatisfied_dependency_ids = dependencies
-            .into_iter()
+            .iter()
             .filter(|dependency| !dependency.satisfied)
-            .map(|dependency| dependency.depends_on_work_unit_id)
+            .map(|dependency| dependency.depends_on_work_unit_id.clone())
             .collect::<Vec<_>>();
         let awaiting_review_approval = if let (Some(gate_id), Some(line_id)) = (
             unit.review_approval_gate_id.as_deref(),
@@ -1522,14 +1528,17 @@ impl WorkUnitService {
         };
         let awaiting_integration = unit.status == WorkUnitStatus::Completed
             && unit.requires_integration
-            && !WorkUnitRepo::list_integrations(&*self.db, id)
-                .await?
-                .iter()
-                .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success);
+            && !match integrated {
+                Some(success) => success,
+                None => WorkUnitRepo::list_integrations(&*self.db, id)
+                    .await?.iter()
+                    .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success),
+            };
         // A closed unit cannot launch. Keep its dependency, approval and
         // integration evidence, but skip all launch-only lookups.
         if unit.status != WorkUnitStatus::Open {
             return Ok(WorkUnitReadiness {
+            dependencies,
                 runnable: false,
                 ready_for_allocation: false,
                 active_execution_ids,
@@ -1626,6 +1635,7 @@ impl WorkUnitService {
         let ready_for_allocation =
             scope_ready && (unit.assigned_actor.is_none() || !allocation_eligible);
         Ok(WorkUnitReadiness {
+            dependencies,
             runnable,
             ready_for_allocation,
             active_execution_ids,

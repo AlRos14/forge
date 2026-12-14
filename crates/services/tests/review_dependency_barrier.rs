@@ -2596,3 +2596,67 @@ async fn stale_unstarted_boundary_is_reserved_once_at_the_current_head() {
     .expect("chargeable reviews");
     assert_eq!(chargeable, vec![(head, "pending".to_owned())]);
 }
+
+#[tokio::test]
+async fn stale_policy_pass_refreshes_once_without_releasing_consumers() {
+    let repository = tempfile::tempdir().expect("repository tempdir");
+    let (base, boundary_head) = initialize_git_repository(repository.path());
+    let fixture = fixture_with(
+        ReviewRiskClass::R1,
+        Some(repository.path().to_path_buf()),
+        &base,
+        &boundary_head,
+    )
+    .await;
+    run_task_dispatch(&fixture).await;
+    publish_review(
+        &fixture,
+        &base,
+        &boundary_head,
+        &fixture.boundary_integration_id,
+        ReviewVerdict::Pass,
+    )
+    .await;
+    let (state, reason) = preflight_state(&fixture, &fixture.dependent_id).await;
+    assert_eq!(state, "ready", "{reason:?}");
+
+    let now = now_rfc3339();
+    ReviewPolicyRepo::write_task_review_policy(
+        &*fixture.db,
+        WriteTaskReviewPolicy {
+            task_id: fixture.task_id.clone(),
+            expected_revision: Some(fixture.policy_revision),
+            policy: policy_document(ReviewRiskClass::R1),
+            digest: digest('e'),
+            source: ReviewPolicySource::Owner,
+            created_by_user_id: fixture.owner_id.clone(),
+            gate_revisions: Vec::new(),
+            initial_bases: Vec::new(),
+            events: Vec::new(),
+            created_at: now,
+        },
+    )
+    .await
+    .expect("policy revision advances");
+    let (state, _) = preflight_state(&fixture, &fixture.dependent_id).await;
+    assert_eq!(state, "awaiting_review_checkpoint");
+    let scheduler = ReviewScheduler::new(
+        Arc::clone(&fixture.db),
+        std::env::temp_dir().join("forge-review-barrier"),
+    );
+    for _ in 0..4 {
+        scheduler.reconcile_task(&fixture.task_id).await.expect("policy refresh");
+    }
+    let attempts: Vec<(String, Option<String>, String)> = sqlx::query_as(
+        "SELECT head_commit,base_commit,state FROM review_checkpoint
+         WHERE task_id=? AND repo_id=? AND policy_revision=?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.repo_id)
+    .bind(fixture.policy_revision + 1)
+    .fetch_all(fixture.db.pool())
+    .await
+    .expect("refreshed review");
+    assert_eq!(attempts, vec![(boundary_head, Some(base), "pending".to_owned())]);
+    assert_eq!(preflight_state(&fixture, &fixture.dependent_id).await.0, "awaiting_review_checkpoint");
+}

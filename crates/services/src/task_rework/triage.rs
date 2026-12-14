@@ -514,9 +514,11 @@ impl TaskReworkService {
         });
         let context_bytes = serde_json::to_vec(&context)
             .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
-        if context_bytes.len() > 64 * 1024 {
+        // The input contains both the immutable report and the attributed
+        // ledger. Leave room for the rest of the 512 KiB runtime envelope.
+        if context_bytes.len() > 256 * 1024 {
             return Err(ServiceError::invalid_operation(
-                "range ReviewFindings context exceeds 64 KiB",
+                "range ReviewFindings context exceeds 256 KiB",
             ));
         }
         Ok(context)

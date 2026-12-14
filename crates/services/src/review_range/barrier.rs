@@ -45,6 +45,20 @@ pub async fn pending_blockers_for_task(
         .collect()
 }
 
+/// Distinct consumers, even when several plan keys pin the same repository.
+pub async fn waiting_by_repository(
+    db: &SqliteDb, task_id: &str,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let mut waiting = BTreeMap::<String, Vec<String>>::new();
+    for blocker in pending_blockers_for_task(db, task_id).await? {
+        let ids = waiting.entry(blocker.repo_id).or_default();
+        if ids.last() != Some(&blocker.work_unit_id) {
+            ids.push(blocker.work_unit_id);
+        }
+    }
+    Ok(waiting)
+}
+
 /// Preflight messages keyed by blocked WorkUnit. The message names the exact
 /// plan checkpoint and repository so a launch blocker is actionable without
 /// exposing any review content or provider data.

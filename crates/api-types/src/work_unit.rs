@@ -177,6 +177,12 @@ pub struct WorkUnitResponse {
     pub created_at: String,
     pub updated_at: String,
     pub readiness: WorkUnitReadinessResponse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub dependencies: Option<Vec<WorkUnitDependencyResponse>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub completed_execution_ids: Option<Vec<String>>,
     pub review_subject: Option<crate::ReviewSubjectResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

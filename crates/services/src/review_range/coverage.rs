@@ -436,6 +436,13 @@ impl ReviewCoverageService {
         Self { db, workspace_root }
     }
 
+    /// Operational counters are separate from the coverage digest and quorum.
+    pub async fn checkpoint_usage(&self, task_id: &str, repo_id: &str) -> Result<u32> {
+        Ok(sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chargeable_review_checkpoint WHERE task_id=? AND repo_id=?",
+        ).bind(task_id).bind(repo_id).fetch_one(self.db.pool()).await?)
+    }
+
     /// Coverage of one repository for `candidate`, or for the latest integrated
     /// head (the base when nothing was integrated).
     pub async fn compute(

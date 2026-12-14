@@ -8,6 +8,13 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- A plan prerequisite with a historical pass now gets an independent review
+  under the current policy. Range triage accepts up to 256 KiB of input and
+  recovers unstarted requests stranded by the previous 64 KiB input limit.
+  The output limit remains 64 KiB. Terminal context failures end the request.
+- Task lists batch dependencies, execution evidence and repository details.
+  Coverage reports separate checkpoint usage and blocked consumers from quorum.
+
 - Task Overview separates team progress from decisions, identifies the active
   model and work, and links unresolved P0/P1 findings to evidence. Review
   questions from earlier team authorizations appear as read-only history.

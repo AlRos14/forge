@@ -1001,15 +1001,7 @@ impl WorkUnitRepo for SqliteDb {
 
     async fn list_repository_ids(&self, work_unit_id: &str) -> Result<Vec<String>> {
         Ok(sqlx::query_scalar(
-            "SELECT scope.repo_id
-             FROM work_unit_repository scope
-             JOIN work_unit_repository_set_revision pin
-               ON pin.work_unit_id = scope.work_unit_id AND pin.task_id = scope.task_id
-             JOIN task_repository_set_revision_repo repository
-               ON repository.task_id = pin.task_id AND repository.revision = pin.revision
-              AND repository.repo_id = scope.repo_id
-             WHERE scope.work_unit_id = ?
-             ORDER BY repository.position, scope.repo_id",
+            &format!("SELECT scope.repo_id {SCOPE_FROM} WHERE scope.work_unit_id = ? ORDER BY repository.position, scope.repo_id"),
         )
         .bind(work_unit_id)
         .fetch_all(&self.pool)
@@ -1317,16 +1309,7 @@ impl WorkUnitRepo for SqliteDb {
 
     async fn list_dependencies(&self, id: &str) -> Result<Vec<WorkUnitDependency>> {
         let rows = sqlx::query(
-            "SELECT d.*, CASE WHEN p.status = 'completed'
-                   AND (p.requires_integration = 0 OR EXISTS (
-                       SELECT 1 FROM work_unit_integration i
-                       WHERE i.work_unit_id = p.id AND i.task_id = p.task_id
-                         AND i.outcome = 'success'
-                   )) THEN 1 ELSE 0 END AS satisfied
-             FROM work_unit_dependency d
-             JOIN work_unit p ON p.id = d.depends_on_work_unit_id AND p.task_id = d.task_id
-             WHERE d.work_unit_id = ?
-             ORDER BY d.depends_on_work_unit_id",
+            &format!("{DEPENDENCY_SELECT} WHERE d.work_unit_id = ? ORDER BY d.depends_on_work_unit_id"),
         )
         .bind(id)
         .fetch_all(&self.pool)
@@ -4136,4 +4119,51 @@ async fn transition_work_unit_inner(
     )?;
     tx.commit().await?;
     Ok(CollaborationWrite { record, event })
+}
+
+const DEPENDENCY_SELECT: &str = "SELECT d.*, CASE WHEN p.status = 'completed'
+                   AND (p.requires_integration = 0 OR EXISTS (
+                       SELECT 1 FROM work_unit_integration i
+                       WHERE i.work_unit_id = p.id AND i.task_id = p.task_id
+                         AND i.outcome = 'success'
+                   )) THEN 1 ELSE 0 END AS satisfied
+             FROM work_unit_dependency d
+             JOIN work_unit p ON p.id = d.depends_on_work_unit_id AND p.task_id = d.task_id";
+const SCOPE_FROM: &str = "FROM work_unit_repository scope
+             JOIN work_unit_repository_set_revision pin
+               ON pin.work_unit_id = scope.work_unit_id AND pin.task_id = scope.task_id
+             JOIN task_repository_set_revision_repo repository
+               ON repository.task_id = pin.task_id AND repository.revision = pin.revision
+              AND repository.repo_id = scope.repo_id";
+
+impl SqliteDb {
+    pub async fn task_work_unit_facts(
+        &self, task_id: &str,
+    ) -> Result<std::collections::HashMap<String, crate::WorkUnitFacts>> {
+        let mut facts = std::collections::HashMap::<String, crate::WorkUnitFacts>::new();
+        let mut tx = self.pool.begin().await?;
+        for row in sqlx::query(&format!("{DEPENDENCY_SELECT} WHERE d.task_id=? ORDER BY d.depends_on_work_unit_id"))
+            .bind(task_id).fetch_all(&mut *tx).await? {
+            let dependency = map_dependency(row)?;
+            facts.entry(dependency.work_unit_id.clone()).or_default().dependencies.push(dependency);
+        }
+        for (unit, id) in sqlx::query_as::<_, (String,String)>(
+            "SELECT work_unit_id,id FROM execution WHERE task_id=? AND work_unit_id IS NOT NULL
+             AND status='running' ORDER BY created_at,id",
+        ).bind(task_id).fetch_all(&mut *tx).await? {
+            facts.entry(unit).or_default().running_ids.push(id);
+        }
+        for unit in sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT work_unit_id FROM work_unit_integration WHERE task_id=? AND outcome='success'",
+        ).bind(task_id).fetch_all(&mut *tx).await? {
+            facts.entry(unit).or_default().integrated = true;
+        }
+        tx.commit().await?;
+        Ok(facts)
+    }
+
+    pub async fn task_work_unit_repositories(&self, task_id: &str) -> Result<Vec<(String,String)>> {
+        Ok(sqlx::query_as(&format!("SELECT scope.work_unit_id,scope.repo_id {SCOPE_FROM} WHERE scope.task_id = ? ORDER BY repository.position,scope.repo_id"))
+            .bind(task_id).fetch_all(&self.pool).await?)
+    }
 }

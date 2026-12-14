@@ -267,6 +267,7 @@ pub(crate) async fn get_review_coverage(
         })
         .map(|repo| repo.repo_id)
         .collect::<Vec<_>>();
+    let mut waiting = services::review_range::barrier::waiting_by_repository(&state.db, &params.task_id).await?;
     let mut responses = Vec::with_capacity(repositories.len());
     let mut policy_revision = None;
     for repo_id in repositories {
@@ -316,6 +317,8 @@ pub(crate) async fn get_review_coverage(
             })
             .collect();
         responses.push(api_types::RepoReviewCoverageResponse {
+            checkpoints_used: Some(service.checkpoint_usage(&params.task_id, &repo_id).await?),
+            waiting_work_unit_ids: Some(waiting.remove(&repo_id).unwrap_or_default()),
             repo_id: coverage.repo_id,
             status: coverage_status(coverage.status),
             reason_code: coverage.reason_code,

@@ -1,7 +1,5 @@
-//! Bounded automatic repair for the one known commit-range ReviewFindings
-//! prompt/schema mismatch. This module never mutates the failed request,
-//! execution, wake or response. It creates a separate review_findings request
-//! linked by an immutable one-repair ledger.
+//! Recovery of pre-start context failures and bounded schema repairs.
+//! A turn that reached execution can only be retried through the repair ledger.
 use super::*;
 use db::{
     ReviewFindingsRetryBinding, REVIEW_FINDINGS_SCHEMA3_PROMPT_FAILURE_CODE,
@@ -16,6 +14,58 @@ fn is_known_range_schema3_failure(request: &db::TaskCoordinationRequest) -> bool
 }
 
 impl TaskCoordinationService {
+    /// The old 64 KiB input check could strand a charged request before
+    /// reserving any Execution. Reuse its original wake only while the exact
+    /// report and grant are current. The new limit has a distinct error.
+    pub(super) async fn recover_unstarted_range_contexts(&self, limit: i64) -> Result<usize> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT w.id FROM task_coordination_request r
+             JOIN orchestrator_wake w ON w.id=r.wake_id AND w.task_id=r.task_id
+             WHERE r.kind='review_findings' AND r.state='requested'
+               AND r.execution_id IS NULL AND w.state='failed' AND w.attempt_count=0
+               AND w.current_attempt IS NULL AND w.last_error=?
+               AND NOT EXISTS (SELECT 1 FROM orchestrator_wake_execution e WHERE e.wake_id=w.id)
+               AND NOT EXISTS (SELECT 1 FROM project_plan_batch_coordination_request b WHERE b.request_id=r.id)
+               AND EXISTS (
+                 SELECT 1 FROM task_review_coordination_source_current s
+                 JOIN task_coordination c ON c.task_id=s.task_id
+                 WHERE s.task_id=r.task_id AND s.report_id=r.review_report_artifact_id
+                   AND s.report_digest=r.review_report_digest
+                   AND s.producer_execution_id=r.review_producer_execution_id
+                   AND s.authorization_version=r.authorization_version
+                   AND c.coordinator_task_role_id=w.task_role_id
+                   AND c.coordinator_actor_id=w.actor_id AND c.coordinator_actor_kind=w.actor_kind
+               )
+             ORDER BY r.created_at,r.id LIMIT ?",
+        )
+        .bind("orchestrator context load failed: invalid operation: range ReviewFindings context exceeds 64 KiB")
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut recovered = 0;
+        for id in ids {
+            let now = now_rfc3339();
+            if db::OrchestratorWakeRepo::transition_orchestrator_wake(
+                &*self.db,
+                db::TransitionOrchestratorWake {
+                    id,
+                    expected_state: Some(db::OrchestratorWakeState::Failed),
+                    lease_owner: None,
+                    state: db::OrchestratorWakeState::Pending,
+                    available_at: Some(now.clone()),
+                    current_attempt: None,
+                    last_error: None,
+                    updated_at: now,
+                },
+            )
+            .await?
+            {
+                recovered += 1;
+            }
+        }
+        Ok(recovered)
+    }
+
     /// Reconcile at most `limit` known failed range ReviewFindings requests.
     /// The ledger makes this idempotent and bounded to one successor per source.
     pub(crate) async fn process_failed_range_review_findings_retries(

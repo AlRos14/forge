@@ -239,6 +239,12 @@ pub struct ReviewCoverageRangeResponse {
 #[ts(export)]
 pub struct RepoReviewCoverageResponse {
     pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checkpoints_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub waiting_work_unit_ids: Option<Vec<String>>,
     pub status: ReviewCoverageStatus,
     pub reason_code: Option<String>,
     #[ts(type = "number")]

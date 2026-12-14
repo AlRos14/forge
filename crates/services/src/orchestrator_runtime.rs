@@ -2227,7 +2227,9 @@ impl OrchestratorRuntime {
                     ServiceError::InvalidOperation { .. }
                     | ServiceError::AuthorizationDenied { .. }
                     | ServiceError::NotFound { .. }
-                    | ServiceError::Conflict(_) => self.fail_wake(&wake, &reason).await?,
+                    | ServiceError::Conflict(_) => {
+                        self.fail_context(&wake, coordination_request.as_ref(), &reason).await?
+                    }
                     transient => {
                         self.defer_wake(
                             &wake,
@@ -2243,8 +2245,9 @@ impl OrchestratorRuntime {
             ServiceError::invalid_operation(format!("serialize orchestrator context: {error}"))
         })?;
         if context_bytes.len() > MAX_CONTEXT_BYTES {
-            self.fail_wake(
+            self.fail_context(
                 &wake,
+                coordination_request.as_ref(),
                 "orchestrator context exceeds the 512 KiB policy limit",
             )
             .await?;
@@ -4322,6 +4325,23 @@ impl OrchestratorRuntime {
         )
         .await?;
         Ok(())
+    }
+
+    async fn fail_context(
+        &self,
+        wake: &OrchestratorWake,
+        request: Option<&db::TaskCoordinationRequest>,
+        reason: &str,
+    ) -> Result<()> {
+        if let Some(request) = request {
+            crate::task_coordination::TaskCoordinationService::new(
+                Arc::clone(&self.db),
+                Arc::clone(&self.event_bus),
+            )
+            .mark_request_failed(request, "coordination.context_invalid", reason)
+            .await?;
+        }
+        self.fail_wake(wake, reason).await
     }
 
     async fn fail_wake(&self, wake: &OrchestratorWake, reason: &str) -> Result<()> {

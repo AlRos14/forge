@@ -228,3 +228,27 @@ impl WorkUnitRepositoryIntegrationRepo for SqliteDb {
         Ok(updated)
     }
 }
+
+impl SqliteDb {
+    pub async fn task_repository_integrations(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<WorkUnitRepositoryIntegration>> {
+        sqlx::query(
+            "SELECT integration.*
+             FROM work_unit_repository_integration integration
+             LEFT JOIN task_repository_set_revision_repo repository
+               ON repository.task_id = integration.task_id
+              AND repository.revision = integration.repository_set_revision
+              AND repository.repo_id = integration.repo_id
+             WHERE integration.task_id = ?
+             ORDER BY repository.position, integration.repo_id, integration.started_at, integration.id",
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(map_repository_integration)
+        .collect()
+    }
+}

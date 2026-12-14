@@ -410,7 +410,8 @@ impl ReviewScheduler {
                 .await?;
         if coverage.status == super::ReviewCoverageStatus::Unchanged
             || (coverage.frontier_commit.as_deref() == Some(head.as_str())
-                && coverage.ranges.iter().any(|range| range.valid_edge))
+                && coverage.ranges.iter().any(|range| range.valid_edge)
+                && !self.needs_policy_refresh(&checkpoint.task_id, &checkpoint.repo_id, &head, policy.revision, &latest).await?)
         {
             let now = db::now_rfc3339();
             let event = review_event(
@@ -847,6 +848,39 @@ impl ReviewScheduler {
         .await?)
     }
 
+    // Coverage counts historical reviewed edges. A plan prerequisite instead
+    // needs a passing path under the current policy. Refresh once from the
+    // pinned base when the only pass at this head predates that policy.
+    async fn needs_policy_refresh(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        head: &str,
+        revision: i64,
+        rows: &ReviewCoverageRows,
+    ) -> Result<bool> {
+        if rows.checkpoints.iter().any(|c| {
+            c.head_commit == head && c.policy_revision == revision
+                && !matches!(c.state, ReviewCheckpointState::Blocked | ReviewCheckpointState::Superseded)
+        }) || !rows.checkpoints.iter().any(|c| {
+            c.head_commit == head && c.policy_revision < revision
+                && c.state == ReviewCheckpointState::Reviewed
+                && rows.reports.iter().any(|report| {
+                    report.checkpoint_id == c.id && report.verdict == db::ReviewVerdict::Pass
+                })
+        }) {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM review_plan_checkpoint_candidate_barrier
+             WHERE task_id=? AND repo_id=? AND reviewed_pass=0)",
+        )
+        .bind(task_id)
+        .bind(repo_id)
+        .fetch_one(self.db.pool())
+        .await?)
+    }
+
     async fn automatic_trigger(
         &self,
         task_id: &str,
@@ -877,6 +911,13 @@ impl ReviewScheduler {
             }
             return Ok(None);
         };
+
+        if frontier == latest_head && self
+            .needs_policy_refresh(task_id, repo_id, latest_head, policy.revision, rows)
+            .await?
+        {
+            return Ok(Some((ReviewCheckpointReason::AfterWorkUnit, latest_head.to_owned())));
+        }
 
         let plan_checkpoints = self.db.list_active_review_plan_checkpoints(task_id).await?;
         if !plan_checkpoints.is_empty() {
@@ -1087,7 +1128,10 @@ impl ReviewScheduler {
         let coverage = coverage_service
             .compute(task_id, repo_id, Some(head))
             .await?;
+        let refresh = coverage.frontier_commit.as_deref() == Some(head)
+            && self.needs_policy_refresh(task_id, repo_id, head, policy.revision, &rows).await?;
         if existing_checkpoint.is_none()
+            && !refresh
             && reason != ReviewCheckpointReason::Recheck
             && (coverage.status == super::ReviewCoverageStatus::Unchanged
                 || (coverage.frontier_commit.as_deref() == Some(head)
@@ -1123,6 +1167,9 @@ impl ReviewScheduler {
                     .or(coverage.base_commit.as_deref())
                     .map(str::to_owned)
             });
+        if refresh {
+            base_commit.clone_from(&coverage.base_commit);
+        }
         // Select the full correction/recovery range before choosing its
         // independent reviewer, not only when freezing the range afterward.
         if reason != ReviewCheckpointReason::Recheck {

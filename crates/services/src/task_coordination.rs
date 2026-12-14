@@ -2296,7 +2296,8 @@ impl TaskCoordinationService {
         let retried = self
             .process_failed_range_review_findings_retries(limit)
             .await?;
-        let recovered = self.recover_triaged_range_reports(limit).await?;
+        let recovered = self.recover_triaged_range_reports(limit).await?
+            + self.recover_unstarted_range_contexts(limit).await?;
         let rows = sqlx::query(
             "SELECT source.report_id,source.task_id
              FROM task_review_coordination_source_current source
