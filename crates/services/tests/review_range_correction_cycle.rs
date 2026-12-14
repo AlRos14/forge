@@ -1639,6 +1639,7 @@ async fn complete_correction_result(
         .expect("correction auto-completes through the existing service")
         .expect("correction completion is eligible");
     assert_eq!(completed.status, WorkUnitStatus::Completed);
+    assert_eq!(completed.id, correction_id);
     correction_sha
 }
 
@@ -3244,6 +3245,7 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     )
     .await
     .unwrap();
+    let task=TaskRepo::get_by_id(&*f.db,&f.task_id,false).await.unwrap().unwrap();
     let output=serde_json::json!({"schema_version":1,"request_id":request.id,"task_id":f.task_id,"task_version":task.version,"authorization_version":c.authorization_version,"team_digest":c.team_digest,"envelope_digest":c.envelope_digest,"objective_digest":request.objective_digest,
         "work_units":[{"key":"reconcile","title":"Reconcile the exact integration conflict","scope":"Preserve original correction and later Task changes","role":"implementer","assigned_actor":{"kind":"agent","id":f.implementer_id},"parent_key":null,"depends_on":[],"requires_integration":true,"execution_instructions":format!("Merge {source} in this isolated workspace, reconcile conflicts and preserve its ancestry and later Task changes."),"review_subject_key":null,"acceptance":[],"artifact_inputs":[],"repository_ids":[f.repo_id]}],
         "review_policy_digest":digest('f'),"review_checkpoints":[{"key":"recovered-boundary","after_work_unit_keys":["reconcile"],"repository_ids":[f.repo_id],"reason":"Independent review of reconciled security boundary"}]
@@ -3315,7 +3317,7 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
         &recovered_integration,
         ReviewVerdict::Pass,
         None,
-        &[(finding, ReviewResolutionOutcome::Resolved)],
+        &[(finding, ReviewResolutionOutcome::Fixed)],
     )
     .await;
     service.process_integration_recoveries(10).await.unwrap();
