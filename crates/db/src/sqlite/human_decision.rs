@@ -447,6 +447,22 @@ impl HumanDecisionRepo for SqliteDb {
         event: Option<CreateDomainEvent>,
     ) -> Result<HumanDecisionWrite> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // A range answer from an earlier authorization cannot create a
+        // continuation. Keep the question as evidence instead of saving an
+        // apparently successful answer that can never be applied.
+        let stale_range: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM human_decision_request d
+             JOIN task_coordination c ON c.task_id=d.task_id
+             WHERE d.id=? AND d.state='open' AND d.source_kind='coordination_request'
+               AND json_extract(d.resume_binding_json,'$.source_subject.kind')='commit_range'
+               AND d.authorization_version <> c.authorization_version)",
+        )
+        .bind(&input.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if stale_range {
+            return Err(DbError::VersionConflict);
+        }
         let updated = sqlx::query(
             "UPDATE human_decision_request SET
                 state = 'answered', answered_option_id = ?, answered_by_user_id = ?,

@@ -462,3 +462,20 @@ full frozen contract to the fresh attempt. No report verdict or failed attempt
 is rewritten. Result capture for already-running work remains separate from the
 failure-budget fence on new admission and Provider Start. INV-016, INV-017,
 INV-018, INV-030 and INV-038 remain binding.
+
+### Automatic worker and review recovery (V212)
+
+The durable failure policy must grant rework before the dispatcher considers a
+confirmed OpenCode socket reset. Only a system-recorded terminal transport
+failure on the latest assigned repository worker with an accepted Start, exact
+active native session, unchanged profile, running dispatch and current
+prepare-and-execute authorization qualifies. The admission transaction
+revalidates these facts and the authorization-bound follow-up key. The ordinary
+workspace, capacity, membership, retry, session and provider checks still apply.
+No new external permission or review authority is inferred. Quota handling
+continues to require its own typed routing evidence.
+
+Automatic plan boundaries use the current integrated delta to avoid repeatedly
+reserving an obsolete head. The scheduler and coordination overview use the
+same chargeable checkpoint view. All original records remain auditable.
+Touched invariants are INV-008, INV-010, INV-016–018, INV-030, INV-033 and INV-038.

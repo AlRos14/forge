@@ -1160,15 +1160,31 @@ impl TaskCoordinationService {
             .await?;
         let checkpoint_budgets: Vec<(String, i64, i64)> = sqlx::query_as(
             "SELECT repository.name,COUNT(*),json_extract(policy.policy_json,'$.max_checkpoints_per_repo')
-             FROM review_checkpoint checkpoint JOIN repo repository ON repository.id=checkpoint.repo_id
+             FROM chargeable_review_checkpoint checkpoint JOIN repo repository ON repository.id=checkpoint.repo_id
              JOIN task_review_policy_revision policy ON policy.task_id=checkpoint.task_id AND policy.state='current'
              WHERE checkpoint.task_id=? GROUP BY checkpoint.repo_id
              HAVING COUNT(*)>=json_extract(policy.policy_json,'$.max_checkpoints_per_repo')",
         ).bind(&task.id).fetch_all(self.db.pool()).await?;
+        if lifecycle.reason_kind.as_deref() == Some("executor_failed") {
+            if let Some((attempt, budget, retry_at)) = sqlx::query_as::<_, (i64, i64, String)>(
+                "SELECT attempt_number, retry_budget, retry_at FROM worker_transport_recovery WHERE task_id=?",
+            )
+            .bind(&task.id)
+            .fetch_optional(self.db.pool())
+            .await?
+            {
+                blockers.push(CoordinationBlocker {
+                    code: "execution.transport_recovery".to_owned(),
+                    message: format!("Worker connection lost. Same-session retry {attempt}/{budget} is eligible from {retry_at} UTC. Dispatch checks current capacity and permissions."),
+                    task_role_id: None,
+                    actor_ref: None,
+                });
+            }
+        }
         for (repository, used, limit) in checkpoint_budgets {
             blockers.push(CoordinationBlocker {
                 code: "review.checkpoint.limit_reached".to_owned(),
-                message: format!("{repository}: review checkpoint budget exhausted ({used}/{limit}). Open the Task review policy to raise the limit. Existing reviews and counters are preserved."),
+                message: format!("{repository}: review checkpoint budget exhausted ({used}/{limit}). Inspect the review policy and remaining work. Cancelled, unstarted automatic review reservations are excluded."),
                 task_role_id: None,
                 actor_ref: None,
             });
@@ -4639,7 +4655,7 @@ impl TaskCoordinationService {
                     r#"You are the selected Task coordinator triaging one exact commit-range ReviewReport. Forge reviews integrated repository ranges; WorkUnits are not reviewed one by one. This read-only turn cannot change the report, commits, workspace, attribution, Gate, or reviewer.
 Return exactly one JSON object matching:
 {{"schema_version":3,"request_id":{request_id},"task_id":{task_id},"authorization_version":{authorization_version},"range_review":{{"review_report_artifact_id":{report_id},"report_digest":{report_digest},"findings":[{{"finding_id":"exact id","disposition":"correct|recheck|human|defer","rationale":"1..2048 bytes","instructions":"required for correct; otherwise optional"}}]}},"outputs":[]}}
-Every P0/P1 finding in context needs exactly one correct, recheck, or human disposition. P2/P3 may also use defer. Omit P2/P3 entries you do not need to triage. A correct decision requires bounded actionable instructions; Forge groups corrections by the WorkUnit author of the attributed lines and starts them from the current integrated HEAD. Recheck asks Forge to schedule the same range again. Human identifies the concrete decision needed. Do not include micro_fix.
+Every P0/P1 finding in context needs exactly one correct, recheck, or human disposition. P2/P3 may also use defer. Omit P2/P3 entries you do not need to triage. A correct decision requires bounded actionable instructions; Forge groups corrections by the WorkUnit author of the attributed lines and starts them from the current integrated HEAD. Recheck asks Forge to schedule the same range again. Use human only for an unresolved scope, product, risk or permission decision. Routine defects stay with the team. In the rationale state the decision in plain language, your recommendation, the consequence of waiting, and the evidence still needed. Distinguish a prior correction approval from permission for a real external write. Never ask again for an unchanged implementation choice. Never imply that a correction grants external authority. Do not include micro_fix.
 The outputs array may contain up to 4 entries and may use {output_kinds}; request_range_review uses only an exact writable repo_id and a 1..1024 byte reason, with no commit or reviewer. {outputs_gate}
 Exact report: {report_id} ({report_digest})
 Exact range context (nested at `review_findings`): {context}"#,

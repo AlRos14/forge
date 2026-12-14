@@ -129,6 +129,7 @@ impl TaskDispatcher {
     async fn check_once_inner(&self) -> Result<u64> {
         let pending_starts = Box::pin(self.recover_pending_provider_starts()).await?;
         let auto_recovered = Box::pin(self.recover_auto_cancelled_work_unit_executions()).await?;
+        let transport_resumed = Box::pin(self.resume_interrupted_workers()).await?;
         let plan_service =
             ProjectPlanService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
         let project_plan_requests = Box::pin(plan_service.check_once()).await?;
@@ -141,6 +142,7 @@ impl TaskDispatcher {
         let dispatched = pending_starts
             + dispatched_units
             + auto_recovered
+            + transport_resumed
             + project_plan_requests
             + fallback_resolutions
             + integrated_units;

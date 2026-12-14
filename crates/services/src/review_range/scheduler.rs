@@ -968,8 +968,15 @@ impl ReviewScheduler {
                                 }
                             }
                         }
-                        if head != frontier {
-                            return Ok(Some((ReviewCheckpointReason::AfterWorkUnit, head)));
+                        // A pending automatic review of an older boundary would
+                        // be cancelled as stale on the very next tick. Include
+                        // the outstanding boundary in the current delta even
+                        // while downstream consumers have other prerequisites.
+                        if head != frontier && latest_head != frontier {
+                            return Ok(Some((
+                                ReviewCheckpointReason::AfterWorkUnit,
+                                latest_head.to_owned(),
+                            )));
                         }
                     }
                 }
@@ -1800,7 +1807,7 @@ impl ReviewScheduler {
 
     async fn checkpoint_count(&self, task_id: &str, repo_id: &str) -> Result<i64> {
         Ok(sqlx::query_scalar(
-            "SELECT COUNT(*) FROM review_checkpoint WHERE task_id = ? AND repo_id = ?",
+            "SELECT COUNT(*) FROM chargeable_review_checkpoint WHERE task_id = ? AND repo_id = ?",
         )
         .bind(task_id)
         .bind(repo_id)

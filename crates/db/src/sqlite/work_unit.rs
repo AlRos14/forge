@@ -2892,6 +2892,28 @@ impl WorkUnitExecutionRepo for SqliteDb {
         // its automatic wake or an explicit Human probe wins admission.
         // Receipt replays above remain valid; a different key cannot fork it.
         if let Some(receipt) = input.follow_up_receipt.as_ref() {
+            if receipt.idempotency_key.starts_with("transport-resume:") {
+                let authorized: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM worker_transport_recovery
+                     WHERE execution_id=? AND task_id=? AND work_unit_id=?
+                       AND harness_session_id=? AND agent_id=?
+                       AND profile_id=json_extract(?, '$.profile_id')
+                       AND 'transport-resume:' || authorization_version || ':' || execution_id = ?
+                       AND retry_at <= datetime('now'))",
+                )
+                .bind(&receipt.parent_execution_id)
+                .bind(task_id)
+                .bind(&admission.work_unit_id)
+                .bind(&admission.execution.harness_session_id)
+                .bind(&admission.execution.agent_id)
+                .bind(&admission.execution.executor_config_snapshot_json)
+                .bind(&receipt.idempotency_key)
+                .fetch_one(&mut *tx)
+                .await?;
+                if !authorized {
+                    return Err(DbError::VersionConflict);
+                }
+            }
             let duplicate_availability_child: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM execution parent
                  JOIN execution child ON child.parent_execution_id=parent.id

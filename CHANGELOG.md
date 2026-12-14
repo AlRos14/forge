@@ -8,6 +8,13 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- V212 schedules outstanding plan reviews at the current integrated revision
+  and releases only superseded, unstarted automatic reviewer reservations.
+  Historical attempts are preserved. The dispatcher can resume a confirmed
+  OpenCode socket reset on the exact native worker session within retry policy.
+- **Breaking:** answering a range question from an older coordination
+  authorization returns HTTP 409. It can no longer save an unusable answer.
+
 - Following up an exact WorkUnit after selecting a different profile for the
   same Agent and harness now starts a fresh session with the retained original
   instructions. Prior sessions and failed attempts remain unchanged; ordinary

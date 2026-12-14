@@ -5,6 +5,50 @@ use crate::{Result, ServiceError};
 use super::TaskDispatcher;
 
 impl TaskDispatcher {
+    /// Recover confirmed OpenCode transport resets only after the failure
+    /// policy has durably granted rework. Admission rechecks the full view
+    /// under the SQLite writer lock before clearing the exact lifecycle block.
+    pub(super) async fn resume_interrupted_workers(&self) -> Result<u64> {
+        let sources: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT execution_id, agent_id, authorization_version FROM worker_transport_recovery
+             WHERE retry_at <= datetime('now') ORDER BY retry_at, execution_id LIMIT 32",
+        )
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut started = 0;
+        for (parent, agent_id, version) in sources {
+            if self.is_stopped() {
+                break;
+            }
+            let Some(agent) = AgentRepo::get_by_id(&*self.db, &agent_id).await? else {
+                continue;
+            };
+            if !crate::agent_capacity::has_running_execution_capacity(&self.db, &agent).await? {
+                continue;
+            }
+            let result = async {
+                let launch = self.task_service.follow_up_execution(
+                    parent.clone(),
+                    "The OpenCode connection was interrupted. Resume the same authorized work in this session. Inspect retained changes and receipts first. Preserve existing results. Do not repeat external operations or change scope, permissions or review criteria.".to_owned(),
+                    Some(agent_id),
+                    None,
+                    format!("transport-resume:{version}:{parent}"),
+                ).await?;
+                if launch.idempotent_replay {
+                    return Ok::<bool, ServiceError>(false);
+                }
+                self.task_service.start_execution(launch.execution.id).await.map(|start| start.accepted)
+            }.await;
+            match result {
+                Ok(true) => started += 1,
+                Ok(false) => {}
+                Err(error) => tracing::warn!(parent, %error, "exact worker transport recovery deferred"),
+            }
+        }
+        Ok(started)
+    }
+
+
     /// Finish admitted Agent WorkUnit Starts that were durably committed but
     /// have not yet crossed the provider boundary. The provider attempt
     /// receipt fences concurrent ticks and uncertain responses.

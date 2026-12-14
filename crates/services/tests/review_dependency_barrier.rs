@@ -2486,3 +2486,71 @@ async fn later_independent_integration_schedules_the_latest_head_before_dependen
         .await
         .expect("the latest-head pass releases the dependent Execution");
 }
+
+#[tokio::test]
+async fn stale_unstarted_boundary_is_reserved_once_at_the_current_head() {
+    let repository = tempfile::tempdir().expect("repository tempdir");
+    let (base, boundary) = initialize_git_repository(repository.path());
+    let fixture = fixture_with(
+        ReviewRiskClass::R2,
+        Some(repository.path().to_path_buf()),
+        &base,
+        &boundary,
+    )
+    .await;
+    let consumer = WorkUnitRepo::get_by_id(&*fixture.db, &fixture.dependent_id)
+        .await
+        .expect("consumer lookup")
+        .expect("consumer present");
+    let owner = ActorRef::Human(fixture.owner_id.clone());
+    WorkUnitRepo::add_dependency(
+        &*fixture.db,
+        AddWorkUnitDependency {
+            work_unit_id: consumer.id.clone(),
+            depends_on_work_unit_id: fixture.independent_id.clone(),
+            expected_version: consumer.version,
+            created_by: owner.clone(),
+            created_at: now_rfc3339(),
+        },
+        event(
+            "work_unit.dependency_added",
+            "work_unit",
+            &consumer.id,
+            &fixture.task_id,
+            &owner,
+        ),
+    )
+    .await
+    .expect("consumer still waits on another prerequisite");
+    run_task_dispatch(&fixture).await;
+    let scheduler = ReviewScheduler::new(
+        Arc::clone(&fixture.db),
+        std::env::temp_dir().join("forge-review-barrier"),
+    );
+    scheduler.reconcile_task(&fixture.task_id).await.expect("first reservation");
+    let head = commit_git_file(repository.path(), "later.txt", "later\n", "independent delta");
+    let (unit, execution, workspace, branch) =
+        completed_repository_work_unit(&fixture, "Independent delta", &boundary, &head).await;
+    integrate_work_unit_success(
+        &fixture, &unit, &execution, &workspace, &branch, &head, &boundary, &head,
+        &format!("independent:{}", fixture.task_id),
+    )
+    .await;
+    for _ in 0..4 {
+        scheduler.reconcile_task(&fixture.task_id).await.expect("repeat reconciliation");
+    }
+    let history: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_checkpoint WHERE task_id=?")
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("history");
+    assert_eq!(history, 2, "one cancelled reservation and one current review");
+    let chargeable: Vec<(String, String)> = sqlx::query_as(
+        "SELECT head_commit,state FROM chargeable_review_checkpoint WHERE task_id=?",
+    )
+    .bind(&fixture.task_id)
+    .fetch_all(fixture.db.pool())
+    .await
+    .expect("chargeable reviews");
+    assert_eq!(chargeable, vec![(head, "pending".to_owned())]);
+}

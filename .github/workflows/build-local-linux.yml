@@ -84,6 +84,10 @@ jobs:
             forge-linux-x86_64.tar.gz
             forge-linux-x86_64.tar.gz.sha256
           retention-days: 7
+      - name: Current-head reservation and review barriers
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: cargo test --locked -p services --test review_dependency_barrier
       - name: Coordinator availability regression tests
         env:
           FORGE_SKIP_WEB_BUILD: '1'

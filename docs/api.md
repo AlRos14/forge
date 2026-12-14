@@ -1230,3 +1230,17 @@ Task grants and counters are preserved. Failure policy v4 budgets are
 `review_request_changes=16`, `validation_failed=12`, `execution_failed=32`,
 `work_unit_integration_failed=8`, `task_merge_failed=1`; old receipts remain
 immutable and an old exhaustion requires its existing exact retry-override flow.
+
+### Recovery and decision visibility
+
+A coordination blocker with code `execution.transport_recovery` describes a
+same-session recovery candidate, its failure budget and earliest retry time in
+UTC. Only an admitted Execution indicates active work. A checkpoint reservation
+superseded before an automatic plan reviewer starts is excluded from the
+repository limit when its cancelled WorkUnit has no Execution, report or manual
+request. The checkpoint history remains complete.
+
+Answering a commit-range question from a previous coordination authorization
+returns HTTP 409 without storing an answer. Clients should retain that question
+for context and present the applicable request separately. Reauthorization
+does not transfer a prior answer or grant permission for external actions.

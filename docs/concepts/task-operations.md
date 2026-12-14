@@ -183,3 +183,17 @@ terminal event. Historical events do not need to be traversed during idle polls;
 durable recovery and original-event replay retain their existing authority.
 Task execution statistics project only their required fields, avoiding copies
 of frozen prompts and configuration while retaining the same counts and usage.
+
+### Interrupted workers and outstanding reviews
+
+A confirmed OpenCode socket reset can resume automatically on the same native
+session after 30 seconds per consumed failure attempt, up to five minutes.
+This requires a running authorized team and a rework receipt with budget left.
+A pending retry is separate from active work. An uncertain provider start,
+changed assignment or session, or revoked authorization prevents this recovery.
+
+Forge keeps cancelled review reservations in history. A superseded automatic
+plan review with a cancelled reviewer and no request, Execution or report
+releases its reservation. An actual attempt still counts. New automatic plan
+reviews cover the latest integrated revision. The independent reviewer still
+has to resolve findings before the relevant dependent work can start.
