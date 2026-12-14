@@ -3423,7 +3423,10 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     .fetch_one(f.db.pool())
     .await
     .unwrap();
-    assert!(retains_boundary_contributor, "reviewer independence must cover the full frozen range, including the original boundary");
+    assert!(
+        retains_boundary_contributor,
+        "reviewer independence must cover the full frozen range, including the original boundary"
+    );
     publish_range_review(
         &f,
         &f.base_commit,
