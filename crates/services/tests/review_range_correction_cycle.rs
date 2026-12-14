@@ -167,6 +167,10 @@ async fn authorized_agent_execution_snapshot(db: &SqliteDb, agent_id: &str) -> S
 }
 
 async fn fixture() -> CycleFixture {
+    fixture_with_reviewer_executor("shell").await
+}
+
+async fn fixture_with_reviewer_executor(reviewer_executor: &str) -> CycleFixture {
     let repo_dir = tempfile::tempdir().expect("repository tempdir");
     let workspace_root = tempfile::tempdir().expect("workspace tempdir");
     let (base_commit, boundary_head) = initialize_git_repository(repo_dir.path());
@@ -219,7 +223,7 @@ async fn fixture() -> CycleFixture {
             id: daemon_id.clone(),
             last_report_at: now.clone(),
             status: DaemonStatus::Online,
-            detected_clis_json: r#"[{"kind":"shell","availability":"authenticated"}]"#.to_owned(),
+            detected_clis_json: r#"[{"kind":"shell","availability":"authenticated"},{"kind":"codex","availability":"authenticated"}]"#.to_owned(),
             labels_json: None,
             updated_at: now.clone(),
         },
@@ -322,7 +326,7 @@ async fn fixture() -> CycleFixture {
             id: reviewer_id.clone(),
             name: "Cycle reviewer".to_owned(),
             description: None,
-            executor_type: "shell".to_owned(),
+            executor_type: reviewer_executor.to_owned(),
             model: None,
             reasoning_effort: None,
             permission_policy: None,
@@ -3543,7 +3547,7 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
 
 #[tokio::test]
 async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject() {
-    let f = fixture().await;
+    let f = fixture_with_reviewer_executor("codex").await;
     let setup_event = DomainEventRepo::append_event(
         &*f.db,
         event(
@@ -3565,9 +3569,13 @@ async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject()
         &f.boundary_integration_id,
     )
     .await;
-    work_unit_service(&f).prepare_workspace_group(
-        services::collaboration_service::CollaborationActorSource::Human(f.owner_id.clone()), &review_unit_id,
-    ).await.unwrap();
+    work_unit_service(&f)
+        .prepare_workspace_group(
+            services::collaboration_service::CollaborationActorSource::Human(f.owner_id.clone()),
+            &review_unit_id,
+        )
+        .await
+        .unwrap();
     let service = task_service(&f);
     let first = service
         .launch_work_unit_execution(
@@ -3680,7 +3688,7 @@ async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject()
     assert!(
         child
             .execution
-            .executor_config_snapshot_json
+            .summary
             .as_deref()
             .unwrap_or_default()
             .contains("REPAIR YOUR INVALID REVIEW REPORT"),
