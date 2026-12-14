@@ -1308,9 +1308,9 @@ impl WorkUnitRepo for SqliteDb {
     }
 
     async fn list_dependencies(&self, id: &str) -> Result<Vec<WorkUnitDependency>> {
-        let rows = sqlx::query(
-            &format!("{DEPENDENCY_SELECT} WHERE d.work_unit_id = ? ORDER BY d.depends_on_work_unit_id"),
-        )
+        let rows = sqlx::query(&format!(
+            "{DEPENDENCY_SELECT} WHERE d.work_unit_id = ? ORDER BY d.depends_on_work_unit_id"
+        ))
         .bind(id)
         .fetch_all(&self.pool)
         .await?;
@@ -4138,19 +4138,33 @@ const SCOPE_FROM: &str = "FROM work_unit_repository scope
 
 impl SqliteDb {
     pub async fn task_work_unit_facts(
-        &self, task_id: &str,
+        &self,
+        task_id: &str,
     ) -> Result<std::collections::HashMap<String, crate::WorkUnitFacts>> {
         let mut facts = std::collections::HashMap::<String, crate::WorkUnitFacts>::new();
         let mut tx = self.pool.begin().await?;
-        for row in sqlx::query(&format!("{DEPENDENCY_SELECT} WHERE d.task_id=? ORDER BY d.depends_on_work_unit_id"))
-            .bind(task_id).fetch_all(&mut *tx).await? {
+        for row in sqlx::query(&format!(
+            "{DEPENDENCY_SELECT} WHERE d.task_id=? ORDER BY d.depends_on_work_unit_id"
+        ))
+        .bind(task_id)
+        .fetch_all(&mut *tx)
+        .await?
+        {
             let dependency = map_dependency(row)?;
-            facts.entry(dependency.work_unit_id.clone()).or_default().dependencies.push(dependency);
+            facts
+                .entry(dependency.work_unit_id.clone())
+                .or_default()
+                .dependencies
+                .push(dependency);
         }
-        for (unit, id) in sqlx::query_as::<_, (String,String)>(
+        for (unit, id) in sqlx::query_as::<_, (String, String)>(
             "SELECT work_unit_id,id FROM execution WHERE task_id=? AND work_unit_id IS NOT NULL
              AND status='running' ORDER BY created_at,id",
-        ).bind(task_id).fetch_all(&mut *tx).await? {
+        )
+        .bind(task_id)
+        .fetch_all(&mut *tx)
+        .await?
+        {
             facts.entry(unit).or_default().running_ids.push(id);
         }
         for unit in sqlx::query_scalar::<_, String>(
@@ -4162,7 +4176,10 @@ impl SqliteDb {
         Ok(facts)
     }
 
-    pub async fn task_work_unit_repositories(&self, task_id: &str) -> Result<Vec<(String,String)>> {
+    pub async fn task_work_unit_repositories(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<(String, String)>> {
         Ok(sqlx::query_as(&format!("SELECT scope.work_unit_id,scope.repo_id {SCOPE_FROM} WHERE scope.task_id = ? ORDER BY repository.position,scope.repo_id"))
             .bind(task_id).fetch_all(&self.pool).await?)
     }

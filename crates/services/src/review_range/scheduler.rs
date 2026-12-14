@@ -411,7 +411,15 @@ impl ReviewScheduler {
         if coverage.status == super::ReviewCoverageStatus::Unchanged
             || (coverage.frontier_commit.as_deref() == Some(head.as_str())
                 && coverage.ranges.iter().any(|range| range.valid_edge)
-                && !self.needs_policy_refresh(&checkpoint.task_id, &checkpoint.repo_id, &head, policy.revision, &latest).await?)
+                && !self
+                    .needs_policy_refresh(
+                        &checkpoint.task_id,
+                        &checkpoint.repo_id,
+                        &head,
+                        policy.revision,
+                        &latest,
+                    )
+                    .await?)
         {
             let now = db::now_rfc3339();
             let event = review_event(
@@ -860,10 +868,15 @@ impl ReviewScheduler {
         rows: &ReviewCoverageRows,
     ) -> Result<bool> {
         if rows.checkpoints.iter().any(|c| {
-            c.head_commit == head && c.policy_revision == revision
-                && !matches!(c.state, ReviewCheckpointState::Blocked | ReviewCheckpointState::Superseded)
+            c.head_commit == head
+                && c.policy_revision == revision
+                && !matches!(
+                    c.state,
+                    ReviewCheckpointState::Blocked | ReviewCheckpointState::Superseded
+                )
         }) || !rows.checkpoints.iter().any(|c| {
-            c.head_commit == head && c.policy_revision < revision
+            c.head_commit == head
+                && c.policy_revision < revision
                 && c.state == ReviewCheckpointState::Reviewed
                 && rows.reports.iter().any(|report| {
                     report.checkpoint_id == c.id && report.verdict == db::ReviewVerdict::Pass
@@ -912,11 +925,15 @@ impl ReviewScheduler {
             return Ok(None);
         };
 
-        if frontier == latest_head && self
-            .needs_policy_refresh(task_id, repo_id, latest_head, policy.revision, rows)
-            .await?
+        if frontier == latest_head
+            && self
+                .needs_policy_refresh(task_id, repo_id, latest_head, policy.revision, rows)
+                .await?
         {
-            return Ok(Some((ReviewCheckpointReason::AfterWorkUnit, latest_head.to_owned())));
+            return Ok(Some((
+                ReviewCheckpointReason::AfterWorkUnit,
+                latest_head.to_owned(),
+            )));
         }
 
         let plan_checkpoints = self.db.list_active_review_plan_checkpoints(task_id).await?;
@@ -1129,7 +1146,9 @@ impl ReviewScheduler {
             .compute(task_id, repo_id, Some(head))
             .await?;
         let refresh = coverage.frontier_commit.as_deref() == Some(head)
-            && self.needs_policy_refresh(task_id, repo_id, head, policy.revision, &rows).await?;
+            && self
+                .needs_policy_refresh(task_id, repo_id, head, policy.revision, &rows)
+                .await?;
         if existing_checkpoint.is_none()
             && !refresh
             && reason != ReviewCheckpointReason::Recheck

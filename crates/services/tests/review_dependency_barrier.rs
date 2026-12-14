@@ -2645,7 +2645,10 @@ async fn stale_policy_pass_refreshes_once_without_releasing_consumers() {
         std::env::temp_dir().join("forge-review-barrier"),
     );
     for _ in 0..4 {
-        scheduler.reconcile_task(&fixture.task_id).await.expect("policy refresh");
+        scheduler
+            .reconcile_task(&fixture.task_id)
+            .await
+            .expect("policy refresh");
     }
     let attempts: Vec<(String, Option<String>, String)> = sqlx::query_as(
         "SELECT head_commit,base_commit,state FROM review_checkpoint
@@ -2657,6 +2660,12 @@ async fn stale_policy_pass_refreshes_once_without_releasing_consumers() {
     .fetch_all(fixture.db.pool())
     .await
     .expect("refreshed review");
-    assert_eq!(attempts, vec![(boundary_head, Some(base), "pending".to_owned())]);
-    assert_eq!(preflight_state(&fixture, &fixture.dependent_id).await.0, "awaiting_review_checkpoint");
+    assert_eq!(
+        attempts,
+        vec![(boundary_head, Some(base), "pending".to_owned())]
+    );
+    assert_eq!(
+        preflight_state(&fixture, &fixture.dependent_id).await.0,
+        "awaiting_review_checkpoint"
+    );
 }

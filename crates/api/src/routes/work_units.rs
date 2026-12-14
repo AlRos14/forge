@@ -99,7 +99,12 @@ fn work_unit_response(
         version: unit.version,
         created_at: unit.created_at,
         updated_at: unit.updated_at,
-        dependencies: Some(std::mem::take(&mut readiness.dependencies).into_iter().map(dependency_response).collect()),
+        dependencies: Some(
+            std::mem::take(&mut readiness.dependencies)
+                .into_iter()
+                .map(dependency_response)
+                .collect(),
+        ),
         completed_execution_ids: None,
         readiness: readiness_to_api(readiness),
         review_subject,
@@ -239,37 +244,65 @@ pub async fn list_work_units(
     }
     let mut integrations = HashMap::<String, Vec<_>>::new();
     for row in state.db.task_repository_integrations(&task_id).await? {
-        integrations.entry(row.work_unit_id.clone()).or_default().push(row);
+        integrations
+            .entry(row.work_unit_id.clone())
+            .or_default()
+            .push(row);
     }
-    let ranges: HashMap<_,_> = state.db.task_review_ranges(&task_id).await?
-        .into_iter().map(|range| (range.id.clone(), range)).collect();
+    let ranges: HashMap<_, _> = state
+        .db
+        .task_review_ranges(&task_id)
+        .await?
+        .into_iter()
+        .map(|range| (range.id.clone(), range))
+        .collect();
     let mut reviews = HashMap::new();
     for frozen in state.db.task_frozen_reviews(&task_id).await? {
-        let range = ranges.get(&frozen.range_id)
+        let range = ranges
+            .get(&frozen.range_id)
             .ok_or_else(|| ApiError::not_found("review range", frozen.range_id.clone()))?;
-        reviews.insert(frozen.review_work_unit_id.clone(), api_types::WorkUnitReviewRangeResponse {
-            review_work_unit_id: frozen.review_work_unit_id,
-            checkpoint_id: frozen.checkpoint_id,
-            range: super::review_ranges::range_response(range.clone()),
-            input_finding_ids: frozen.input_findings.into_iter().map(|finding| finding.finding_id).collect(),
-        });
+        reviews.insert(
+            frozen.review_work_unit_id.clone(),
+            api_types::WorkUnitReviewRangeResponse {
+                review_work_unit_id: frozen.review_work_unit_id,
+                checkpoint_id: frozen.checkpoint_id,
+                range: super::review_ranges::range_response(range.clone()),
+                input_finding_ids: frozen
+                    .input_findings
+                    .into_iter()
+                    .map(|finding| finding.finding_id)
+                    .collect(),
+            },
+        );
     }
     let subjects: HashSet<String> = sqlx::query_scalar(
         "SELECT review_work_unit_id FROM work_unit_review_subject WHERE task_id=?",
-    ).bind(&task_id).fetch_all(state.db.pool()).await?.into_iter().collect();
-    let mut completed = HashMap::<(String,i64), Vec<String>>::new();
-    for (unit,version,id) in sqlx::query_as::<_, (String,i64,String)>(
+    )
+    .bind(&task_id)
+    .fetch_all(state.db.pool())
+    .await?
+    .into_iter()
+    .collect();
+    let mut completed = HashMap::<(String, i64), Vec<String>>::new();
+    for (unit, version, id) in sqlx::query_as::<_, (String, i64, String)>(
         "SELECT work_unit_id,work_unit_version,id FROM execution WHERE task_id=?
          AND status='completed' AND work_unit_id IS NOT NULL AND work_unit_version IS NOT NULL
          ORDER BY created_at DESC,id DESC",
-    ).bind(&task_id).fetch_all(state.db.pool()).await? {
-        completed.entry((unit,version)).or_default().push(id);
+    )
+    .bind(&task_id)
+    .fetch_all(state.db.pool())
+    .await?
+    {
+        completed.entry((unit, version)).or_default().push(id);
     }
     let mut result = Vec::with_capacity(units.len());
     for (unit, readiness) in units {
         let subject = if subjects.contains(&unit.id) {
-            services::task_rework::get_review_subject(&state.db, &unit.id).await.map_err(ApiError::from)?
-                .as_ref().map(services::task_rework::review_subject_response)
+            services::task_rework::get_review_subject(&state.db, &unit.id)
+                .await
+                .map_err(ApiError::from)?
+                .as_ref()
+                .map(services::task_rework::review_subject_response)
         } else {
             None
         };
@@ -277,8 +310,14 @@ pub async fn list_work_units(
         let repos = repositories.remove(&unit.id).unwrap_or_default();
         let receipts = integrations.remove(&unit.id).unwrap_or_default();
         // Completion advances the WorkUnit version by one.
-        let version = if unit.status == db::WorkUnitStatus::Completed { unit.version - 1 } else { unit.version };
-        let ids = completed.remove(&(unit.id.clone(), version)).unwrap_or_default();
+        let version = if unit.status == db::WorkUnitStatus::Completed {
+            unit.version - 1
+        } else {
+            unit.version
+        };
+        let ids = completed
+            .remove(&(unit.id.clone(), version))
+            .unwrap_or_default();
         let mut response = work_unit_response(unit, readiness, subject, review, repos, receipts);
         response.completed_execution_ids = Some(ids);
         result.push(response);

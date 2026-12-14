@@ -2228,7 +2228,8 @@ impl OrchestratorRuntime {
                     | ServiceError::AuthorizationDenied { .. }
                     | ServiceError::NotFound { .. }
                     | ServiceError::Conflict(_) => {
-                        self.fail_context(&wake, coordination_request.as_ref(), &reason).await?
+                        self.fail_context(&wake, coordination_request.as_ref(), &reason)
+                            .await?
                     }
                     transient => {
                         self.defer_wake(

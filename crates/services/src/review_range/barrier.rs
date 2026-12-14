@@ -47,7 +47,8 @@ pub async fn pending_blockers_for_task(
 
 /// Distinct consumers, even when several plan keys pin the same repository.
 pub async fn waiting_by_repository(
-    db: &SqliteDb, task_id: &str,
+    db: &SqliteDb,
+    task_id: &str,
 ) -> Result<BTreeMap<String, Vec<String>>> {
     let mut waiting = BTreeMap::<String, Vec<String>>::new();
     for blocker in pending_blockers_for_task(db, task_id).await? {

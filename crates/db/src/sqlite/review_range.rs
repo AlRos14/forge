@@ -3454,11 +3454,21 @@ impl ReviewLedgerRepo for SqliteDb {
 impl SqliteDb {
     pub async fn task_frozen_reviews(&self, task_id: &str) -> Result<Vec<WorkUnitReviewRange>> {
         sqlx::query("SELECT * FROM work_unit_review_range WHERE task_id=?")
-            .bind(task_id).fetch_all(&self.pool).await?.into_iter().map(map_work_unit_review_range).collect()
+            .bind(task_id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(map_work_unit_review_range)
+            .collect()
     }
 
     pub async fn task_review_ranges(&self, task_id: &str) -> Result<Vec<ReviewRange>> {
         sqlx::query("SELECT * FROM review_range WHERE task_id=?")
-            .bind(task_id).fetch_all(&self.pool).await?.into_iter().map(map_range).collect()
+            .bind(task_id)
+            .fetch_all(&self.pool)
+            .await?
+            .into_iter()
+            .map(map_range)
+            .collect()
     }
 }

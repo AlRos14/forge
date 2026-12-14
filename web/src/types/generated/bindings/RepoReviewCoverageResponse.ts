@@ -3,4 +3,4 @@ import type { ReviewCoverageRangeResponse } from "./ReviewCoverageRangeResponse"
 import type { ReviewCoverageStatus } from "./ReviewCoverageStatus";
 import type { ReviewSeverityCounts } from "./ReviewSeverityCounts";
 
-export type RepoReviewCoverageResponse = { repo_id: string, status: ReviewCoverageStatus, reason_code: string | null, revision: number, base_commit: string | null, candidate_commit: string | null, frontier_commit: string | null, unreviewed_commits: number, ranges: Array<ReviewCoverageRangeResponse>, open_findings: ReviewSeverityCounts, open_finding_ids: Array<string>, active_checkpoint_id: string | null, snapshot_digest: string, };
+export type RepoReviewCoverageResponse = { repo_id: string, checkpoints_used?: number, waiting_work_unit_ids?: Array<string>, status: ReviewCoverageStatus, reason_code: string | null, revision: number, base_commit: string | null, candidate_commit: string | null, frontier_commit: string | null, unreviewed_commits: number, ranges: Array<ReviewCoverageRangeResponse>, open_findings: ReviewSeverityCounts, open_finding_ids: Array<string>, active_checkpoint_id: string | null, snapshot_digest: string, };

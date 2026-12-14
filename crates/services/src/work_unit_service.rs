@@ -1470,7 +1470,13 @@ impl WorkUnitService {
         let mut result = Vec::with_capacity(units.len());
         for unit in units {
             let waiting = blocked.contains(&unit.id);
-            let readiness = self.readiness_for_unit(&unit, Some(waiting), Some(facts.remove(&unit.id).unwrap_or_default())).await?;
+            let readiness = self
+                .readiness_for_unit(
+                    &unit,
+                    Some(waiting),
+                    Some(facts.remove(&unit.id).unwrap_or_default()),
+                )
+                .await?;
             result.push((unit, readiness));
         }
         Ok(result)
@@ -1484,9 +1490,16 @@ impl WorkUnitService {
     ) -> Result<WorkUnitReadiness> {
         let id = unit.id.as_str();
         let (dependencies, active_execution_ids, integrated) = match facts {
-            Some(facts) => (facts.dependencies, facts.running_ids, Some(facts.integrated)),
-            None => (WorkUnitRepo::list_dependencies(&*self.db, id).await?,
-                WorkUnitRepo::list_active_execution_ids(&*self.db, id).await?, None),
+            Some(facts) => (
+                facts.dependencies,
+                facts.running_ids,
+                Some(facts.integrated),
+            ),
+            None => (
+                WorkUnitRepo::list_dependencies(&*self.db, id).await?,
+                WorkUnitRepo::list_active_execution_ids(&*self.db, id).await?,
+                None,
+            ),
         };
         let unsatisfied_dependency_ids = dependencies
             .iter()
@@ -1531,14 +1544,15 @@ impl WorkUnitService {
             && !match integrated {
                 Some(success) => success,
                 None => WorkUnitRepo::list_integrations(&*self.db, id)
-                    .await?.iter()
+                    .await?
+                    .iter()
                     .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success),
             };
         // A closed unit cannot launch. Keep its dependency, approval and
         // integration evidence, but skip all launch-only lookups.
         if unit.status != WorkUnitStatus::Open {
             return Ok(WorkUnitReadiness {
-            dependencies,
+                dependencies,
                 runnable: false,
                 ready_for_allocation: false,
                 active_execution_ids,

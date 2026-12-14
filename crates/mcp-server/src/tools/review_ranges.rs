@@ -267,7 +267,8 @@ pub(crate) async fn get_review_coverage(
         })
         .map(|repo| repo.repo_id)
         .collect::<Vec<_>>();
-    let mut waiting = services::review_range::barrier::waiting_by_repository(&state.db, &params.task_id).await?;
+    let mut waiting =
+        services::review_range::barrier::waiting_by_repository(&state.db, &params.task_id).await?;
     let mut responses = Vec::with_capacity(repositories.len());
     let mut policy_revision = None;
     for repo_id in repositories {

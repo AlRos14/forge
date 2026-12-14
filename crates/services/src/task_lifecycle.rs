@@ -9,8 +9,8 @@ use db::{
     TaskDispatch, TaskDispatchOperation, TaskDispatchState, TaskDispatchWrite,
     TaskIntegrationOperationRepo, TaskLifecycle, TaskLifecycleRepo, TaskLifecycleState,
     TaskLifecycleTransitionWrite, TaskRepo, TaskRepositoryMergeBatchRepo, TaskRepositorySetRepo,
-    TransitionTaskDispatch, ValidationRunRepo, WorkUnitRepo,
-    WorkUnitStatus, WorkUnitWorkspaceRepo, WorkspaceRepo, WorkspaceScopeKind, WorkspaceStatus,
+    TransitionTaskDispatch, ValidationRunRepo, WorkUnitRepo, WorkUnitStatus, WorkUnitWorkspaceRepo,
+    WorkspaceRepo, WorkspaceScopeKind, WorkspaceStatus,
 };
 use events::EventBus;
 use serde_json::json;
@@ -233,33 +233,51 @@ impl TaskLifecycleService {
             // Closed work still exposes dependencies and approval evidence.
             // Never probe its runtime, workspace or reviewer eligibility.
             let (state, reason, blocker, allocation_eligible) = match unit.status {
-                WorkUnitStatus::Cancelled => ("cancelled", Some("WorkUnit is cancelled".to_owned()), None, false),
-                WorkUnitStatus::Completed if unit.requires_integration && !integration_succeeded =>
-                    ("awaiting_integration", Some("completed result requires explicit integration".to_owned()), None, false),
+                WorkUnitStatus::Cancelled => (
+                    "cancelled",
+                    Some("WorkUnit is cancelled".to_owned()),
+                    None,
+                    false,
+                ),
+                WorkUnitStatus::Completed
+                    if unit.requires_integration && !integration_succeeded =>
+                {
+                    (
+                        "awaiting_integration",
+                        Some("completed result requires explicit integration".to_owned()),
+                        None,
+                        false,
+                    )
+                }
                 WorkUnitStatus::Completed => ("completed", None, None, false),
                 WorkUnitStatus::Open => {
-                    let correction_barrier =
-                        crate::review_range::correction_barrier::pending(&self.db, &unit.task_id, &unit.id).await?;
-            let mut executor_wait = None;
-            let (allocation_eligible, agent_unavailable) = match unit.assigned_actor.as_ref() {
-                Some(db::ActorRef::Agent(agent_id)) => {
-                    let active: i64 = sqlx::query_scalar(
-                        "SELECT EXISTS(
+                    let correction_barrier = crate::review_range::correction_barrier::pending(
+                        &self.db,
+                        &unit.task_id,
+                        &unit.id,
+                    )
+                    .await?;
+                    let mut executor_wait = None;
+                    let (allocation_eligible, agent_unavailable) =
+                        match unit.assigned_actor.as_ref() {
+                            Some(db::ActorRef::Agent(agent_id)) => {
+                                let active: i64 = sqlx::query_scalar(
+                                    "SELECT EXISTS(
                                 SELECT 1 FROM task_role tr
                                 JOIN role_membership rm ON rm.task_role_id = tr.id
                                 WHERE tr.task_id = ? AND tr.role = ?
                                   AND rm.actor_kind = 'agent' AND rm.actor_id = ?
                                   AND rm.status = 'active'
                             )",
-                    )
-                    .bind(&unit.task_id)
-                    .bind(&unit.role)
-                    .bind(agent_id)
-                    .fetch_one(self.db.pool())
-                    .await?;
-                    let agent = AgentRepo::get_by_id(&*self.db, agent_id).await?;
-                    if let Some(agent) = agent.as_ref() {
-                        let availability =
+                                )
+                                .bind(&unit.task_id)
+                                .bind(&unit.role)
+                                .bind(agent_id)
+                                .fetch_one(self.db.pool())
+                                .await?;
+                                let agent = AgentRepo::get_by_id(&*self.db, agent_id).await?;
+                                if let Some(agent) = agent.as_ref() {
+                                    let availability =
                             crate::executor_availability::work_unit_executor_availability_for_agent(
                                 &self.db,
                                 &unit,
@@ -267,157 +285,162 @@ impl TaskLifecycleService {
                                 chrono::Utc::now(),
                             )
                             .await?;
-                        if availability.blocks_readiness() {
-                            executor_wait = availability.reason();
-                        }
-                    }
-                    (
-                        active != 0,
-                        agent.is_none() || agent.as_ref().is_some_and(|agent| agent.paused),
-                    )
-                }
-                Some(db::ActorRef::Human(user_id)) => {
-                    let active: i64 = sqlx::query_scalar(
-                        "SELECT EXISTS(
+                                    if availability.blocks_readiness() {
+                                        executor_wait = availability.reason();
+                                    }
+                                }
+                                (
+                                    active != 0,
+                                    agent.is_none()
+                                        || agent.as_ref().is_some_and(|agent| agent.paused),
+                                )
+                            }
+                            Some(db::ActorRef::Human(user_id)) => {
+                                let active: i64 = sqlx::query_scalar(
+                                    "SELECT EXISTS(
                                 SELECT 1 FROM task_role tr
                                 JOIN role_membership rm ON rm.task_role_id = tr.id
                                 WHERE tr.task_id = ? AND tr.role = ?
                                   AND rm.actor_kind = 'human' AND rm.actor_id = ?
                                   AND rm.status = 'active'
                             )",
-                    )
-                    .bind(&unit.task_id)
-                    .bind(&unit.role)
-                    .bind(user_id)
-                    .fetch_one(self.db.pool())
-                    .await?;
-                    (active != 0, false)
-                }
-                None => (false, false),
-            };
-            let workspace_ready = if unit.requires_integration {
-                let workspaces =
-                    WorkUnitWorkspaceRepo::list_by_work_unit_id(&*self.db, &unit.id).await?;
-                match WorkspaceRepo::get_group_by_work_unit_id(&*self.db, &unit.id).await? {
-                    None => {
-                        workspaces.len() == 1
-                            && workspaces
-                                .first()
-                                .is_some_and(|workspace| workspace.status == WorkspaceStatus::Ready)
-                    }
-                    Some(group) => {
-                        let repositories =
-                            TaskRepo::list_repositories(&*self.db, &unit.task_id).await?;
-                        let selected =
-                            WorkUnitRepo::list_repository_ids(&*self.db, &unit.id).await?;
-                        let expected = repositories
-                            .iter()
-                            .filter(|repository| {
-                                repository.role == db::TaskRepositoryRole::Context
-                                    || (matches!(
-                                        repository.role,
-                                        db::TaskRepositoryRole::Primary
-                                            | db::TaskRepositoryRole::Affected
-                                    ) && (selected.is_empty()
-                                        || selected.contains(&repository.repo_id)))
-                            })
-                            .map(|repository| repository.repo_id.as_str())
-                            .collect::<HashSet<_>>();
-                        if group.task_id != unit.task_id
-                            || group.work_unit_id != unit.id
-                            || expected.is_empty()
-                            || workspaces.len() != expected.len()
-                        {
-                            false
-                        } else {
-                            let mut actual = HashSet::new();
-                            let mut exact = true;
-                            for workspace in &workspaces {
-                                let scope = WorkUnitWorkspaceRepo::get_scope_by_id(
-                                    &*self.db,
-                                    &workspace.id,
                                 )
+                                .bind(&unit.task_id)
+                                .bind(&unit.role)
+                                .bind(user_id)
+                                .fetch_one(self.db.pool())
                                 .await?;
-                                if workspace.status != WorkspaceStatus::Ready
-                                    || !expected.contains(workspace.repo_id.as_str())
-                                    || !actual.insert(workspace.repo_id.as_str())
-                                    || scope.as_ref().is_none_or(|scope| {
-                                        scope.task_id != unit.task_id
-                                            || scope.kind != WorkspaceScopeKind::WorkUnit
-                                            || scope.work_unit_id.as_deref()
-                                                != Some(unit.id.as_str())
-                                            || scope.workspace_group_id.as_deref()
-                                                != Some(group.id.as_str())
+                                (active != 0, false)
+                            }
+                            None => (false, false),
+                        };
+                    let workspace_ready = if unit.requires_integration {
+                        let workspaces =
+                            WorkUnitWorkspaceRepo::list_by_work_unit_id(&*self.db, &unit.id)
+                                .await?;
+                        match WorkspaceRepo::get_group_by_work_unit_id(&*self.db, &unit.id).await? {
+                            None => {
+                                workspaces.len() == 1
+                                    && workspaces.first().is_some_and(|workspace| {
+                                        workspace.status == WorkspaceStatus::Ready
                                     })
+                            }
+                            Some(group) => {
+                                let repositories =
+                                    TaskRepo::list_repositories(&*self.db, &unit.task_id).await?;
+                                let selected =
+                                    WorkUnitRepo::list_repository_ids(&*self.db, &unit.id).await?;
+                                let expected = repositories
+                                    .iter()
+                                    .filter(|repository| {
+                                        repository.role == db::TaskRepositoryRole::Context
+                                            || (matches!(
+                                                repository.role,
+                                                db::TaskRepositoryRole::Primary
+                                                    | db::TaskRepositoryRole::Affected
+                                            ) && (selected.is_empty()
+                                                || selected.contains(&repository.repo_id)))
+                                    })
+                                    .map(|repository| repository.repo_id.as_str())
+                                    .collect::<HashSet<_>>();
+                                if group.task_id != unit.task_id
+                                    || group.work_unit_id != unit.id
+                                    || expected.is_empty()
+                                    || workspaces.len() != expected.len()
                                 {
-                                    exact = false;
-                                    break;
+                                    false
+                                } else {
+                                    let mut actual = HashSet::new();
+                                    let mut exact = true;
+                                    for workspace in &workspaces {
+                                        let scope = WorkUnitWorkspaceRepo::get_scope_by_id(
+                                            &*self.db,
+                                            &workspace.id,
+                                        )
+                                        .await?;
+                                        if workspace.status != WorkspaceStatus::Ready
+                                            || !expected.contains(workspace.repo_id.as_str())
+                                            || !actual.insert(workspace.repo_id.as_str())
+                                            || scope.as_ref().is_none_or(|scope| {
+                                                scope.task_id != unit.task_id
+                                                    || scope.kind != WorkspaceScopeKind::WorkUnit
+                                                    || scope.work_unit_id.as_deref()
+                                                        != Some(unit.id.as_str())
+                                                    || scope.workspace_group_id.as_deref()
+                                                        != Some(group.id.as_str())
+                                            })
+                                        {
+                                            exact = false;
+                                            break;
+                                        }
+                                    }
+                                    exact && actual == expected
                                 }
                             }
-                            exact && actual == expected
                         }
-                    }
-                }
-            } else {
-                true
-            };
-            let has_result_requirement: i64 = sqlx::query_scalar(
+                    } else {
+                        true
+                    };
+                    let has_result_requirement: i64 = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM work_unit_result_requirement WHERE work_unit_id = ?)",
             )
             .bind(&unit.id)
             .fetch_one(self.db.pool())
             .await?;
-            let result_available = if has_result_requirement != 0 {
-                crate::task_rework::result_requirement_available(&self.db, &unit.id).await?
-            } else {
-                true
-            };
-            let latest_execution_status: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM execution WHERE work_unit_id = ?
+                    let result_available = if has_result_requirement != 0 {
+                        crate::task_rework::result_requirement_available(&self.db, &unit.id).await?
+                    } else {
+                        true
+                    };
+                    let latest_execution_status: Option<String> = sqlx::query_scalar(
+                        "SELECT status FROM execution WHERE work_unit_id = ?
                  ORDER BY created_at DESC, id DESC LIMIT 1",
-            )
-            .bind(&unit.id)
-            .fetch_optional(self.db.pool())
-            .await?;
-            let awaiting_acceptance = unit.status == WorkUnitStatus::Open
-                && active_execution_ids.is_empty()
-                && latest_execution_status.as_deref() == Some("completed");
-            let has_review_subject: bool = sqlx::query_scalar(
+                    )
+                    .bind(&unit.id)
+                    .fetch_optional(self.db.pool())
+                    .await?;
+                    let awaiting_acceptance = unit.status == WorkUnitStatus::Open
+                        && active_execution_ids.is_empty()
+                        && latest_execution_status.as_deref() == Some("completed");
+                    let has_review_subject: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM work_unit_review_subject WHERE review_work_unit_id = ?)",
             )
             .bind(&unit.id)
             .fetch_one(self.db.pool())
             .await?;
-            let formal_review = crate::role_capabilities::task_role_name_has_capability(
-                &self.db,
-                &unit.task_id,
-                &unit.role,
-                api_types::TaskRoleCapability::FormalReview,
-            )
-            .await?;
-            // A range reviewer is ready while its checkpoint is active and
-            // its read-only WorkspaceGroup is prepared.
-            let frozen_range =
-                crate::work_unit_service::range_review::frozen_range(&self.db, &unit.id).await?;
-            let review_subject_ready = if let Some(frozen) = frozen_range.as_ref() {
-                formal_review
-                    && crate::work_unit_service::range_review::range_review_ready(&self.db, frozen)
-                        .await?
-                    && (!matches!(unit.assigned_actor, Some(db::ActorRef::Agent(_)))
-                        || WorkspaceRepo::get_group_by_work_unit_id(&*self.db, &unit.id)
+                    let formal_review = crate::role_capabilities::task_role_name_has_capability(
+                        &self.db,
+                        &unit.task_id,
+                        &unit.role,
+                        api_types::TaskRoleCapability::FormalReview,
+                    )
+                    .await?;
+                    // A range reviewer is ready while its checkpoint is active and
+                    // its read-only WorkspaceGroup is prepared.
+                    let frozen_range =
+                        crate::work_unit_service::range_review::frozen_range(&self.db, &unit.id)
+                            .await?;
+                    let review_subject_ready = if let Some(frozen) = frozen_range.as_ref() {
+                        formal_review
+                            && crate::work_unit_service::range_review::range_review_ready(
+                                &self.db, frozen,
+                            )
                             .await?
-                            .is_some())
-            } else if has_review_subject || formal_review {
-                if !has_review_subject || !formal_review {
-                    false
-                } else {
-                    crate::task_rework::review_subject_ready(&self.db, &unit.id).await?
-                }
-            } else {
-                true
-            };
-            let review_barrier_message = review_barrier_messages.get(&unit.id).cloned();
-            let (state, reason, blocker) = match () {
+                            && (!matches!(unit.assigned_actor, Some(db::ActorRef::Agent(_)))
+                                || WorkspaceRepo::get_group_by_work_unit_id(&*self.db, &unit.id)
+                                    .await?
+                                    .is_some())
+                    } else if has_review_subject || formal_review {
+                        if !has_review_subject || !formal_review {
+                            false
+                        } else {
+                            crate::task_rework::review_subject_ready(&self.db, &unit.id).await?
+                        }
+                    } else {
+                        true
+                    };
+                    let review_barrier_message = review_barrier_messages.get(&unit.id).cloned();
+                    let (state, reason, blocker) = match () {
                 () if !active_execution_ids.is_empty() => {
                     ("running", Some("an Execution is active"), None)
                 }
@@ -519,7 +542,12 @@ impl TaskLifecycleService {
                 ),
                 () => ("ready", None, None),
             };
-                    (state, reason.map(str::to_owned), blocker, allocation_eligible)
+                    (
+                        state,
+                        reason.map(str::to_owned),
+                        blocker,
+                        allocation_eligible,
+                    )
                 }
             };
             if let Some((code, message)) = blocker {

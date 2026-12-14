@@ -440,7 +440,11 @@ impl ReviewCoverageService {
     pub async fn checkpoint_usage(&self, task_id: &str, repo_id: &str) -> Result<u32> {
         Ok(sqlx::query_scalar(
             "SELECT COUNT(*) FROM chargeable_review_checkpoint WHERE task_id=? AND repo_id=?",
-        ).bind(task_id).bind(repo_id).fetch_one(self.db.pool()).await?)
+        )
+        .bind(task_id)
+        .bind(repo_id)
+        .fetch_one(self.db.pool())
+        .await?)
     }
 
     /// Coverage of one repository for `candidate`, or for the latest integrated
