@@ -1168,8 +1168,11 @@ cards in the UI is presentation only and does not propagate an answer.
 
 SSE `task.coordination_integration_recovery_changed` projects only `task_id`,
 `recovery_id`, `work_unit_id` and `state`; instructions and conflict content are
-not public event payloads. Task coordination blockers use `integration.recovering`
-while the orchestrator owns reconciliation, integration, or independent review.
+not public event payloads. Task coordination blockers expose the recorded stage as
+`integration.recovery.queued`, `.planning`, `.working`, `.integrating`, `.reviewing`
+or `.finalizing`. These replace `integration.recovering`; a phase records a
+workflow state, not a claim that a cognitive Execution is active. Blocked range
+coverage and checkpoint evidence take priority over an automatic recovery wait.
 The linked WorkUnit is the recovery work when materialized, otherwise the original
 completed result. Terminal failed attempts remain immutable. Existing WorkUnit,
 coordination-plan, repository integration and review endpoints retain authority.

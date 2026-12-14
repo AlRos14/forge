@@ -8,6 +8,15 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Breaking: coordination blocker `integration.recovering` is replaced by explicit
+  `integration.recovery.{queued,planning,working,integrating,reviewing,finalizing}`
+  stages. Overview prioritizes blocked review evidence, shows the exact recovery
+  wait, and opens the affected checkpoint instead of claiming active recovery.
+- Automatic range scheduling reevaluates current reviewer eligibility instead of
+  inheriting a historical availability failure. Under a fresh running automatic
+  authorization, obsolete unavailable-reviewer preflights without a frozen range
+  are superseded through versioned writes; no review is approved or refunded.
+
 - V207 routes authorized integration conflicts into bounded coordinator recovery
   plans and isolated, explicitly allocated WorkUnits. Original commit ancestry and
   independent passing review are required before a new integration receipt can

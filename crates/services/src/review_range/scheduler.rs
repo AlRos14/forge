@@ -1116,7 +1116,12 @@ impl ReviewScheduler {
                     .or(coverage.base_commit.as_deref())
                     .map(str::to_owned)
             });
-        let mut blocked_code = coverage.reason_code.clone();
+        // Availability/attribution failures belong to their exact attempt.
+        // Recompute them from current authority and this range; only intrinsic
+        // base failures may prevent evaluating a new checkpoint.
+        let mut blocked_code = coverage.reason_code.clone().filter(|code| {
+            matches!(code.as_str(), BASE_UNKNOWN | "review.coverage.base_not_ancestor")
+        });
         let mut blocked_detail_json = None;
         let mut contributors = None;
         if blocked_code.is_none() {
@@ -1260,10 +1265,48 @@ impl ReviewScheduler {
             created_at: now.clone(),
             updated_at: now.clone(),
         });
-        let supersede = retry
+        let mut supersede = retry
             .as_ref()
             .map(|(id, version, _, _, _)| vec![(id.clone(), *version)])
             .unwrap_or_default();
+        // Under a current automatic grant, a fresh eligible assignment may
+        // replace obsolete preflight availability blocks. No cognitive review
+        // or verdict is retried or approved; every consumed checkpoint remains
+        // counted and each superseded version is checked transactionally.
+        if blocked_code.is_none()
+            && assigned_actor.is_some()
+            && request.is_none()
+            && retry.is_none()
+            && existing_checkpoint.is_none()
+            && policy.policy.trigger_mode == ReviewTriggerMode::Auto
+        {
+            let authorized = TaskCoordinationRepo::get_task_coordination(&*self.db, task_id)
+                .await?
+                .is_some_and(|coordination| {
+                    coordination.mode == TaskCoordinationMode::PrepareAndExecute
+                        && coordination.revoked_at.is_none()
+                        && !coordination.team_stale
+                });
+            if authorized {
+                let repo = RepoRepo::get_by_id(&*self.db, repo_id).await?
+                    .ok_or_else(|| ServiceError::not_found("repo", repo_id.to_owned()))?;
+                let source = resolve_repo_source(&repo, &self.workspace_root).await?;
+                for old in rows.checkpoints.iter().filter(|old| {
+                    old.state == ReviewCheckpointState::Blocked
+                        && old.blocked_code.as_deref() == Some(REVIEWER_UNAVAILABLE)
+                        && old.range_id.is_none()
+                }) {
+                    if git::is_ancestor(Path::new(&source), &old.head_commit, head).await? {
+                        supersede.push((old.id.clone(), old.version));
+                        events.push(review_event(
+                            "review.checkpoint_state_changed", "review_checkpoint", &old.id, task_id,
+                            json!({"task_id":task_id,"repo_id":repo_id,"checkpoint_id":old.id,"from_state":"blocked","state":"superseded","version":old.version+1,"blocked_code":old.blocked_code,"reason":"current automatic reviewer assignment supersedes unavailable preflight"}),
+                            &now, None, Some(format!("review-checkpoint-transition:{}:{}",old.id,old.version+1)),
+                        ));
+                    }
+                }
+            }
+        }
         let mut checkpoint = if existing_checkpoint.is_some() {
             checkpoint
         } else {

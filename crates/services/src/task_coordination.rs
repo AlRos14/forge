@@ -6246,7 +6246,7 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
                         let work_id = recovery
                             .try_get::<Option<String>, _>("recovery_work_unit_id")?
                             .unwrap_or_else(|| unit.id.clone());
-                        blocker.code = "integration.recovering".to_owned();
+                        blocker.code = format!("integration.recovery.{state}");
                         blocker.message=format!("WorkUnit {work_id} recovers integration of {}: {state}. {}",unit.id,recovery.try_get::<Option<String>,_>("detail")?.unwrap_or_else(||"The orchestrator owns this technical recovery; no repeated P1 decision is required.".to_owned()));
                     } else {
                         blocker.message = format!(
