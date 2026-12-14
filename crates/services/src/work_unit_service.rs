@@ -1,6 +1,6 @@
 mod human_review;
-pub(crate) mod range_review;
 mod integration_recovery;
+pub(crate) mod range_review;
 mod range_review_dispatch;
 
 use std::{path::Path, path::PathBuf, sync::Arc};
@@ -3539,7 +3539,8 @@ impl WorkUnitService {
         recovery_receipt: Option<&db::WorkUnitAutoIntegrationReceipt>,
     ) -> Result<WorkUnitIntegrationBatch> {
         let (task, actor) = self.authorize_work_unit(&source, work_unit_id).await?;
-        self.verify_integration_recovery_result(work_unit_id, execution_id).await?;
+        self.verify_integration_recovery_result(work_unit_id, execution_id)
+            .await?;
         let unit = WorkUnitRepo::get_by_id(&*self.db, work_unit_id)
             .await?
             .ok_or_else(|| not_found("work_unit", work_unit_id))?;

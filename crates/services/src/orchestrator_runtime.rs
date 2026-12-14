@@ -1172,7 +1172,11 @@ impl OrchestratorRuntime {
             | "work_unit.integration_conflicted"
             | "work_unit.integration_failed" => {
                 if event.event_type == "work_unit.integration_conflicted"
-                    && coordination.as_ref().is_some_and(|c| c.mode == db::TaskCoordinationMode::PrepareAndExecute && c.revoked_at.is_none() && !c.team_stale)
+                    && coordination.as_ref().is_some_and(|c| {
+                        c.mode == db::TaskCoordinationMode::PrepareAndExecute
+                            && c.revoked_at.is_none()
+                            && !c.team_stale
+                    })
                 {
                     return Ok(None);
                 }

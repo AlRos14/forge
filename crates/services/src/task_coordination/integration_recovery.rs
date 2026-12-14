@@ -1,8 +1,8 @@
 //! Conflicts become exact, bounded coordinator plans. Old results and failed
 //! receipts remain immutable; reconciliation happens in a new isolated WorkUnit.
 use super::*;
-use db::{ExecutionRepo, WorkUnitRepositoryIntegrationRepo, WorkspaceRepo};
 use crate::review_range::coverage::{ReviewCoverageService, ReviewCoverageStatus};
+use db::{ExecutionRepo, WorkUnitRepositoryIntegrationRepo, WorkspaceRepo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +34,9 @@ impl TaskCoordinationService {
             .bind(limit.clamp(1,100)).fetch_all(self.db.pool()).await?;
         for task_id in tasks {
             if let Err(error) = Box::pin(self.advance_integration_recovery(&task_id)).await {
+                let pending:Option<String>=sqlx::query_scalar("SELECT id FROM work_unit_integration_recovery WHERE task_id=? AND state!='resolved' ORDER BY created_at DESC,id DESC LIMIT 1")
+                    .bind(&task_id).fetch_optional(self.db.pool()).await?;
+                if let Some(id)=pending { self.recovery_progress(&id,"blocked",&error.to_string().chars().take(4000).collect::<String>()).await?; }
                 tracing::warn!(%task_id,%error,"integration recovery remains durable for its next authorized tick");
             }
         }
@@ -48,155 +51,314 @@ impl TaskCoordinationService {
                 AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=i.work_unit_id AND s.outcome='success'))
             ORDER BY created_at DESC,id DESC LIMIT 1")
             .bind(task_id).fetch_optional(self.db.pool()).await?;
-        let recovery_id: String = if let Some(row) = row { row.try_get("id")? } else {
+        let recovery_id: String = if let Some(row) = row {
+            row.try_get("id")?
+        } else {
             // Do not replace an in-flight human/quality plan or start a parallel
             // plan while another recovery already owns this Task.
             let busy: bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_coordination_request WHERE task_id=? AND state IN ('requested','running'))")
                 .bind(task_id).fetch_one(self.db.pool()).await?;
-            if busy { return Ok(()); }
+            if busy {
+                return Ok(());
+            }
             let candidate=sqlx::query("SELECT i.id,i.work_unit_id,i.execution_id,u.version,u.title,u.role FROM work_unit_integration i JOIN work_unit u ON u.id=i.work_unit_id
                 WHERE i.task_id=? AND i.outcome='conflict' AND u.status='completed'
                 AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=u.id AND s.outcome='success')
                 AND NOT EXISTS(SELECT 1 FROM work_unit_integration_recovery r WHERE r.integration_id=i.id)
                 ORDER BY EXISTS(SELECT 1 FROM work_unit_integration_recovery parent WHERE parent.recovery_work_unit_id=u.id) DESC,i.created_at,i.id LIMIT 1")
                 .bind(task_id).fetch_optional(self.db.pool()).await?;
-            let Some(candidate)=candidate else {return Ok(());};
-            let integration_id:String=candidate.try_get("id")?;
-            let unit_id:String=candidate.try_get("work_unit_id")?;
-            let execution_id:String=candidate.try_get("execution_id")?;
-            let rows=WorkUnitRepositoryIntegrationRepo::list_by_work_unit(&*self.db,&unit_id).await?;
-            let sources:Vec<RecoverySource>=rows.into_iter().filter(|r|r.work_unit_integration_id==integration_id)
-                .map(|r|RecoverySource{repo_id:r.repo_id,source_sha:r.source_sha,target_workspace_id:r.target_workspace_id}).collect();
+            let Some(candidate) = candidate else {
+                return Ok(());
+            };
+            let integration_id: String = candidate.try_get("id")?;
+            let unit_id: String = candidate.try_get("work_unit_id")?;
+            let execution_id: String = candidate.try_get("execution_id")?;
+            let rows =
+                WorkUnitRepositoryIntegrationRepo::list_by_work_unit(&*self.db, &unit_id).await?;
+            let sources: Vec<RecoverySource> = rows
+                .into_iter()
+                .filter(|r| r.work_unit_integration_id == integration_id)
+                .map(|r| RecoverySource {
+                    repo_id: r.repo_id,
+                    source_sha: r.source_sha,
+                    target_workspace_id: r.target_workspace_id,
+                })
+                .collect();
             // All repositories must have exact persisted source/target pins.
             // An unattempted multirepo row is not inferred from scalar fields.
-            let results=ExecutionRepo::list_repository_results(&*self.db,&execution_id).await?;
-            if sources.is_empty() || (!results.is_empty() && results.len()!=sources.len()) {
+            let results = ExecutionRepo::list_repository_results(&*self.db, &execution_id).await?;
+            if sources.is_empty() || (!results.is_empty() && results.len() != sources.len()) {
                 return Err(invalid_plan("integration recovery requires exact source/target pins for every result repository"));
             }
-            let sources_json=canonical_json(&sources)?;
-            let title:String=candidate.try_get("title")?;
-            let role:String=candidate.try_get("role")?;
+            let sources_json = canonical_json(&sources)?;
+            let title: String = candidate.try_get("title")?;
+            let role: String = candidate.try_get("role")?;
             let brief=CoordinationBrief{
                 objective:format!("Recover integration of completed work: {title}"),
                 constraints:Some(format!("This is technical reconciliation within the existing Task authorization. Preserve the completed result and all later Task changes. Create exactly ONE repository WorkUnit using existing role {role:?}, an explicitly eligible Agent, and exactly the pinned repository IDs. No scope/role/member/permission changes, no external actions, no merge to the default branch. The worker must merge EACH exact original source SHA into its own isolated WorkUnit branch, resolve conflicts and commit a result retaining that SHA in ancestry; never modify the original source or Task integration workspace. Do not depend on the original WorkUnit (its integration is the blocked prerequisite). Keep the original P1 decisions; do not ask them again. Plan a review checkpoint after the recovery WorkUnit; Forge independently reviews the integrated range before finalizing the original result. Exact integration: {integration_id}; original WorkUnit: {unit_id}; original result Execution: {execution_id}; source pins: {sources_json}")),
                 acceptance_criteria:vec!["Every original source commit remains in the recovery result ancestry; conflicts and later changes are reconciled and tested.".to_owned(),"Independent review of the exact integrated head passes; no verdict, authority or external action is approved by the coordinator.".to_owned()],
                 context:Some(json!({"integration_recovery_id":integration_id,"original_work_unit_id":unit_id,"original_role":role,"sources":sources}).to_string()),
             };
-            let id=new_uuid_v4();let now=now_rfc3339();
+            let id = new_uuid_v4();
+            let now = now_rfc3339();
             sqlx::query("INSERT INTO work_unit_integration_recovery(id,task_id,integration_id,source_work_unit_id,source_execution_id,source_work_unit_version,sources_json,authorization_version,team_digest,envelope_digest,brief_json,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'queued',?,?) ON CONFLICT(integration_id) DO NOTHING")
                 .bind(&id).bind(task_id).bind(&integration_id).bind(unit_id).bind(execution_id).bind(candidate.try_get::<i64,_>("version")?).bind(sources_json)
                 .bind(coordination.authorization_version).bind(&coordination.team_digest).bind(&coordination.envelope_digest).bind(canonical_json(&brief)?).bind(&now).bind(&now).execute(self.db.pool()).await?;
-            sqlx::query_scalar("SELECT id FROM work_unit_integration_recovery WHERE integration_id=?").bind(integration_id).fetch_one(self.db.pool()).await?
+            sqlx::query_scalar(
+                "SELECT id FROM work_unit_integration_recovery WHERE integration_id=?",
+            )
+            .bind(integration_id)
+            .fetch_one(self.db.pool())
+            .await?
         };
-        self.advance_recovery_row(&recovery_id,&coordination).await
+        self.advance_recovery_row(&recovery_id, &coordination).await
     }
 
-    async fn recovery_progress(&self,id:&str,state:&str,detail:&str)->Result<()> {
+    async fn recovery_progress(&self, id: &str, state: &str, detail: &str) -> Result<()> {
         let row=sqlx::query("UPDATE work_unit_integration_recovery SET state=?,detail=?,updated_at=? WHERE id=? AND state!='resolved' AND (state!=? OR detail IS NOT ?) RETURNING task_id,source_work_unit_id,recovery_work_unit_id,updated_at")
             .bind(state).bind(detail).bind(now_rfc3339()).bind(id).bind(state).bind(detail).fetch_optional(self.db.pool()).await?;
-        if let Some(row)=row {
-            let task_id:String=row.try_get("task_id")?;
-            let updated_at:String=row.try_get("updated_at")?;
-            let work_unit_id=row.try_get::<Option<String>,_>("recovery_work_unit_id")?.unwrap_or(row.try_get("source_work_unit_id")?);
+        if let Some(row) = row {
+            let task_id: String = row.try_get("task_id")?;
+            let updated_at: String = row.try_get("updated_at")?;
+            let work_unit_id = row
+                .try_get::<Option<String>, _>("recovery_work_unit_id")?
+                .unwrap_or(row.try_get("source_work_unit_id")?);
             let mut event=self.event("task.coordination_integration_recovery_changed","work_unit_integration_recovery",id,"system",None,&task_id,json!({"task_id":task_id,"recovery_id":id,"work_unit_id":work_unit_id,"state":state}),&updated_at);
-            event.dedupe_key=Some(format!("integration-recovery:{id}:{state}:{updated_at}"));
+            event.dedupe_key = Some(format!("integration-recovery:{id}:{state}:{updated_at}"));
             self.domain_events.append(event).await?;
         }
         Ok(())
     }
 
-    async fn advance_recovery_row(&self,id:&str,coordination:&TaskCoordination)->Result<()> {
-        let row=sqlx::query("SELECT * FROM work_unit_integration_recovery WHERE id=?").bind(id).fetch_one(self.db.pool()).await?;
-        if row.try_get::<i64,_>("authorization_version")?!=coordination.authorization_version
-            || row.try_get::<String,_>("team_digest")?!=coordination.team_digest
-            || row.try_get::<String,_>("envelope_digest")?!=coordination.envelope_digest {
+    async fn advance_recovery_row(&self, id: &str, coordination: &TaskCoordination) -> Result<()> {
+        let row = sqlx::query("SELECT * FROM work_unit_integration_recovery WHERE id=?")
+            .bind(id)
+            .fetch_one(self.db.pool())
+            .await?;
+        if row.try_get::<i64, _>("authorization_version")? != coordination.authorization_version
+            || row.try_get::<String, _>("team_digest")? != coordination.team_digest
+            || row.try_get::<String, _>("envelope_digest")? != coordination.envelope_digest
+        {
             return self.recovery_progress(id,"blocked","Recovery authorization changed; inspect the exact plan before continuing under the new team or envelope.").await;
         }
-        let task_id:String=row.try_get("task_id")?;
-        let user=coordination.requested_by.as_deref().ok_or_else(||invalid_plan("integration recovery has no current Human authorizer"))?;
-        let task=TaskRepo::get_by_id(&*self.db,&task_id,false).await?.ok_or_else(||invalid_plan("recovery Task missing"))?;
-        let request=if let Some(request_id)=row.try_get::<Option<String>,_>("request_id")? {
-            TaskCoordinationRepo::get_task_coordination_request(&*self.db,&request_id).await?.ok_or_else(||invalid_plan("recovery request missing"))?
+        let task_id: String = row.try_get("task_id")?;
+        let user = coordination
+            .requested_by
+            .as_deref()
+            .ok_or_else(|| invalid_plan("integration recovery has no current Human authorizer"))?;
+        let task = TaskRepo::get_by_id(&*self.db, &task_id, false)
+            .await?
+            .ok_or_else(|| invalid_plan("recovery Task missing"))?;
+        let request = if let Some(request_id) = row.try_get::<Option<String>, _>("request_id")? {
+            TaskCoordinationRepo::get_task_coordination_request(&*self.db, &request_id)
+                .await?
+                .ok_or_else(|| invalid_plan("recovery request missing"))?
         } else {
-            let brief=serde_json::from_str(&row.try_get::<String,_>("brief_json")?).map_err(|_|invalid_plan("invalid recovery brief"))?;
-            let key=format!("integration-recovery-plan:{id}");
-            let request=if let Some(existing)=TaskCoordinationRepo::get_task_coordination_request_by_key(&*self.db,&task_id,&key).await? {existing} else {
-                self.request_turn(&task_id,user,TurnRequestInput{expected_task_version:task.version,expected_coordination_version:coordination.authorization_version,brief,idempotency_key:key}).await?.0
+            let brief = serde_json::from_str(&row.try_get::<String, _>("brief_json")?)
+                .map_err(|_| invalid_plan("invalid recovery brief"))?;
+            let key = format!("integration-recovery-plan:{id}");
+            let request = if let Some(existing) =
+                TaskCoordinationRepo::get_task_coordination_request_by_key(
+                    &*self.db, &task_id, &key,
+                )
+                .await?
+            {
+                existing
+            } else {
+                self.request_turn(
+                    &task_id,
+                    user,
+                    TurnRequestInput {
+                        expected_task_version: task.version,
+                        expected_coordination_version: coordination.authorization_version,
+                        brief,
+                        idempotency_key: key,
+                    },
+                )
+                .await?
+                .0
             };
             sqlx::query("UPDATE work_unit_integration_recovery SET request_id=?,state='planning',updated_at=? WHERE id=? AND request_id IS NULL")
                 .bind(&request.id).bind(now_rfc3339()).bind(id).execute(self.db.pool()).await?;
             request
         };
-        if matches!(request.state,TaskCoordinationRequestState::Failed|TaskCoordinationRequestState::Uncertain|TaskCoordinationRequestState::Cancelled) {
-            return self.recovery_progress(id,"blocked",request.failure_message.as_deref().unwrap_or("Coordinator recovery request needs attention")).await;
+        if matches!(
+            request.state,
+            TaskCoordinationRequestState::Failed
+                | TaskCoordinationRequestState::Uncertain
+                | TaskCoordinationRequestState::Cancelled
+        ) {
+            return self
+                .recovery_progress(
+                    id,
+                    "blocked",
+                    request
+                        .failure_message
+                        .as_deref()
+                        .unwrap_or("Coordinator recovery request needs attention"),
+                )
+                .await;
         }
-        let plan=match request.plan_artifact_id.as_deref() { Some(artifact_id)=>TaskCoordinationRepo::get_task_coordination_plan(&*self.db,artifact_id).await?,None=>None };
-        let Some(plan)=plan else{return Ok(());};
-        let materialization=TaskCoordinationRepo::get_task_coordination_materialization(&*self.db,&plan.artifact_id).await?;
-        let Some(materialization)=materialization else{return Ok(());};
-        let ids:Vec<String>=serde_json::from_str(&materialization.work_unit_ids_json).map_err(|_|invalid_plan("invalid recovery materialization"))?;
-        let [unit_id]=ids.as_slice() else{return Err(invalid_plan("recovery plan must materialize exactly one WorkUnit"));};
+        let plan = match request.plan_artifact_id.as_deref() {
+            Some(artifact_id) => {
+                TaskCoordinationRepo::get_task_coordination_plan(&*self.db, artifact_id).await?
+            }
+            None => None,
+        };
+        let Some(plan) = plan else {
+            return Ok(());
+        };
+        let materialization = TaskCoordinationRepo::get_task_coordination_materialization(
+            &*self.db,
+            &plan.artifact_id,
+        )
+        .await?;
+        let Some(materialization) = materialization else {
+            return Ok(());
+        };
+        let ids: Vec<String> = serde_json::from_str(&materialization.work_unit_ids_json)
+            .map_err(|_| invalid_plan("invalid recovery materialization"))?;
+        let [unit_id] = ids.as_slice() else {
+            return Err(invalid_plan(
+                "recovery plan must materialize exactly one WorkUnit",
+            ));
+        };
         sqlx::query("UPDATE work_unit_integration_recovery SET recovery_work_unit_id=?,updated_at=? WHERE id=? AND recovery_work_unit_id IS NULL")
             .bind(unit_id).bind(now_rfc3339()).bind(id).execute(self.db.pool()).await?;
-        let unit=WorkUnitRepo::get_by_id(&*self.db,unit_id).await?.ok_or_else(||invalid_plan("recovery WorkUnit missing"))?;
-        if unit.status==WorkUnitStatus::Cancelled {return self.recovery_progress(id,"blocked","The recovery WorkUnit was explicitly cancelled; no automatic resurrection is permitted.").await;}
-        if unit.status!=WorkUnitStatus::Completed {return self.recovery_progress(id,"working","The orchestrator delegated isolated conflict reconciliation to the selected Agent.").await;}
-        let integrations=WorkUnitRepo::list_integrations(&*self.db,unit_id).await?;
-        if !integrations.iter().any(|i|i.outcome==WorkUnitIntegrationOutcome::Success) {
-            return self.recovery_progress(id,"integrating","The recovery result is complete; Forge is integrating its exact result.").await;
+        let unit = WorkUnitRepo::get_by_id(&*self.db, unit_id)
+            .await?
+            .ok_or_else(|| invalid_plan("recovery WorkUnit missing"))?;
+        if unit.status == WorkUnitStatus::Cancelled {
+            return self.recovery_progress(id,"blocked","The recovery WorkUnit was explicitly cancelled; no automatic resurrection is permitted.").await;
         }
-        let sources:Vec<RecoverySource>=serde_json::from_str(&row.try_get::<String,_>("sources_json")?).map_err(|_|invalid_plan("invalid recovery sources"))?;
-        let coverage=ReviewCoverageService::new(Arc::clone(&self.db),self.workspace_root.clone());
-        let mut targets=Vec::new();
+        if unit.status != WorkUnitStatus::Completed {
+            return self.recovery_progress(id,"working","The orchestrator delegated isolated conflict reconciliation to the selected Agent.").await;
+        }
+        let integrations = WorkUnitRepo::list_integrations(&*self.db, unit_id).await?;
+        if !integrations
+            .iter()
+            .any(|i| i.outcome == WorkUnitIntegrationOutcome::Success)
+        {
+            return self
+                .recovery_progress(
+                    id,
+                    "integrating",
+                    "The recovery result is complete; Forge is integrating its exact result.",
+                )
+                .await;
+        }
+        let sources: Vec<RecoverySource> =
+            serde_json::from_str(&row.try_get::<String, _>("sources_json")?)
+                .map_err(|_| invalid_plan("invalid recovery sources"))?;
+        let coverage =
+            ReviewCoverageService::new(Arc::clone(&self.db), self.workspace_root.clone());
+        let mut targets = Vec::new();
         for source in sources {
-            let workspace=WorkspaceRepo::get_by_id(&*self.db,&source.target_workspace_id).await?.ok_or_else(||invalid_plan("integration target missing"))?;
-            let head=git::get_current_sha(std::path::Path::new(&workspace.worktree_path)).await?;
-            if !recovery_is_ancestor(std::path::Path::new(&workspace.worktree_path),&source.source_sha,&head).await? {
-                return self.recovery_progress(id,"blocked","The integrated recovery does not retain the exact original source commit.").await;
+            let workspace = WorkspaceRepo::get_by_id(&*self.db, &source.target_workspace_id)
+                .await?
+                .ok_or_else(|| invalid_plan("integration target missing"))?;
+            let head = git::get_current_sha(std::path::Path::new(&workspace.worktree_path)).await?;
+            if !recovery_is_ancestor(
+                std::path::Path::new(&workspace.worktree_path),
+                &source.source_sha,
+                &head,
+            )
+            .await?
+            {
+                return self
+                    .recovery_progress(
+                        id,
+                        "blocked",
+                        "The integrated recovery does not retain the exact original source commit.",
+                    )
+                    .await;
             }
-            let reviewed=coverage.compute(&task_id,&source.repo_id,Some(&head)).await?;
-            if reviewed.status!=ReviewCoverageStatus::Satisfied {
+            let reviewed = coverage
+                .compute(&task_id, &source.repo_id, Some(&head))
+                .await?;
+            if reviewed.status != ReviewCoverageStatus::Satisfied {
                 return self.recovery_progress(id,"reviewing","Waiting for independent passing coverage of the exact recovered integration head.").await;
             }
             targets.push(json!({"repo_id":source.repo_id,"workspace_id":source.target_workspace_id,"head":head}));
         }
         sqlx::query("UPDATE work_unit_integration_recovery SET state='finalizing',verified_targets_json=?,updated_at=? WHERE id=? AND state!='resolved'")
             .bind(serde_json::to_string(&targets).map_err(|_|invalid_plan("invalid recovered targets"))?).bind(now_rfc3339()).bind(id).execute(self.db.pool()).await?;
-        let Some(work_units)=self.work_unit_service.as_ref() else{return Ok(());};
+        let Some(work_units) = self.work_unit_service.as_ref() else {
+            return Ok(());
+        };
         // This is an ordinary serialized integration, now an unchanged merge:
         // ancestry is already materialized and independently reviewed. The new
         // reserved-key SQL guard rechecks current authority and exact target.
-        let batch=work_units.integrate(CollaborationActorSource::Human(user.to_owned()),&row.try_get::<String,_>("source_work_unit_id")?,&row.try_get::<String,_>("source_execution_id")?,&format!("integration-recovery-settle:{id}")).await?;
-        if batch.items.iter().all(|r|matches!(r.outcome.as_str(),"success"|"unchanged")) {
+        let batch = work_units
+            .integrate(
+                CollaborationActorSource::Human(user.to_owned()),
+                &row.try_get::<String, _>("source_work_unit_id")?,
+                &row.try_get::<String, _>("source_execution_id")?,
+                &format!("integration-recovery-settle:{id}"),
+            )
+            .await?;
+        if batch
+            .items
+            .iter()
+            .all(|r| matches!(r.outcome.as_str(), "success" | "unchanged"))
+        {
             self.recovery_progress(id,"resolved","Original result integrated through independently reviewed conflict reconciliation; failed receipts remain historical.").await?;
         }
         Ok(())
     }
 
-    pub(super) async fn validate_integration_recovery_plan(&self,request:&TaskCoordinationRequest,plan:&WorkUnitPlan)->Result<()> {
-        if !request.idempotency_key.starts_with("integration-recovery-plan:"){return Ok(());}
+    pub(super) async fn validate_integration_recovery_plan(
+        &self,
+        request: &TaskCoordinationRequest,
+        plan: &WorkUnitPlan,
+    ) -> Result<()> {
+        if !request
+            .idempotency_key
+            .starts_with("integration-recovery-plan:")
+        {
+            return Ok(());
+        }
         let row=sqlx::query("SELECT r.sources_json,u.role FROM work_unit_integration_recovery r JOIN work_unit u ON u.id=r.source_work_unit_id WHERE r.task_id=? AND ?='integration-recovery-plan:'||r.id")
             .bind(&request.task_id).bind(&request.idempotency_key).fetch_one(self.db.pool()).await?;
-        let sources:Vec<RecoverySource>=serde_json::from_str(&row.try_get::<String,_>("sources_json")?).map_err(|_|invalid_plan("invalid recovery source pins"))?;
-        let [unit]=plan.work_units.as_slice() else{return Err(invalid_plan("integration recovery requires exactly one bounded repository WorkUnit"));};
-        let expected:BTreeMap<_,_>=sources.iter().map(|s|(s.repo_id.as_str(),s.source_sha.as_str())).collect();
-        let selected:HashSet<_>=unit.repository_ids.iter().map(String::as_str).collect();
-        if !unit.requires_integration || unit.role!=row.try_get::<String,_>("role")?
-            || !matches!(unit.assigned_actor,Some(ApiActorRef::Agent(_)))
-            || unit.parent_key.is_some() || !unit.depends_on.is_empty() || unit.review_subject_key.is_some()
-            || selected.len()!=expected.len() || !expected.keys().all(|id|selected.contains(id))
-            || plan.repository_set.is_some() || plan.delivery.is_some()
-            || plan.review_checkpoints.len()!=1 {
+        let sources: Vec<RecoverySource> =
+            serde_json::from_str(&row.try_get::<String, _>("sources_json")?)
+                .map_err(|_| invalid_plan("invalid recovery source pins"))?;
+        let [unit] = plan.work_units.as_slice() else {
+            return Err(invalid_plan(
+                "integration recovery requires exactly one bounded repository WorkUnit",
+            ));
+        };
+        let expected: BTreeMap<_, _> = sources
+            .iter()
+            .map(|s| (s.repo_id.as_str(), s.source_sha.as_str()))
+            .collect();
+        let selected: HashSet<_> = unit.repository_ids.iter().map(String::as_str).collect();
+        if !unit.requires_integration
+            || unit.role != row.try_get::<String, _>("role")?
+            || !matches!(unit.assigned_actor, Some(ApiActorRef::Agent(_)))
+            || unit.parent_key.is_some()
+            || !unit.depends_on.is_empty()
+            || unit.review_subject_key.is_some()
+            || selected.len() != expected.len()
+            || !expected.keys().all(|id| selected.contains(id))
+            || plan.repository_set.is_some()
+            || plan.delivery.is_some()
+            || plan.review_checkpoints.len() != 1
+        {
             return Err(invalid_plan("integration recovery must retain exact repository/role scope, an eligible Agent, no blocked prerequisite, and an independent range-review checkpoint"));
         }
-        let instructions=unit.execution_instructions.as_deref().unwrap_or_default();
-        if !sources.iter().all(|s|instructions.contains(&s.source_sha)) {
+        let instructions = unit.execution_instructions.as_deref().unwrap_or_default();
+        if !sources.iter().all(|s| instructions.contains(&s.source_sha)) {
             return Err(invalid_plan("recovery execution instructions must pin every original source SHA and preserve its ancestry"));
         }
         Ok(())
     }
 }
 
-pub(crate) async fn recovery_is_ancestor(path:&std::path::Path,source:&str,head:&str)->Result<bool>{
-    Ok(git::is_ancestor(path,source,head).await?)
+pub(crate) async fn recovery_is_ancestor(
+    path: &std::path::Path,
+    source: &str,
+    head: &str,
+) -> Result<bool> {
+    Ok(git::is_ancestor(path, source, head).await?)
 }

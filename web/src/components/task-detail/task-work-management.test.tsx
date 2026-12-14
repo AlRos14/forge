@@ -354,7 +354,7 @@ describe('TaskWorkManagement reviewer setup', () => {
     queryClient.clear()
   })
 
-  it('multirepo_lifecycle_partial_batches_visible_and_retryable', async () => {
+  it('multirepo_lifecycle_terminal_conflict_is_visible_without_a_pending_retry', async () => {
     const unit = {
       ...sourceUnit(),
       requires_integration: true,
@@ -465,10 +465,15 @@ describe('TaskWorkManagement reviewer setup', () => {
     ).toBeNull()
     expect(screen.getByText(/repo-primary · conflict/)).toBeTruthy()
     expect(screen.getByText(/repo-affected · success/)).toBeTruthy()
-    const retry = screen.getByRole('button', {
-      name: 'Retry pending repository integrations',
-    })
-    fireEvent.click(retry)
+    expect(
+      screen.queryByRole('button', { name: 'Retry pending repository integrations' }),
+    ).toBeNull()
+    fireEvent.change(
+      screen.getByRole('combobox', { name: `Execution to integrate ${unit.title}` }),
+      { target: { value: 'execution-1' } },
+    )
+    const integrate = screen.getByRole('button', { name: 'Integrate selected result' })
+    fireEvent.click(integrate)
     await waitFor(() =>
       expect(
         fetchMock.mock.calls.filter(([input]) =>
@@ -476,7 +481,7 @@ describe('TaskWorkManagement reviewer setup', () => {
         ),
       ).toHaveLength(1),
     )
-    fireEvent.click(retry)
+    fireEvent.click(integrate)
     await waitFor(() =>
       expect(
         fetchMock.mock.calls.filter(([input]) =>

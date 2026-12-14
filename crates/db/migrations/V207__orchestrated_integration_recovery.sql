@@ -51,7 +51,7 @@ WHEN NEW.idempotency_key LIKE 'integration-recovery-plan:%'
  JOIN work_unit u ON u.id=r.source_work_unit_id
  WHERE NEW.idempotency_key='integration-recovery-plan:'||r.id
  AND NEW.task_id=r.task_id AND NEW.authorization_version=r.authorization_version
- AND NEW.kind='work_unit_plan' AND NEW.brief_json=r.brief_json AND NEW.requested_by=c.requested_by
+ AND NEW.kind='work_unit_plan' AND NEW.brief_json=r.brief_json
  AND c.authorization_version=r.authorization_version AND c.team_digest=r.team_digest
  AND c.envelope_digest=r.envelope_digest AND c.mode='prepare_and_execute'
  AND c.revoked_at IS NULL AND c.team_stale=0 AND d.state='running'

@@ -1142,7 +1142,14 @@ it('shows actual review waiting after a completed Human continuation, rather tha
 
 it('keeps orchestrated integration recovery with Forge instead of asking the Human again', () => {
   const current = overview({
-    blockers: [{ code: 'integration.recovering', message: 'WorkUnit recovery-1 recovers integration of original-1: reviewing.', task_role_id: null, actor_ref: null }],
+    blockers: [
+      {
+        code: 'integration.recovering',
+        message: 'WorkUnit recovery-1 recovers integration of original-1: reviewing.',
+        task_role_id: null,
+        actor_ref: null,
+      },
+    ],
   })
   const next = deriveCoordinationNextAction(current, request({ state: 'materialized' }), null)
   expect(next.owner).toBe('Forge')
@@ -1151,9 +1158,25 @@ it('keeps orchestrated integration recovery with Forge instead of asking the Hum
 })
 
 it('does not hide reviewer eligibility behind orchestrated integration recovery', () => {
-  const next = deriveCoordinationNextAction(overview({blockers: [
-    { code: 'integration.recovering', message: 'WorkUnit recovery-1 reconciliation.', task_role_id: null, actor_ref: null },
-    { code: 'review.checkpoint.reviewer_unavailable', message: 'Configure an eligible reviewer', task_role_id: 'reviewer', actor_ref: null },
-  ]}), request({ state: 'materialized' }), null)
+  const next = deriveCoordinationNextAction(
+    overview({
+      blockers: [
+        {
+          code: 'integration.recovering',
+          message: 'WorkUnit recovery-1 reconciliation.',
+          task_role_id: null,
+          actor_ref: null,
+        },
+        {
+          code: 'review.checkpoint.reviewer_unavailable',
+          message: 'Configure an eligible reviewer',
+          task_role_id: 'reviewer',
+          actor_ref: null,
+        },
+      ],
+    }),
+    request({ state: 'materialized' }),
+    null,
+  )
   expect(next.owner).toBe('You')
 })

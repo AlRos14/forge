@@ -6240,14 +6240,22 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
             {
                 let recovery=sqlx::query("SELECT id,state,detail,recovery_work_unit_id FROM work_unit_integration_recovery WHERE source_work_unit_id=? AND state!='resolved' ORDER BY created_at DESC LIMIT 1")
                     .bind(&unit.id).fetch_optional(self.db.pool()).await?;
-                if let Some(recovery)=recovery {
-                    let state:String=recovery.try_get("state")?;
-                    if state!="blocked" {
-                        let work_id=recovery.try_get::<Option<String>,_>("recovery_work_unit_id")?.unwrap_or_else(||unit.id.clone());
-                        blocker.code="integration.recovering".to_owned();
+                if let Some(recovery) = recovery {
+                    let state: String = recovery.try_get("state")?;
+                    if state != "blocked" {
+                        let work_id = recovery
+                            .try_get::<Option<String>, _>("recovery_work_unit_id")?
+                            .unwrap_or_else(|| unit.id.clone());
+                        blocker.code = "integration.recovering".to_owned();
                         blocker.message=format!("WorkUnit {work_id} recovers integration of {}: {state}. {}",unit.id,recovery.try_get::<Option<String>,_>("detail")?.unwrap_or_else(||"The orchestrator owns this technical recovery; no repeated P1 decision is required.".to_owned()));
                     } else {
-                        blocker.message=format!("WorkUnit {} integration recovery needs attention: {}",unit.id,recovery.try_get::<Option<String>,_>("detail")?.unwrap_or_default());
+                        blocker.message = format!(
+                            "WorkUnit {} integration recovery needs attention: {}",
+                            unit.id,
+                            recovery
+                                .try_get::<Option<String>, _>("detail")?
+                                .unwrap_or_default()
+                        );
                     }
                 }
                 blockers.push(blocker);
@@ -6365,7 +6373,8 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
         plan_authorization_version: i64,
         materializing: bool,
     ) -> Result<()> {
-        self.validate_integration_recovery_plan(request, plan).await?;
+        self.validate_integration_recovery_plan(request, plan)
+            .await?;
         let proposed_repository_set = self
             .validate_replan_repository_set(request, task, plan)
             .await?;

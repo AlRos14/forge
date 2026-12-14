@@ -4215,3 +4215,6 @@ async fn execute_plan_rejects_ready_to_merge_before_approval_or_materialization(
     .unwrap();
     assert_eq!(bindings, 0);
 }
+
+#[path = "task_coordination/integration_recovery.rs"]
+mod integration_recovery;
