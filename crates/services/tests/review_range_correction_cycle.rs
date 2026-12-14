@@ -2001,7 +2001,10 @@ async fn normal_integration_result(
             target_workspace_id: fixture.integration_workspace_id.clone(),
             target_branch: fixture.integration_branch.clone(),
             target_before_sha: target_before.clone(),
-            operation_idempotency_key: format!("normal-after-correction:{}", fixture.task_id),
+            operation_idempotency_key: format!(
+                "normal-after-correction:{}:{work_unit_id}",
+                fixture.task_id
+            ),
             started_at: now.clone(),
             created_at: now.clone(),
         },
