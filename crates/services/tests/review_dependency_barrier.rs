@@ -1999,10 +1999,28 @@ async fn provider_start_rechecks_the_barrier_after_admission() {
     );
 }
 
+async fn assert_list_matches_readiness(fixture: &Fixture) {
+    let service = work_unit_service(fixture);
+    let source = services::CollaborationActorSource::Human(fixture.owner_id.clone());
+    let units = service
+        .list_with_readiness(source.clone(), &fixture.task_id)
+        .await
+        .expect("list with checkpoint waits");
+    assert!(units.iter().any(|(unit, _)| unit.id == fixture.dependent_id));
+    for (unit, listed) in units {
+        let exact = service
+            .readiness(source.clone(), &unit.id)
+            .await
+            .expect("single readiness");
+        assert_eq!(listed, exact, "readiness for {}", unit.id);
+    }
+}
+
 #[tokio::test]
 async fn consumer_readiness_and_workspace_prepare_wait_for_the_checkpoint() {
     let fixture = seed_fixture().await;
     let source = services::CollaborationActorSource::Human(fixture.owner_id.clone());
+    assert_list_matches_readiness(&fixture).await;
     let readiness = work_unit_service(&fixture)
         .readiness(source.clone(), &fixture.dependent_id)
         .await
@@ -2040,6 +2058,7 @@ async fn consumer_readiness_and_workspace_prepare_wait_for_the_checkpoint() {
         ReviewVerdict::Pass,
     )
     .await;
+    assert_list_matches_readiness(&fixture).await;
     let readiness = work_unit_service(&fixture)
         .readiness(
             services::CollaborationActorSource::Human(fixture.owner_id.clone()),

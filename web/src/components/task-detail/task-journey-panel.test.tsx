@@ -578,3 +578,35 @@ it('shows only the active execution model and opens its exact work', () => {
   expect(screen.queryByText('old-model')).toBeNull()
   expect(onOpenWorkUnit).toHaveBeenCalledWith('unit')
 })
+
+it('does not present a missing activity snapshot as an idle recovery or unresolved correction', () => {
+  data.decisions = []
+  data.findings = [
+    {
+      id: 'risk',
+      title: 'Review evidence',
+      open: true,
+      severity: 'P1',
+      correction_work_unit_ids: ['unit'],
+    },
+  ]
+  const current = overview({
+    blockers: [
+      {
+        code: 'integration.recovery.working',
+        message: 'WorkUnit unit recovery',
+        actor_ref: null,
+        task_role_id: null,
+      },
+    ],
+  })
+  current.dispatch.state = 'running'
+  renderPanel({ coordination: current, workUnitsState: 'loading' })
+  expect(within(screen.getByRole('status')).getByText('Loading team activity…')).toBeTruthy()
+  expect(
+    screen.queryByText(
+      /waiting to start|No workers running|Awaiting resolution|Reconciliation work allocated/,
+    ),
+  ).toBeNull()
+  expect(screen.getByText('Review evidence')).toBeTruthy()
+})

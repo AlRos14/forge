@@ -123,6 +123,14 @@ pub(crate) async fn response_for(
         )
         .await
         .map_err(ApiError::from)?;
+    response_with_readiness(state, unit, readiness).await
+}
+
+async fn response_with_readiness(
+    state: &AppState,
+    unit: WorkUnit,
+    readiness: services::WorkUnitReadiness,
+) -> ApiResult<WorkUnitResponse> {
     let review_subject = services::task_rework::get_review_subject(&state.db, &unit.id)
         .await
         .map_err(ApiError::from)?
@@ -214,15 +222,15 @@ pub async fn list_work_units(
 ) -> ApiResult<Json<Vec<WorkUnitResponse>>> {
     let units = state
         .work_unit_service
-        .list(
+        .list_with_readiness(
             CollaborationActorSource::Human(user.user_id.clone()),
             &task_id,
         )
         .await
         .map_err(ApiError::from)?;
     let mut result = Vec::with_capacity(units.len());
-    for unit in units {
-        result.push(response_for(&state, &user, unit).await?);
+    for (unit, readiness) in units {
+        result.push(response_with_readiness(&state, unit, readiness).await?);
     }
     Ok(Json(result))
 }

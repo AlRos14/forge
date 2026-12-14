@@ -498,6 +498,8 @@
     "seeEvidence": "View evidence",
     "noPendingAnswers": "No decision requests pending",
     "workersRunning": "Working now",
+    "workLoading": "Loading team activity…",
+    "workUnavailable": "Team activity could not be loaded.",
     "noWorkers": "No workers running",
     "workerStopped": "Worker stopped",
     "seeAttempt": "Inspect failed attempt",

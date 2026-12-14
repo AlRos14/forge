@@ -246,6 +246,8 @@
     "seeEvidence": "Ver evidencia",
     "noPendingAnswers": "Sin solicitudes de decisión pendientes",
     "workersRunning": "Trabajando ahora",
+    "workLoading": "Consultando la actividad del equipo…",
+    "workUnavailable": "No se pudo consultar la actividad del equipo",
     "noWorkers": "Ningún agente de ejecución activo",
     "workerStopped": "Ejecución interrumpida",
     "seeAttempt": "Ver ejecución fallida",

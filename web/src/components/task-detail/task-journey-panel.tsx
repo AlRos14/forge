@@ -291,7 +291,14 @@ export function TaskJourneyPanel({
   const needsIntervention = journey.nextTone === 'blocked' && !transport
   const recoveryGroups = [
     { team: false, items: recoveryBlockers.filter((item) => !isTeamRecoveryCode(item.code)) },
-    { team: true, items: recoveryBlockers.filter((item) => isTeamRecoveryCode(item.code)) },
+    {
+      team: true,
+      items: recoveryBlockers.filter(
+        (item) =>
+          isTeamRecoveryCode(item.code) &&
+          (workUnitsState === 'loaded' || !isIntegrationRecoveryCode(item.code)),
+      ),
+    },
   ].filter((group) => group.items.length)
   const objectiveStage = journey.stages.find((stage) => stage.id === 'objective')
   const workStages = journey.stages.filter(
@@ -460,7 +467,7 @@ export function TaskJourneyPanel({
         ) : null}
       </div>
 
-      {(recoveryBlockers.length > 0 || pendingReviews.length > 0) &&
+      {(recoveryGroups.length > 0 || pendingReviews.length > 0) &&
       !['done', 'cancelled', 'merging', 'ready_to_merge'].includes(task.lifecycle.state) ? (
         <section aria-label="Actions needed to continue" className="space-y-3">
           {recoveryGroups.map(({ team, items }) => (
@@ -581,6 +588,7 @@ export function TaskJourneyPanel({
           findings={reviewFindingItems}
           decisions={humanDecisions}
           units={workUnits}
+          unitsState={workUnitsState}
           onOpenFinding={onOpenFinding}
         />
       ) : null}

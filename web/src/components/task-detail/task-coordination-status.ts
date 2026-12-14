@@ -875,6 +875,18 @@ export function deriveCoordinationNextAction(
     ].includes(blocker.code),
   )
   if (orchestratedRecovery.length && !humanRecovery && overview.dispatch.state === 'running') {
+    if (reviewContext.workUnitsState === 'loading' || reviewContext.workUnitsState === 'error') {
+      return {
+        summary:
+          reviewContext.workUnitsState === 'loading'
+            ? 'Loading team activity…'
+            : 'Team activity could not be loaded.',
+        detail: 'Recovery is recorded. Open work details to verify current activity.',
+        owner: 'Forge',
+        kind: 'wait',
+        tone: 'wait',
+      }
+    }
     return {
       summary: recoveryBlockers.some((item) => item.reviewStage === 'findings')
         ? 'Independent review returned findings for recovered work.'

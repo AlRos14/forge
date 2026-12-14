@@ -5,6 +5,7 @@ import type {
   ReviewFindingResponse,
   WorkUnitResponse,
 } from '@/types/generated'
+import type { ReviewFindingsDataState } from './task-review-triage'
 import { parseReviewFindingQuestion } from './human-decision-summary'
 
 /** One finding can appear in several reports, answers and corrections. Only
@@ -13,11 +14,13 @@ export function ReviewPriorities({
   findings,
   decisions,
   units,
+  unitsState,
   onOpenFinding,
 }: {
   findings: ReviewFindingResponse[]
   decisions: HumanDecisionResponse[]
   units: WorkUnitResponse[]
+  unitsState: ReviewFindingsDataState
   onOpenFinding?: (id: string) => void
 }) {
   const text = useOperabilityText()
@@ -61,15 +64,20 @@ export function ReviewPriorities({
                 ['success', 'unchanged'].includes(integration.outcome),
             ),
           )
-          const state = active
-            ? text('correctionRunning')
-            : corrections.some((unit) => unit.status === 'open')
-              ? text('correctionWaiting')
-              : corrections.some((unit) => unit.readiness?.awaiting_integration)
-                ? text('integrationWaiting')
-                : integrated
-                  ? text('verificationOutstanding')
-                  : text('resolutionOutstanding')
+          const state =
+            unitsState === 'loading'
+              ? text('workLoading')
+              : unitsState === 'error'
+                ? text('workUnavailable')
+                : active
+                  ? text('correctionRunning')
+                  : corrections.some((unit) => unit.status === 'open')
+                    ? text('correctionWaiting')
+                    : corrections.some((unit) => unit.readiness?.awaiting_integration)
+                      ? text('integrationWaiting')
+                      : integrated
+                        ? text('verificationOutstanding')
+                        : text('resolutionOutstanding')
           const decision = pending.get(finding.id)
           return (
             <li key={finding.id} className="flex flex-wrap items-start gap-2 p-3 text-sm">

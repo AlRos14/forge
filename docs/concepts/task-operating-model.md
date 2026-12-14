@@ -45,7 +45,11 @@ El plan completo, el historial de decisiones, las unidades canceladas, el equipo
 los Gates y los diagnósticos se consultan mediante desplegables cerrados. Los
 controles de preparar y aprobar un plan siguen visibles cuando son el paso
 actual. Cargar datos o fallar al consultarlos no equivale a una tarea vacía,
-ausencia de bloqueos o aceptación de la entrega.
+ausencia de bloqueos o aceptación de la entrega. Mientras se cargan las
+unidades, Overview indica que está consultando la actividad y evita presentar
+una recuperación como parada. La lista calcula las dependencias de revisión
+una vez por petición autorizada. El inicio de un trabajo vuelve a comprobar
+sus propias condiciones con los datos vigentes.
 
 ## Responsabilidades
 

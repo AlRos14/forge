@@ -1445,44 +1445,48 @@ impl WorkUnitService {
         id: &str,
     ) -> Result<WorkUnitReadiness> {
         let unit = self.get(source, id).await?;
+        self.readiness_for_unit(&unit, None).await
+    }
+
+    /// The dependency barrier expands the whole Task graph. Read it once per
+    /// authorized list, never across requests or as authority for dispatch.
+    pub async fn list_with_readiness(
+        &self,
+        source: CollaborationActorSource,
+        task_id: &str,
+    ) -> Result<Vec<(WorkUnit, WorkUnitReadiness)>> {
+        let units = self.list(source, task_id).await?;
+        let blocked = sqlx::query_scalar::<_, String>(
+            "SELECT DISTINCT work_unit_id FROM review_plan_checkpoint_candidate_barrier
+             WHERE task_id = ? AND reviewed_pass = 0",
+        )
+        .bind(task_id)
+        .fetch_all(self.db.pool())
+        .await?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+        let mut result = Vec::with_capacity(units.len());
+        for unit in units {
+            let waiting = blocked.contains(&unit.id);
+            let readiness = self.readiness_for_unit(&unit, Some(waiting)).await?;
+            result.push((unit, readiness));
+        }
+        Ok(result)
+    }
+
+    async fn readiness_for_unit(
+        &self,
+        unit: &WorkUnit,
+        checkpoint_wait: Option<bool>,
+    ) -> Result<WorkUnitReadiness> {
+        let id = unit.id.as_str();
         let dependencies = WorkUnitRepo::list_dependencies(&*self.db, id).await?;
         let active_execution_ids = WorkUnitRepo::list_active_execution_ids(&*self.db, id).await?;
-        let allocation_eligible = if let Some(assigned_actor) = unit.assigned_actor.as_ref() {
-            let active_member = sqlx::query_scalar::<_, i64>(
-                "SELECT EXISTS(
-                    SELECT 1 FROM task_role tr
-                    JOIN role_membership rm ON rm.task_role_id = tr.id
-                    WHERE tr.task_id = ? AND tr.role = ?
-                      AND rm.actor_kind = ? AND rm.actor_id = ? AND rm.status = 'active'
-                )",
-            )
-            .bind(&unit.task_id)
-            .bind(&unit.role)
-            .bind(assigned_actor.kind().to_string())
-            .bind(assigned_actor.id())
-            .fetch_one(self.db.pool())
-            .await?
-                != 0;
-            active_member
-                && (!unit.requires_integration || matches!(assigned_actor, ActorRef::Agent(_)))
-        } else {
-            true
-        };
         let unsatisfied_dependency_ids = dependencies
             .into_iter()
             .filter(|dependency| !dependency.satisfied)
             .map(|dependency| dependency.depends_on_work_unit_id)
             .collect::<Vec<_>>();
-        let latest_execution_status: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM execution WHERE work_unit_id = ?
-             ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .bind(id)
-        .fetch_optional(self.db.pool())
-        .await?;
-        let awaiting_acceptance = unit.status == WorkUnitStatus::Open
-            && active_execution_ids.is_empty()
-            && latest_execution_status.as_deref() == Some("completed");
         let awaiting_review_approval = if let (Some(gate_id), Some(line_id)) = (
             unit.review_approval_gate_id.as_deref(),
             unit.review_approval_line_id.as_deref(),
@@ -1516,6 +1520,55 @@ impl WorkUnitService {
         } else {
             false
         };
+        let awaiting_integration = unit.status == WorkUnitStatus::Completed
+            && unit.requires_integration
+            && !WorkUnitRepo::list_integrations(&*self.db, id)
+                .await?
+                .iter()
+                .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success);
+        // A closed unit cannot launch. Keep its dependency, approval and
+        // integration evidence, but skip all launch-only lookups.
+        if unit.status != WorkUnitStatus::Open {
+            return Ok(WorkUnitReadiness {
+                runnable: false,
+                ready_for_allocation: false,
+                active_execution_ids,
+                unsatisfied_dependency_ids,
+                awaiting_integration,
+                awaiting_acceptance: false,
+                awaiting_review_approval,
+            });
+        }
+        let allocation_eligible = if let Some(assigned_actor) = unit.assigned_actor.as_ref() {
+            let active_member = sqlx::query_scalar::<_, i64>(
+                "SELECT EXISTS(
+                    SELECT 1 FROM task_role tr
+                    JOIN role_membership rm ON rm.task_role_id = tr.id
+                    WHERE tr.task_id = ? AND tr.role = ?
+                      AND rm.actor_kind = ? AND rm.actor_id = ? AND rm.status = 'active'
+                )",
+            )
+            .bind(&unit.task_id)
+            .bind(&unit.role)
+            .bind(assigned_actor.kind().to_string())
+            .bind(assigned_actor.id())
+            .fetch_one(self.db.pool())
+            .await?
+                != 0;
+            active_member
+                && (!unit.requires_integration || matches!(assigned_actor, ActorRef::Agent(_)))
+        } else {
+            true
+        };
+        let last_status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM execution WHERE work_unit_id = ?
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(self.db.pool())
+        .await?;
+        let awaiting_acceptance =
+            active_execution_ids.is_empty() && last_status.as_deref() == Some("completed");
         let has_review_subject: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM work_unit_review_subject WHERE review_work_unit_id = ?)",
         )
@@ -1541,25 +1594,27 @@ impl WorkUnitService {
         } else {
             true
         };
-        // A consumer must not pin its repository base before its prerequisite
-        // checkpoint passes; a correction may change that exact base.
-        let awaiting_review_checkpoint: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM review_plan_checkpoint_candidate_barrier
-             WHERE task_id = ? AND work_unit_id = ? AND reviewed_pass = 0)",
-        )
-        .bind(&unit.task_id)
-        .bind(id)
-        .fetch_one(self.db.pool())
-        .await?;
+        let awaiting_review_checkpoint = match checkpoint_wait {
+            Some(waiting) => waiting,
+            None => {
+                sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM review_plan_checkpoint_candidate_barrier
+                     WHERE task_id = ? AND work_unit_id = ? AND reviewed_pass = 0)",
+                )
+                .bind(&unit.task_id)
+                .bind(id)
+                .fetch_one(self.db.pool())
+                .await?
+            }
+        };
         let executor_available =
-            !crate::executor_availability::work_unit_executor_availability(&self.db, &unit)
+            !crate::executor_availability::work_unit_executor_availability(&self.db, unit)
                 .await?
                 .blocks_readiness();
         let report_repair_wait = formal_review
             && frozen_range.is_some()
             && crate::review_report_repair::blocks_dispatch(&self.db, id).await?;
         let scope_ready = !report_repair_wait
-            && unit.status == WorkUnitStatus::Open
             && !awaiting_review_checkpoint
             && executor_available
             && active_execution_ids.is_empty()
@@ -1570,12 +1625,6 @@ impl WorkUnitService {
         let runnable = scope_ready && allocation_eligible;
         let ready_for_allocation =
             scope_ready && (unit.assigned_actor.is_none() || !allocation_eligible);
-        let awaiting_integration = unit.status == WorkUnitStatus::Completed
-            && unit.requires_integration
-            && !WorkUnitRepo::list_integrations(&*self.db, id)
-                .await?
-                .iter()
-                .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success);
         Ok(WorkUnitReadiness {
             runnable,
             ready_for_allocation,
