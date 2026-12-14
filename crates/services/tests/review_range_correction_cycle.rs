@@ -3349,7 +3349,8 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     .unwrap();
     let review_base:Option<String>=sqlx::query_scalar("SELECT base_commit FROM review_checkpoint WHERE task_id=? AND repo_id=? AND head_commit=? AND state IN ('pending','in_review') ORDER BY created_at DESC LIMIT 1")
         .bind(&f.task_id).bind(&f.repo_id).bind(&reconciled).fetch_optional(f.db.pool()).await.unwrap();
-    let review_base = review_base.unwrap_or_else(|| panic!("recovered head must be scheduled: {observed:?}"));
+    let review_base =
+        review_base.unwrap_or_else(|| panic!("recovered head must be scheduled: {observed:?}"));
     assert_eq!(
         review_base, f.base_commit,
         "a recovered failed boundary must be reviewed from the Task base"
