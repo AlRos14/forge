@@ -1654,7 +1654,18 @@ async fn execute_correction(
     content: &str,
     message: &str,
 ) -> (String, String) {
-    let correction_sha=complete_correction_result(fixture,Arc::clone(&task_service),correction_id,execution_id,workspace_id,before_sha,file,content,message).await;
+    let correction_sha = complete_correction_result(
+        fixture,
+        Arc::clone(&task_service),
+        correction_id,
+        execution_id,
+        workspace_id,
+        before_sha,
+        file,
+        content,
+        message,
+    )
+    .await;
     run_dispatcher_check(fixture, task_service)
         .await
         .expect("dispatcher integrates the correction");
@@ -3027,47 +3038,212 @@ async fn unchanged_coverage_does_not_republish_committed_hints() {
 
 #[tokio::test]
 async fn integration_recovery_reconciles_real_conflict_and_requires_review_before_release() {
-    let f=fixture().await;
-    let (report,report_digest,_)=publish_range_review(&f,&f.base_commit,&f.boundary_head,&f.boundary_integration_id,ReviewVerdict::RequestChanges,Some(("recovery",ReviewFindingSeverity::P1)),&[]).await;
-    let finding:String=sqlx::query_scalar("SELECT id FROM review_finding WHERE report_artifact_id=?").bind(&report).fetch_one(f.db.pool()).await.unwrap();
-    let original=complete_range_triage(&f,&report,&report_digest,&finding).await;
-    let task_service=Arc::new(task_service(&f));
-    let (source_workspace,_,base,execution)=prepare_correction_execution(&f,task_service.clone(),&original).await;
-    let target=WorkspaceRepo::get_by_id(&*f.db,&f.integration_workspace_id).await.unwrap().unwrap();
-    let later=commit_file(Path::new(&target.worktree_path),"boundary.txt","later Task change\n","later Task change");
-    let source=complete_correction_result(&f,task_service.clone(),&original,&execution,&source_workspace,base,"boundary.txt","original correction\n","original correction").await;
-    let units=Arc::new(work_unit_service(&f));
-    let conflict=units.integrate(services::CollaborationActorSource::Human(f.owner_id.clone()),&original,&execution,"original-conflict").await.unwrap();
-    assert!(conflict.items.iter().any(|r|r.outcome=="conflict"));
-    assert_eq!(git(Path::new(&target.worktree_path),&["rev-parse","HEAD"]).trim(),later);
+    let f = fixture().await;
+    let (report, report_digest, _) = publish_range_review(
+        &f,
+        &f.base_commit,
+        &f.boundary_head,
+        &f.boundary_integration_id,
+        ReviewVerdict::RequestChanges,
+        Some(("recovery", ReviewFindingSeverity::P1)),
+        &[],
+    )
+    .await;
+    let finding: String =
+        sqlx::query_scalar("SELECT id FROM review_finding WHERE report_artifact_id=?")
+            .bind(&report)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    let original = complete_range_triage(&f, &report, &report_digest, &finding).await;
+    let task_service = Arc::new(task_service(&f));
+    let (source_workspace, _, base, execution) =
+        prepare_correction_execution(&f, task_service.clone(), &original).await;
+    let target = WorkspaceRepo::get_by_id(&*f.db, &f.integration_workspace_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let later = commit_file(
+        Path::new(&target.worktree_path),
+        "boundary.txt",
+        "later Task change\n",
+        "later Task change",
+    );
+    let source = complete_correction_result(
+        &f,
+        task_service.clone(),
+        &original,
+        &execution,
+        &source_workspace,
+        base,
+        "boundary.txt",
+        "original correction\n",
+        "original correction",
+    )
+    .await;
+    let units = Arc::new(work_unit_service(&f));
+    let conflict = units
+        .integrate(
+            services::CollaborationActorSource::Human(f.owner_id.clone()),
+            &original,
+            &execution,
+            "original-conflict",
+        )
+        .await
+        .unwrap();
+    assert!(conflict.items.iter().any(|r| r.outcome == "conflict"));
+    assert_eq!(
+        git(Path::new(&target.worktree_path), &["rev-parse", "HEAD"]).trim(),
+        later
+    );
 
     // Reauthorize the test's existing coordinator with a supported read-only
     // harness. No provider is contacted: the bounded plan is supplied below.
-    let c=db::TaskCoordinationRepo::get_task_coordination(&*f.db,&f.task_id).await.unwrap().unwrap();
-    let actor=c.coordinator_actor.clone().unwrap();
-    let agent=AgentRepo::get_by_id(&*f.db,actor.id()).await.unwrap().unwrap();
-    let profile=db::AgentProfileRepo::get_profile(&*f.db,&agent.profile_id).await.unwrap().unwrap();
-    let profile_id=new_uuid_v4();let now=now_rfc3339();
-    db::AgentProfileRepo::create_and_select_profile(&*f.db,db::CreateAgentProfile{
-        id:profile_id.clone(),identity_id:agent.id.clone(),backend_kind:profile.backend_kind,executor_type:"codex".to_owned(),provider:profile.provider,model:profile.model,reasoning_effort:profile.reasoning_effort,permission_policy:profile.permission_policy,prompt_template:profile.prompt_template,capabilities_json:profile.capabilities_json,tool_policy_json:profile.tool_policy_json,config_json:profile.config_json,credential_ref:profile.credential_ref,daemon_id:None,created_at:now.clone(),updated_at:now.clone()
-    },db::SelectAgentProfile{identity_id:agent.id.clone(),profile_id,expected_version:agent.version,updated_at:now.clone()}).await.unwrap();
-    let service=TaskCoordinationService::new(f.db.clone(),Arc::new(EventBus::new(64)))
-        .with_workspace_root(f.workspace_root.path().to_path_buf()).with_work_unit_service(units.clone());
-    let task=TaskRepo::get_by_id(&*f.db,&f.task_id,false).await.unwrap().unwrap();
-    service.authorize(&f.task_id,&f.owner_id,services::AuthorizationInput{expected_task_version:task.version,expected_coordination_version:c.authorization_version,mode:db::TaskCoordinationMode::PrepareAndExecute,coordinator_task_role_id:c.coordinator_task_role_id.clone(),coordinator_actor:Some(actor.clone()),envelope:Some(serde_json::from_str(&c.envelope_json).unwrap()),idempotency_key:"authorize-conflict-recovery".to_owned()}).await.unwrap();
+    let c = db::TaskCoordinationRepo::get_task_coordination(&*f.db, &f.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let actor = c.coordinator_actor.clone().unwrap();
+    let agent = AgentRepo::get_by_id(&*f.db, actor.id())
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = db::AgentProfileRepo::get_profile(&*f.db, &agent.profile_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile_id = new_uuid_v4();
+    let now = now_rfc3339();
+    db::AgentProfileRepo::create_and_select_profile(
+        &*f.db,
+        db::CreateAgentProfile {
+            id: profile_id.clone(),
+            identity_id: agent.id.clone(),
+            backend_kind: profile.backend_kind,
+            executor_type: "codex".to_owned(),
+            provider: profile.provider,
+            model: profile.model,
+            reasoning_effort: profile.reasoning_effort,
+            permission_policy: profile.permission_policy,
+            prompt_template: profile.prompt_template,
+            capabilities_json: profile.capabilities_json,
+            tool_policy_json: profile.tool_policy_json,
+            config_json: profile.config_json,
+            credential_ref: profile.credential_ref,
+            daemon_id: None,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        db::SelectAgentProfile {
+            identity_id: agent.id.clone(),
+            profile_id,
+            expected_version: agent.version,
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let service = TaskCoordinationService::new(f.db.clone(), Arc::new(EventBus::new(64)))
+        .with_workspace_root(f.workspace_root.path().to_path_buf())
+        .with_work_unit_service(units.clone());
+    let task = TaskRepo::get_by_id(&*f.db, &f.task_id, false)
+        .await
+        .unwrap()
+        .unwrap();
+    service
+        .authorize(
+            &f.task_id,
+            &f.owner_id,
+            services::AuthorizationInput {
+                expected_task_version: task.version,
+                expected_coordination_version: c.authorization_version,
+                mode: db::TaskCoordinationMode::PrepareAndExecute,
+                coordinator_task_role_id: c.coordinator_task_role_id.clone(),
+                coordinator_actor: Some(actor.clone()),
+                envelope: Some(serde_json::from_str(&c.envelope_json).unwrap()),
+                idempotency_key: "authorize-conflict-recovery".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
     service.process_integration_recoveries(10).await.unwrap();
-    let request_id:String=sqlx::query_scalar("SELECT request_id FROM work_unit_integration_recovery WHERE source_work_unit_id=?").bind(&original).fetch_one(f.db.pool()).await.unwrap();
-    let request=db::TaskCoordinationRepo::get_task_coordination_request(&*f.db,&request_id).await.unwrap().unwrap();
-    let c=db::TaskCoordinationRepo::get_task_coordination(&*f.db,&f.task_id).await.unwrap().unwrap();
-    let role=TaskRoleRepo::get_by_id(&*f.db,c.coordinator_task_role_id.as_deref().unwrap()).await.unwrap().unwrap();
+    let request_id: String = sqlx::query_scalar(
+        "SELECT request_id FROM work_unit_integration_recovery WHERE source_work_unit_id=?",
+    )
+    .bind(&original)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    let request = db::TaskCoordinationRepo::get_task_coordination_request(&*f.db, &request_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let c = db::TaskCoordinationRepo::get_task_coordination(&*f.db, &f.task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let role = TaskRoleRepo::get_by_id(&*f.db, c.coordinator_task_role_id.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
     let source_event_id:String=sqlx::query_scalar("SELECT id FROM domain_event WHERE entity_id=? AND event_type='task.coordination_requested' ORDER BY sequence LIMIT 1").bind(&request.id).fetch_one(f.db.pool()).await.unwrap();
-    let event=DomainEventRepo::get_event(&*f.db,&source_event_id).await.unwrap().unwrap();
-    let wake_id=new_uuid_v4();let plan_execution=new_uuid_v4();
-    db::OrchestratorWakeRepo::admit_orchestrator_wake(&*f.db,db::CreateOrchestratorWake{
-        id:wake_id.clone(),event_id:event.id,event_sequence:event.sequence,task_id:f.task_id.clone(),task_role_id:role.id.clone(),coordination_mode:role.coordination_mode,actor_kind:ActorKind::Agent,actor_id:actor.id().to_owned(),work_unit_id:None,correlation_id:event.correlation_id,causation_id:None,causation_depth:0,policy_ref:"forge.orchestrator.wake-policy".to_owned(),policy_version:2,policy_digest:"808c5823a10b01365d979b93bf455b79b95fd8a3fe7802403d7de9e61fe404d5".to_owned(),task_role_version:role.version,task_role_policy_json:role.policy_json,coordination_request_id:Some(request.id.clone()),available_at:now.clone(),created_at:now.clone(),updated_at:now.clone()
-    }).await.unwrap();
-    db::OrchestratorWakeRepo::claim_orchestrator_wake(&*f.db,db::ClaimOrchestratorWake{lease_owner:"recovery-plan-test".to_owned(),now:now.clone(),leased_until:"2099-01-01T00:00:00Z".to_owned()}).await.unwrap().unwrap();
-    db::OrchestratorWakeRepo::reserve_orchestrator_wake_execution(&*f.db,db::ReserveOrchestratorWakeExecution{wake_id:wake_id.clone(),lease_owner:"recovery-plan-test".to_owned(),execution_id:plan_execution.clone(),now:now.clone()}).await.unwrap();
+    let event = DomainEventRepo::get_event(&*f.db, &source_event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let wake_id = new_uuid_v4();
+    let plan_execution = new_uuid_v4();
+    db::OrchestratorWakeRepo::admit_orchestrator_wake(
+        &*f.db,
+        db::CreateOrchestratorWake {
+            id: wake_id.clone(),
+            event_id: event.id,
+            event_sequence: event.sequence,
+            task_id: f.task_id.clone(),
+            task_role_id: role.id.clone(),
+            coordination_mode: role.coordination_mode,
+            actor_kind: ActorKind::Agent,
+            actor_id: actor.id().to_owned(),
+            work_unit_id: None,
+            correlation_id: event.correlation_id,
+            causation_id: None,
+            causation_depth: 0,
+            policy_ref: "forge.orchestrator.wake-policy".to_owned(),
+            policy_version: 2,
+            policy_digest: "808c5823a10b01365d979b93bf455b79b95fd8a3fe7802403d7de9e61fe404d5"
+                .to_owned(),
+            task_role_version: role.version,
+            task_role_policy_json: role.policy_json,
+            coordination_request_id: Some(request.id.clone()),
+            available_at: now.clone(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    db::OrchestratorWakeRepo::claim_orchestrator_wake(
+        &*f.db,
+        db::ClaimOrchestratorWake {
+            lease_owner: "recovery-plan-test".to_owned(),
+            now: now.clone(),
+            leased_until: "2099-01-01T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::OrchestratorWakeRepo::reserve_orchestrator_wake_execution(
+        &*f.db,
+        db::ReserveOrchestratorWakeExecution {
+            wake_id: wake_id.clone(),
+            lease_owner: "recovery-plan-test".to_owned(),
+            execution_id: plan_execution.clone(),
+            now: now.clone(),
+        },
+    )
+    .await
+    .unwrap();
     let output=serde_json::json!({"schema_version":1,"request_id":request.id,"task_id":f.task_id,"task_version":task.version,"authorization_version":c.authorization_version,"team_digest":c.team_digest,"envelope_digest":c.envelope_digest,"objective_digest":request.objective_digest,
         "work_units":[{"key":"reconcile","title":"Reconcile the exact integration conflict","scope":"Preserve original correction and later Task changes","role":"implementer","assigned_actor":{"kind":"agent","id":f.implementer_id},"parent_key":null,"depends_on":[],"requires_integration":true,"execution_instructions":format!("Merge {source} in this isolated workspace, reconcile conflicts and preserve its ancestry and later Task changes."),"review_subject_key":null,"acceptance":[],"artifact_inputs":[],"repository_ids":[f.repo_id]}],
         "review_policy_digest":digest('f'),"review_checkpoints":[{"key":"recovered-boundary","after_work_unit_keys":["reconcile"],"repository_ids":[f.repo_id],"reason":"Independent review of reconciled security boundary"}]
@@ -3075,26 +3251,89 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     sqlx::query("INSERT INTO execution(id,task_id,agent_id,role,status,summary,actor_kind,actor_id,created_at,updated_at) VALUES(?,?,?,?,'completed',?,'agent',?,?,?)")
         .bind(&plan_execution).bind(&f.task_id).bind(actor.id()).bind(&role.role).bind(&output).bind(actor.id()).bind(&now).bind(&now).execute(f.db.pool()).await.unwrap();
     sqlx::query("UPDATE task_coordination_request SET execution_id=?,state='running',version=version+1,updated_at=? WHERE id=?").bind(&plan_execution).bind(&now).bind(&request.id).execute(f.db.pool()).await.unwrap();
-    let current=db::TaskCoordinationRepo::get_task_coordination_request(&*f.db,&request.id).await.unwrap().unwrap();
-    let completed=ExecutionRepo::get_by_id(&*f.db,&plan_execution).await.unwrap().unwrap();
-    service.complete_turn(&current,&completed).await.unwrap();
+    let current = db::TaskCoordinationRepo::get_task_coordination_request(&*f.db, &request.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let completed = ExecutionRepo::get_by_id(&*f.db, &plan_execution)
+        .await
+        .unwrap()
+        .unwrap();
+    service.complete_turn(&current, &completed).await.unwrap();
     service.process_integration_recoveries(10).await.unwrap();
     let recovery:String=sqlx::query_scalar("SELECT recovery_work_unit_id FROM work_unit_integration_recovery WHERE source_work_unit_id=?").bind(&original).fetch_one(f.db.pool()).await.unwrap();
-    let (workspace,path,base,recovery_execution)=prepare_correction_execution(&f,task_service.clone(),&recovery).await;
-    let merge=std::process::Command::new("git").current_dir(&path).args(["merge","--no-ff","--no-commit",&source]).output().unwrap();
-    assert_eq!(merge.status.code(),Some(1),"the fixture must reconcile a real content conflict");
-    let reconciled=complete_correction_result(&f,task_service.clone(),&recovery,&recovery_execution,&workspace,base,"boundary.txt","later Task change\noriginal correction\n","reconcile original correction with later changes").await;
-    assert!(git::is_ancestor(Path::new(&path),&source,&reconciled).await.unwrap());
-    assert!(git::is_ancestor(Path::new(&path),&later,&reconciled).await.unwrap());
-    run_dispatcher_check(&f,task_service).await.unwrap();
+    let (workspace, path, base, recovery_execution) =
+        prepare_correction_execution(&f, task_service.clone(), &recovery).await;
+    let merge = std::process::Command::new("git")
+        .current_dir(&path)
+        .args(["merge", "--no-ff", "--no-commit", &source])
+        .output()
+        .unwrap();
+    assert_eq!(
+        merge.status.code(),
+        Some(1),
+        "the fixture must reconcile a real content conflict"
+    );
+    let reconciled = complete_correction_result(
+        &f,
+        task_service.clone(),
+        &recovery,
+        &recovery_execution,
+        &workspace,
+        base,
+        "boundary.txt",
+        "later Task change\noriginal correction\n",
+        "reconcile original correction with later changes",
+    )
+    .await;
+    assert!(git::is_ancestor(Path::new(&path), &source, &reconciled)
+        .await
+        .unwrap());
+    assert!(git::is_ancestor(Path::new(&path), &later, &reconciled)
+        .await
+        .unwrap());
+    run_dispatcher_check(&f, task_service).await.unwrap();
     service.process_integration_recoveries(10).await.unwrap();
-    let phase:String=sqlx::query_scalar("SELECT state FROM work_unit_integration_recovery WHERE source_work_unit_id=?").bind(&original).fetch_one(f.db.pool()).await.unwrap();assert_eq!(phase,"reviewing");
-    let premature:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration WHERE work_unit_id=? AND outcome='success')").bind(&original).fetch_one(f.db.pool()).await.unwrap();assert!(!premature,"worker completion/integration must not substitute for independent review");
+    let phase: String = sqlx::query_scalar(
+        "SELECT state FROM work_unit_integration_recovery WHERE source_work_unit_id=?",
+    )
+    .bind(&original)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(phase, "reviewing");
+    let premature:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration WHERE work_unit_id=? AND outcome='success')").bind(&original).fetch_one(f.db.pool()).await.unwrap();
+    assert!(
+        !premature,
+        "worker completion/integration must not substitute for independent review"
+    );
     let recovered_integration:String=sqlx::query_scalar("SELECT id FROM work_unit_repository_integration WHERE work_unit_id=? AND outcome IN ('success','unchanged') ORDER BY created_at DESC LIMIT 1").bind(&recovery).fetch_one(f.db.pool()).await.unwrap();
-    publish_range_review(&f,&f.base_commit,&reconciled,&recovered_integration,ReviewVerdict::Pass,None,&[(finding,ReviewResolutionOutcome::Resolved)]).await;
+    publish_range_review(
+        &f,
+        &f.base_commit,
+        &reconciled,
+        &recovered_integration,
+        ReviewVerdict::Pass,
+        None,
+        &[(finding, ReviewResolutionOutcome::Resolved)],
+    )
+    .await;
     service.process_integration_recoveries(10).await.unwrap();
-    let phase:String=sqlx::query_scalar("SELECT state FROM work_unit_integration_recovery WHERE source_work_unit_id=?").bind(&original).fetch_one(f.db.pool()).await.unwrap();assert_eq!(phase,"resolved");
-    let original_conflict:String=sqlx::query_scalar("SELECT outcome FROM work_unit_integration WHERE operation_idempotency_key='original-conflict'").fetch_one(f.db.pool()).await.unwrap();assert_eq!(original_conflict,"conflict");
-    let success:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration WHERE work_unit_id=? AND outcome='success')").bind(&original).fetch_one(f.db.pool()).await.unwrap();assert!(success);
-    assert_eq!(git(Path::new(&target.worktree_path),&["rev-parse","HEAD"]).trim(),reconciled,"settlement is an unchanged integration, not another rewrite");
+    let phase: String = sqlx::query_scalar(
+        "SELECT state FROM work_unit_integration_recovery WHERE source_work_unit_id=?",
+    )
+    .bind(&original)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(phase, "resolved");
+    let original_conflict:String=sqlx::query_scalar("SELECT outcome FROM work_unit_integration WHERE operation_idempotency_key='original-conflict'").fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(original_conflict, "conflict");
+    let success:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration WHERE work_unit_id=? AND outcome='success')").bind(&original).fetch_one(f.db.pool()).await.unwrap();
+    assert!(success);
+    assert_eq!(
+        git(Path::new(&target.worktree_path), &["rev-parse", "HEAD"]).trim(),
+        reconciled,
+        "settlement is an unchanged integration, not another rewrite"
+    );
 }

@@ -2,7 +2,7 @@
 //! receipts remain immutable; reconciliation happens in a new isolated WorkUnit.
 use super::*;
 use crate::review_range::coverage::{ReviewCoverageService, ReviewCoverageStatus};
-use db::{ExecutionRepo, WorkUnitRepositoryIntegrationRepo, WorkspaceRepo};
+use db::{ExecutionRepo, ReviewPolicyRepo, WorkUnitRepositoryIntegrationRepo, WorkspaceRepo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -19,7 +19,13 @@ impl TaskCoordinationService {
     pub async fn process_integration_recoveries(&self, limit: i64) -> Result<()> {
         // A crash after the successful settlement cannot leave a phantom
         // pending recovery. This recognizes an existing immutable receipt only.
-        sqlx::query("UPDATE work_unit_integration_recovery SET state='resolved',detail='Recovered integration succeeded',updated_at=? WHERE state!='resolved' AND EXISTS(SELECT 1 FROM work_unit_integration p WHERE p.operation_idempotency_key='integration-recovery-settle:'||work_unit_integration_recovery.id AND p.outcome='success')")
+        sqlx::query("UPDATE work_unit_integration_recovery SET state='resolved',detail='Recovered integration succeeded',updated_at=? WHERE state NOT IN ('resolved','superseded') AND EXISTS(SELECT 1 FROM work_unit_integration p WHERE p.operation_idempotency_key='integration-recovery-settle:'||work_unit_integration_recovery.id AND p.outcome='success')")
+            .bind(now_rfc3339()).execute(self.db.pool()).await?;
+        sqlx::query("UPDATE work_unit_integration_recovery SET state='superseded',detail='The exact original result was integrated by another operation',updated_at=? WHERE state NOT IN ('resolved','superseded') AND EXISTS(SELECT 1 FROM work_unit_integration p WHERE p.work_unit_id=work_unit_integration_recovery.source_work_unit_id AND p.execution_id=work_unit_integration_recovery.source_execution_id AND p.outcome='success' AND p.operation_idempotency_key!='integration-recovery-settle:'||work_unit_integration_recovery.id)")
+            .bind(now_rfc3339()).execute(self.db.pool()).await?;
+        // A newly saved Human authorization permits a new bounded plan, not
+        // reuse of an old team/envelope snapshot. Keep each previous attempt.
+        sqlx::query("UPDATE work_unit_integration_recovery SET state='superseded',detail='A newer Human authorization owns recovery planning',updated_at=? WHERE state NOT IN ('resolved','superseded') AND EXISTS(SELECT 1 FROM task_coordination c JOIN task_dispatch d ON d.task_id=c.task_id WHERE c.task_id=work_unit_integration_recovery.task_id AND c.authorization_version!=work_unit_integration_recovery.authorization_version AND c.mode='prepare_and_execute' AND c.revoked_at IS NULL AND c.team_stale=0 AND d.state='running' AND json_extract(c.envelope_json,'$.allow_repository_write')=1 AND json_extract(c.envelope_json,'$.allow_integration')=1)")
             .bind(now_rfc3339()).execute(self.db.pool()).await?;
         let tasks: Vec<String> = sqlx::query_scalar(
             "SELECT c.task_id FROM task_coordination c JOIN task_dispatch d ON d.task_id=c.task_id
@@ -47,15 +53,15 @@ impl TaskCoordinationService {
         let candidates=sqlx::query("SELECT i.id,i.work_unit_id,i.execution_id,u.version,u.title,u.role FROM work_unit_integration i JOIN work_unit u ON u.id=i.work_unit_id
             WHERE i.task_id=? AND i.outcome='conflict' AND u.status='completed'
             AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=u.id AND s.outcome='success')
-            AND NOT EXISTS(SELECT 1 FROM work_unit_integration_recovery r WHERE r.source_work_unit_id=u.id)
+            AND NOT EXISTS(SELECT 1 FROM work_unit_integration_recovery r WHERE r.source_work_unit_id=u.id AND r.source_work_unit_version=u.version AND r.authorization_version=?)
             ORDER BY i.created_at,i.id LIMIT 64")
-            .bind(task_id).fetch_all(self.db.pool()).await?;
+            .bind(task_id).bind(coordination.authorization_version).fetch_all(self.db.pool()).await?;
         for candidate in candidates {
-            let known:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration_recovery WHERE source_work_unit_id=?)")
-                .bind(candidate.try_get::<String,_>("work_unit_id")?).fetch_one(self.db.pool()).await?;
+            let known:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM work_unit_integration_recovery WHERE source_work_unit_id=? AND source_work_unit_version=? AND authorization_version=?)")
+                .bind(candidate.try_get::<String,_>("work_unit_id")?).bind(candidate.try_get::<i64,_>("version")?).bind(coordination.authorization_version).fetch_one(self.db.pool()).await?;
             if !known {self.queue_integration_recovery(task_id,&coordination,&candidate).await?;}
         }
-        let id:Option<String>=sqlx::query_scalar("SELECT r.id FROM work_unit_integration_recovery r WHERE r.task_id=? AND r.state!='resolved'
+        let id:Option<String>=sqlx::query_scalar("SELECT r.id FROM work_unit_integration_recovery r WHERE r.task_id=? AND r.state NOT IN ('resolved','superseded')
             AND NOT EXISTS(SELECT 1 FROM work_unit_integration i WHERE i.work_unit_id=r.recovery_work_unit_id AND i.outcome='conflict'
                 AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=i.work_unit_id AND s.outcome='success'))
             ORDER BY EXISTS(SELECT 1 FROM work_unit_integration_recovery parent WHERE parent.recovery_work_unit_id=r.source_work_unit_id) DESC,r.created_at,r.id LIMIT 1")
@@ -104,15 +110,15 @@ impl TaskCoordinationService {
                 .bind(&id).bind(task_id).bind(&integration_id).bind(&unit_id).bind(execution_id).bind(candidate.try_get::<i64,_>("version")?).bind(sources_json)
                 .bind(coordination.authorization_version).bind(&coordination.team_digest).bind(&coordination.envelope_digest).bind(canonical_json(&brief)?).bind(&now).bind(&now).execute(self.db.pool()).await?;
             Ok(sqlx::query_scalar(
-                "SELECT id FROM work_unit_integration_recovery WHERE source_work_unit_id=?",
+                "SELECT id FROM work_unit_integration_recovery WHERE source_work_unit_id=? AND authorization_version=?",
             )
-            .bind(unit_id)
+            .bind(unit_id).bind(coordination.authorization_version)
             .fetch_one(self.db.pool())
             .await?)
     }
 
     async fn recovery_progress(&self, id: &str, state: &str, detail: &str) -> Result<()> {
-        let row=sqlx::query("UPDATE work_unit_integration_recovery SET state=?,detail=?,updated_at=? WHERE id=? AND state!='resolved' AND (state!=? OR detail IS NOT ?) RETURNING task_id,source_work_unit_id,recovery_work_unit_id,updated_at")
+        let row=sqlx::query("UPDATE work_unit_integration_recovery SET state=?,detail=?,updated_at=? WHERE id=? AND state NOT IN ('resolved','superseded') AND (state!=? OR detail IS NOT ?) RETURNING task_id,source_work_unit_id,recovery_work_unit_id,updated_at")
             .bind(state).bind(detail).bind(now_rfc3339()).bind(id).bind(state).bind(detail).fetch_optional(self.db.pool()).await?;
         if let Some(row) = row {
             let task_id: String = row.try_get("task_id")?;
@@ -151,8 +157,8 @@ impl TaskCoordinationService {
                 .await?
                 .ok_or_else(|| invalid_plan("recovery request missing"))?
         } else {
-            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_coordination_request WHERE task_id=? AND state IN ('requested','running') AND idempotency_key!=?)")
-                .bind(&task_id).bind(format!("integration-recovery-plan:{id}")).fetch_one(self.db.pool()).await?;
+            let busy:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task_coordination_request WHERE task_id=? AND state IN ('requested','running') AND idempotency_key!=? AND authorization_version=?)")
+                .bind(&task_id).bind(format!("integration-recovery-plan:{id}")).bind(coordination.authorization_version).fetch_one(self.db.pool()).await?;
             if busy{return Ok(());}
             let brief = serde_json::from_str(&row.try_get::<String, _>("brief_json")?)
                 .map_err(|_| invalid_plan("invalid recovery brief"))?;
@@ -273,15 +279,17 @@ impl TaskCoordinationService {
                     )
                     .await;
             }
+            let policy=ReviewPolicyRepo::get_current_task_review_policy(&*self.db,&task_id).await?
+                .ok_or_else(||invalid_plan("integration recovery requires an independent commit-range review policy"))?;
             let reviewed = coverage
                 .compute(&task_id, &source.repo_id, Some(&head))
                 .await?;
             if reviewed.status != ReviewCoverageStatus::Satisfied {
                 return self.recovery_progress(id,"reviewing","Waiting for independent passing coverage of the exact recovered integration head.").await;
             }
-            targets.push(json!({"repo_id":source.repo_id,"workspace_id":source.target_workspace_id,"head":head}));
+            targets.push(json!({"repo_id":source.repo_id,"workspace_id":source.target_workspace_id,"head":head,"policy_digest":policy.digest,"policy_revision":policy.revision,"coverage_revision":reviewed.revision}));
         }
-        sqlx::query("UPDATE work_unit_integration_recovery SET state='finalizing',verified_targets_json=?,updated_at=? WHERE id=? AND state!='resolved'")
+        sqlx::query("UPDATE work_unit_integration_recovery SET state='finalizing',verified_targets_json=?,updated_at=? WHERE id=? AND state NOT IN ('resolved','superseded')")
             .bind(serde_json::to_string(&targets).map_err(|_|invalid_plan("invalid recovered targets"))?).bind(now_rfc3339()).bind(id).execute(self.db.pool()).await?;
         let Some(work_units) = self.work_unit_service.as_ref() else {
             return Ok(());

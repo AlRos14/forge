@@ -246,3 +246,21 @@ async fn integration_recovery_settlement_requires_reviewed_target_and_current_au
     let error=result.expect_err("no review/target proof may be fabricated");
     assert!(error.to_string().contains("integration recovery settlement authority"),"{error}");
 }
+
+#[tokio::test]
+async fn integration_recovery_new_authorization_keeps_old_attempt_and_replans_once() {
+    let f=recovery_fixture("recover-reauthorize").await;
+    f.fixture.service.process_integration_recoveries(10).await.unwrap();
+    let old=db::TaskCoordinationRepo::get_task_coordination(&*f.fixture.db,&f.fixture.task_id).await.unwrap().unwrap();
+    let old_request:String=sqlx::query_scalar("SELECT request_id FROM work_unit_integration_recovery WHERE task_id=?").bind(&f.fixture.task_id).fetch_one(f.fixture.db.pool()).await.unwrap();
+    let task=TaskRepo::get_by_id(&*f.fixture.db,&f.fixture.task_id,false).await.unwrap().unwrap();
+    f.fixture.service.authorize(&f.fixture.task_id,&f.fixture.user_id,services::AuthorizationInput{
+        expected_task_version:task.version,expected_coordination_version:old.authorization_version,mode:db::TaskCoordinationMode::PrepareAndExecute,coordinator_task_role_id:old.coordinator_task_role_id.clone(),coordinator_actor:old.coordinator_actor.clone(),envelope:Some(serde_json::to_value(services::CoordinationEnvelope{max_work_units:8,..Default::default()}).unwrap()),idempotency_key:"explicit-new-authorization".to_owned()
+    }).await.unwrap();
+    f.fixture.service.process_integration_recoveries(10).await.unwrap();
+    f.fixture.service.process_integration_recoveries(10).await.unwrap();
+    let states:Vec<String>=sqlx::query_scalar("SELECT state FROM work_unit_integration_recovery WHERE task_id=? ORDER BY created_at,id").bind(&f.fixture.task_id).fetch_all(f.fixture.db.pool()).await.unwrap();
+    assert_eq!(states,vec!["superseded","planning"]);
+    let old_request_after:String=sqlx::query_scalar("SELECT request_id FROM work_unit_integration_recovery WHERE task_id=? AND state='superseded'").bind(&f.fixture.task_id).fetch_one(f.fixture.db.pool()).await.unwrap();assert_eq!(old_request_after,old_request);
+    let turns=db::TaskCoordinationRepo::get_task_coordination(&*f.fixture.db,&f.fixture.task_id).await.unwrap().unwrap().turn_count;assert_eq!(turns,old.turn_count+1);
+}

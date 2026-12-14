@@ -6238,7 +6238,7 @@ Objective: {objective}\nConstraints: {constraints}\nAcceptance criteria: {accept
             if let Some(mut blocker) =
                 integration_blocker_for(&unit, &integrations, auto_failure.as_ref())
             {
-                let recovery=sqlx::query("SELECT id,state,detail,recovery_work_unit_id FROM work_unit_integration_recovery WHERE source_work_unit_id=? AND state!='resolved' ORDER BY created_at DESC LIMIT 1")
+                let recovery=sqlx::query("SELECT id,state,detail,recovery_work_unit_id FROM work_unit_integration_recovery WHERE source_work_unit_id=? AND state NOT IN ('resolved','superseded') ORDER BY created_at DESC LIMIT 1")
                     .bind(&unit.id).fetch_optional(self.db.pool()).await?;
                 if let Some(recovery) = recovery {
                     let state: String = recovery.try_get("state")?;

@@ -3,8 +3,8 @@
 CREATE TABLE work_unit_integration_recovery (
     id TEXT PRIMARY KEY,
     task_id TEXT NOT NULL REFERENCES task(id) ON DELETE CASCADE,
-    integration_id TEXT NOT NULL UNIQUE REFERENCES work_unit_integration(id) ON DELETE RESTRICT,
-    source_work_unit_id TEXT NOT NULL UNIQUE REFERENCES work_unit(id) ON DELETE RESTRICT,
+    integration_id TEXT NOT NULL REFERENCES work_unit_integration(id) ON DELETE RESTRICT,
+    source_work_unit_id TEXT NOT NULL REFERENCES work_unit(id) ON DELETE RESTRICT,
     source_execution_id TEXT NOT NULL REFERENCES execution(id) ON DELETE RESTRICT,
     source_work_unit_version INTEGER NOT NULL,
     sources_json TEXT NOT NULL CHECK (json_valid(sources_json)),
@@ -14,11 +14,13 @@ CREATE TABLE work_unit_integration_recovery (
     brief_json TEXT NOT NULL CHECK (json_valid(brief_json)),
     request_id TEXT UNIQUE REFERENCES task_coordination_request(id) ON DELETE RESTRICT,
     recovery_work_unit_id TEXT UNIQUE REFERENCES work_unit(id) ON DELETE RESTRICT,
-    state TEXT NOT NULL CHECK (state IN ('queued','planning','working','integrating','reviewing','finalizing','resolved','blocked')),
+    state TEXT NOT NULL CHECK (state IN ('queued','planning','working','integrating','reviewing','finalizing','resolved','blocked','superseded')),
     detail TEXT,
     verified_targets_json TEXT CHECK (verified_targets_json IS NULL OR json_valid(verified_targets_json)),
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE(integration_id,authorization_version),
+    UNIQUE(source_work_unit_id,source_work_unit_version,authorization_version)
 );
 CREATE INDEX idx_integration_recovery_task_state ON work_unit_integration_recovery(task_id,state);
 CREATE TRIGGER integration_recovery_source_immutable
@@ -34,7 +36,7 @@ WHEN NEW.id IS NOT OLD.id OR NEW.task_id IS NOT OLD.task_id
  OR NEW.brief_json IS NOT OLD.brief_json OR NEW.created_at IS NOT OLD.created_at
  OR (OLD.request_id IS NOT NULL AND NEW.request_id IS NOT OLD.request_id)
  OR (OLD.recovery_work_unit_id IS NOT NULL AND NEW.recovery_work_unit_id IS NOT OLD.recovery_work_unit_id)
- OR (OLD.state='resolved' AND NEW.state IS NOT OLD.state)
+ OR (OLD.state IN ('resolved','superseded') AND NEW.state IS NOT OLD.state)
 BEGIN SELECT RAISE(ABORT,'integration recovery source and completed resolution are immutable'); END;
 
 -- The automatic planning request spends the normal coordinator budget. Its
@@ -98,6 +100,17 @@ WHEN NEW.operation_idempotency_key LIKE 'integration-recovery-settle:%'
  AND EXISTS (SELECT 1 FROM json_each(r.verified_targets_json) target
              WHERE json_extract(target.value,'$.workspace_id')=NEW.target_workspace_id
                AND json_extract(target.value,'$.head')=NEW.target_before_sha)
+ AND NOT EXISTS (
+     SELECT 1 FROM json_each(r.verified_targets_json) proof
+     WHERE NOT EXISTS (SELECT 1 FROM task_review_policy_revision policy
+                       WHERE policy.task_id=r.task_id AND policy.state='current'
+                         AND policy.digest=json_extract(proof.value,'$.policy_digest')
+                         AND policy.revision=json_extract(proof.value,'$.policy_revision'))
+        OR NOT EXISTS (SELECT 1 FROM task_review_coverage_state coverage
+                       WHERE coverage.task_id=r.task_id
+                         AND coverage.repo_id=json_extract(proof.value,'$.repo_id')
+                         AND coverage.revision=json_extract(proof.value,'$.coverage_revision'))
+ )
  )
 BEGIN SELECT RAISE(ABORT,'integration recovery settlement authority or reviewed target is stale'); END;
 CREATE TRIGGER integration_recovery_repository_target

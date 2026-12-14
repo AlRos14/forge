@@ -406,3 +406,9 @@ settlement. Restart reuses durable requests and work; it neither duplicates a
 recovery nor merges a terminal attempt again. Work shows recovery progress and
 links to the new WorkUnit. A terminal conflict is not a successful or retryable
 repository operation; pending rows and unchanged successes are displayed distinctly.
+
+Saving a newer Human authorization supersedes the old recovery attempt without
+rewriting its request, work or failed integration. A fresh bounded plan can use
+the newly authorized team and envelope; stale requests cannot block that new
+plan or acquire settlement authority. Each exact authorization spends at most
+one recovery planning turn per source result.
