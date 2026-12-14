@@ -54,6 +54,25 @@ pub(crate) async fn blocks_dispatch(db: &SqliteDb, work_unit_id: &str) -> Result
     .await?)
 }
 
+async fn complete_action_receipts(
+    tx: &mut Transaction<'_, Sqlite>,
+    source_id: &str,
+    coordinator_id: &str,
+) -> Result<()> {
+    let digest = crate::orchestrator_runtime::report_repair_action_digest(source_id)?;
+    sqlx::query("UPDATE orchestrator_action SET state='completed',updated_at=?
+      WHERE execution_id=? AND action_type='review_report_repair'
+       AND action_digest=? AND state='reserved'
+       AND EXISTS(SELECT 1 FROM review_report_repair repair
+         JOIN execution coordinator ON coordinator.id=repair.coordinator_execution_id
+         WHERE repair.source_execution_id=? AND repair.coordinator_execution_id=orchestrator_action.execution_id
+          AND repair.state IN ('authorized','retrying','reported')
+          AND coordinator.status='completed' AND coordinator.task_id=repair.task_id)")
+      .bind(db::now_rfc3339()).bind(coordinator_id).bind(digest).bind(source_id)
+      .execute(&mut **tx).await?;
+    Ok(())
+}
+
 pub async fn authorize(db: &SqliteDb, source_id: &str, coordinator_id: &str) -> Result<()> {
     let mut tx = db.pool().begin_with("BEGIN IMMEDIATE").await?;
     let row=sqlx::query("SELECT state,coordinator_execution_id FROM review_report_repair WHERE source_execution_id=?")
@@ -65,6 +84,7 @@ pub async fn authorize(db: &SqliteDb, source_id: &str, coordinator_id: &str) -> 
             .as_deref()
             == Some(coordinator_id)
     {
+        complete_action_receipts(&mut tx, source_id, coordinator_id).await?;
         tx.commit().await?;
         return Ok(());
     }
@@ -76,6 +96,7 @@ pub async fn authorize(db: &SqliteDb, source_id: &str, coordinator_id: &str) -> 
             "The exact review-report recovery changed",
         ));
     }
+    complete_action_receipts(&mut tx, source_id, coordinator_id).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -121,6 +142,19 @@ pub(crate) async fn feedback(db: &SqliteDb, work_unit_id: &str) -> Result<Option
 /// Recover source-local records after a crash or an explicitly approved retry
 /// override. Earlier generic failure/exhaustion receipts remain immutable.
 pub(crate) async fn recover(db: &Arc<SqliteDb>, bus: &Arc<EventBus>) -> Result<()> {
+    // A prior version could commit the exact authorization before completing
+    // its action receipt. Reconcile only that proven effect and typed digest;
+    // do not replay cognition, rewrite failures or grant another retry.
+    let receipts: Vec<(String, String)> = sqlx::query_as("SELECT DISTINCT repair.source_execution_id,repair.coordinator_execution_id
+      FROM review_report_repair repair JOIN orchestrator_action action
+        ON action.execution_id=repair.coordinator_execution_id AND action.action_type='review_report_repair' AND action.state='reserved'
+      WHERE repair.state IN ('authorized','retrying','reported') LIMIT 16")
+      .fetch_all(db.pool()).await?;
+    for (source, coordinator) in receipts {
+        let mut tx = db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        complete_action_receipts(&mut tx, &source, &coordinator).await?;
+        tx.commit().await?;
+    }
     let ids:Vec<String>=sqlx::query_scalar("SELECT source.id FROM execution source
       JOIN work_unit unit ON unit.id=source.work_unit_id AND unit.status='open'
       JOIN work_unit_review_range frozen ON frozen.review_work_unit_id=unit.id

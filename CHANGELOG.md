@@ -8,6 +8,11 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Invalid-review authorization now completes its exact coordinator action receipt
+  in the same transaction. Recovery reconciles a previously retained receipt
+  only from its existing exact authorization and typed action digest.
+
+
 - Review checkpoint policies now accept 1–128 checkpoints per repository;
   the UI exposes the same range. Retry-exhaustion approvals use the canonical
   collaboration Decision endpoint, so the approval button can complete its flow.

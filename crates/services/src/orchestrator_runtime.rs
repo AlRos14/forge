@@ -190,6 +190,15 @@ enum OrchestratorAction {
     ProposeReplan(coordinator_outputs::ProposeReplanOutput),
 }
 
+pub(crate) fn report_repair_action_digest(source_execution_id: &str) -> Result<String> {
+    let action = OrchestratorAction::RepairReviewReport {
+        source_execution_id: source_execution_id.to_owned(),
+    };
+    let bytes = serde_json::to_vec(&action)
+        .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
+    Ok(hex::encode(sha2::Sha256::digest(bytes)))
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 enum OrchestratorActionKind {

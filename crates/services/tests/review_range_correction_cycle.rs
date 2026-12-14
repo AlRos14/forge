@@ -3661,12 +3661,45 @@ async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject()
             .is_err(),
         "an unrelated earlier coordinator cannot authorize this source"
     );
+    use sha2::Digest;
+    let action_json = format!(
+        r#"{{"type":"repair_review_report","source_execution_id":"{}"}}"#,
+        first.execution.id
+    );
+    let action_digest = hex::encode(sha2::Sha256::digest(action_json.as_bytes()));
+    for (index, digest) in [(0, action_digest.clone()), (1, "unrelated-source-digest".to_owned())] {
+        db::OrchestratorWakeRepo::reserve_orchestrator_action(
+            &*f.db,
+            db::ReserveOrchestratorAction {
+                execution_id: coordinator.clone(), action_index: index,
+                action_type: "review_report_repair".to_owned(), action_digest: digest,
+                result_id: new_uuid_v4(), now: now_rfc3339(),
+            },
+        ).await.unwrap();
+    }
     services::review_report_repair::authorize(&f.db, &first.execution.id, &coordinator)
         .await
         .unwrap();
+    let receipts: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT action_index,state FROM orchestrator_action WHERE execution_id=? ORDER BY action_index",
+    ).bind(&coordinator).fetch_all(f.db.pool()).await.unwrap();
+    assert_eq!(receipts, vec![(0, "completed".to_owned()), (1, "reserved".to_owned())],
+        "the exact grant and action receipt commit together; unrelated digests stay reserved");
+    db::OrchestratorWakeRepo::reserve_orchestrator_action(
+        &*f.db,
+        db::ReserveOrchestratorAction {
+            execution_id: coordinator.clone(), action_index: 2,
+            action_type: "review_report_repair".to_owned(), action_digest,
+            result_id: new_uuid_v4(), now: now_rfc3339(),
+        },
+    ).await.unwrap();
     services::review_report_repair::authorize(&f.db, &first.execution.id, &coordinator)
         .await
         .unwrap();
+    let recovered: String = sqlx::query_scalar(
+        "SELECT state FROM orchestrator_action WHERE execution_id=? AND action_index=2",
+    ).bind(&coordinator).fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(recovered, "completed", "replay completes a receipt for an already durable exact grant");
     let child = service
         .launch_work_unit_execution(
             &review_unit_id,
