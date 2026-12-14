@@ -161,6 +161,7 @@ export function TaskDetailPage({
   const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
   const [focusedWorkUnitId, setFocusedWorkUnitId] = useState<string | null>(null)
   const [focusedTaskRoleId, setFocusedTaskRoleId] = useState<string | null>(null)
+  const [focusedCheckpointId, setFocusedCheckpointId] = useState<string | null>(null)
   const text = useOperabilityText()
   const taskQuery = useTaskQuery(taskId)
   const transitionsQuery = useTaskLifecycleTransitionsQuery(taskId)
@@ -790,6 +791,7 @@ export function TaskDetailPage({
                   setActiveTab('work')
                 }}
                 onOpenReview={(checkpointId) => {
+                  setFocusedCheckpointId(checkpointId ?? null)
                   setActiveTab('review')
                   if (checkpointId)
                     requestAnimationFrame(() =>
@@ -1452,20 +1454,38 @@ export function TaskDetailPage({
 
       {activeTab === 'review' ? (
         <section className="space-y-4">
-          <ReviewPolicyEditor
-            key={task.id}
-            projectId={task.project_id}
-            taskId={task.id}
-            canManage={canManageAutonomy}
-            reviewerRoles={task.task_roles
-              .filter((role) => role.configuration.capabilities.includes('formal_review'))
-              .map((role) => role.role)}
-          />
           <TaskReviewCoveragePanel
             taskId={task.id}
+            focusedCheckpointId={focusedCheckpointId}
+            workUnits={workUnits}
+            agents={agents}
+            members={members}
+            daemons={daemons}
+            coordination={coordinationQuery.data}
+            onOpenWorkUnit={(id) => {
+              setFocusedTaskRoleId(null)
+              setFocusedWorkUnitId(id)
+              setActiveTab('work')
+            }}
+            onOpenSavedAnswer={() => {
+              setActiveTab('overview')
+              requestAnimationFrame(() => openTaskControl('task-human-decisions'))
+            }}
             canManage={canManageAutonomy}
             projectPolicy={projectQuery.data?.default_review_policy ?? null}
           />
+          <details className="rounded-lg border p-4">
+            <summary>Review policy and budget</summary>
+            <ReviewPolicyEditor
+              key={task.id}
+              projectId={task.project_id}
+              taskId={task.id}
+              canManage={canManageAutonomy}
+              reviewerRoles={task.task_roles
+                .filter((role) => role.configuration.capabilities.includes('formal_review'))
+                .map((role) => role.role)}
+            />
+          </details>
           <TaskReviewFindingsPanel taskId={task.id} />
           <div className="rounded-lg border p-4">
             <h2 className="font-semibold">Review Executions</h2>

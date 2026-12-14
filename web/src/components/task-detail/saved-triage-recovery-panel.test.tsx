@@ -98,4 +98,16 @@ describe('saved coordinator effect recovery', () => {
     ).toBe(true)
     expect(api.fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true)
   })
+
+  it('exposes an exact saved Human correction after a budget-policy failure', async () => {
+    api.fetch.mockResolvedValue(recovery)
+    show({
+      ...request,
+      kind: 'human_decision_resume',
+      failure_code: 'review.correction_batch_rejected',
+    })
+    await screen.findByText('Apply exact saved output')
+    expect(screen.getByRole('button', { name: 'Apply saved coordinator decision' })).toBeTruthy()
+    expect(api.fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true)
+  })
 })

@@ -456,11 +456,12 @@ export type CoordinationRecoveryBlocker = {
   code: string
   summary: string
   detail: string
-  target: 'team' | 'work' | 'review'
+  target: 'team' | 'work' | 'review' | 'decision'
   taskRoleId: string | null
   workUnitId: string | null
   checkpointId: string | null
   isRunning: boolean
+  coveredResults?: string[]
 }
 
 /** Navigation and presentation only; existing domain operations retain authority. */
@@ -502,6 +503,15 @@ export function coordinationRecoveryBlockers(
       workUnitId: unit?.id ?? null,
       checkpointId: null,
       isRunning: workerRunning,
+    }
+    if (blocker.code === 'coordination.human_continuation_failed') {
+      return [
+        {
+          ...common,
+          summary: 'Your answer is recorded; its continuation failed',
+          target: 'decision' as const,
+        },
+      ]
     }
     if (blocker.code === 'review.checkpoint.reviewer_unavailable') {
       return [{ ...common, summary: 'Select one eligible reviewer', target: 'team' as const }]
@@ -571,7 +581,25 @@ export function coordinationRecoveryBlockers(
       isRunning: false,
     })
   }
-  return projected
+  const grouped: CoordinationRecoveryBlocker[] = []
+  for (const item of projected) {
+    if (item.code !== 'integration.recovery.reviewing' || !item.checkpointId) {
+      grouped.push(item)
+      continue
+    }
+    const title = units.find((unit) => unit.id === item.workUnitId)?.title ?? 'Recovered result'
+    const shared = grouped.find(
+      (other) => other.code === item.code && other.checkpointId === item.checkpointId,
+    )
+    if (shared) {
+      shared.coveredResults = [...(shared.coveredResults ?? []), title]
+      shared.summary = shared.isRunning
+        ? `One independent review is running for ${shared.coveredResults.length} recovered results`
+        : `One independent review is pending for ${shared.coveredResults.length} recovered results`
+      shared.detail += `\n${item.detail}`
+    } else grouped.push({ ...item, coveredResults: [title] })
+  }
+  return grouped
 }
 
 function firstCoordinationBlocker(
@@ -658,7 +686,11 @@ export function deriveCoordinationNextAction(
     humanDecisions: reviewContext.humanDecisions,
     humanDecisionsState: reviewContext.humanDecisionsState,
   })
-  if (reviewFindings) return reviewFindings.action
+  if (
+    reviewFindings &&
+    !overview.blockers.some((blocker) => blocker.code === 'coordination.human_continuation_failed')
+  )
+    return reviewFindings.action
 
   if (overview.revoked_at) {
     return {
@@ -719,6 +751,20 @@ export function deriveCoordinationNextAction(
       kind: 'blocked',
       tone: 'blocked',
     }
+  }
+  if (recoveryBlockers.some((item) => item.target === 'decision')) {
+    return {
+      summary: 'Your answer is recorded, but its continuation failed.',
+      detail:
+        'Open the saved answer recovery below. Other work can run concurrently; it does not mean your correction request was applied.',
+      owner: recoveryBlockers.some((item) => item.isRunning) ? 'Team and You' : 'You',
+      kind: 'blocked',
+      tone: 'blocked',
+    }
+  }
+  if (request?.kind === 'human_decision_resume' && request.state === 'failed') {
+    const failed = deriveTypedCoordinationProjection(overview, request)
+    if (failed) return failed.action
   }
   const orchestratedRecovery = overview.blockers.filter((blocker) =>
     isIntegrationRecoveryCode(blocker.code),

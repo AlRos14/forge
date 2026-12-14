@@ -409,24 +409,37 @@ export function TaskJourneyPanel({
               <li key={`${blocker.code}:${index}`} className="rounded border bg-background p-3">
                 <p className="text-sm font-medium">{blocker.summary}</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {blocker.target === 'team'
-                    ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
-                    : blocker.target === 'work'
-                      ? isIntegrationRecoveryCode(blocker.code)
-                        ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
-                        : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
-                      : blocker.code === 'integration.recovery.reviewing'
-                        ? 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, progress or exact blocker.'
-                        : blocker.code === 'review.checkpoint.blocked'
-                          ? blocker.detail
-                          : 'Review the Task checkpoint limit and its consumed budget.'}
+                  {blocker.target === 'decision'
+                    ? 'Your answer remains saved. Inspect the recovery control in Decisions for you; a running reviewer does not apply the failed continuation.'
+                    : blocker.target === 'team'
+                      ? 'Automatic range review needs one eligible active member in the Task reviewer role. After changing the team, save the coordination authorization again if Forge requests it.'
+                      : blocker.target === 'work'
+                        ? isIntegrationRecoveryCode(blocker.code)
+                          ? 'The stage names the current wait. Reconciliation, integration and independent review are separate steps; completion of one does not complete the others.'
+                          : 'The completed result has a terminal integration conflict. Code reconciliation is required; repeating the same recorded attempt cannot resolve it.'
+                        : blocker.code === 'integration.recovery.reviewing'
+                          ? 'Reconciliation is complete. Open the independent checkpoint to see its reviewer, progress or exact blocker.'
+                          : blocker.code === 'review.checkpoint.blocked'
+                            ? blocker.detail
+                            : 'Review the Task checkpoint limit and its consumed budget.'}
                 </p>
+                {blocker.coveredResults && blocker.coveredResults.length > 1 ? (
+                  <ul
+                    className="mt-2 list-disc space-y-1 pl-4 text-sm"
+                    aria-label="Results covered by this review"
+                  >
+                    {blocker.coveredResults.map((title, resultIndex) => (
+                      <li key={resultIndex}>{title}</li>
+                    ))}
+                  </ul>
+                ) : null}
                 <Button
                   className="mt-2"
                   size="sm"
                   variant="outline"
                   onClick={() => {
-                    if (blocker.target === 'team') {
+                    if (blocker.target === 'decision') openTaskControl('task-human-decisions')
+                    else if (blocker.target === 'team') {
                       if (onOpenTaskRole) onOpenTaskRole(blocker.taskRoleId)
                       else onOpenAdvancedWork()
                     } else if (blocker.target === 'review') onOpenReview(blocker.checkpointId)
@@ -435,23 +448,26 @@ export function TaskJourneyPanel({
                     else onOpenAdvancedWork()
                   }}
                 >
-                  {blocker.target === 'team'
-                    ? 'Review reviewer assignment'
-                    : blocker.target === 'review'
-                      ? blocker.code === 'integration.recovery.reviewing'
-                        ? 'Open independent review'
-                        : blocker.code === 'review.checkpoint.blocked'
-                          ? 'Inspect blocked review'
-                          : 'Review checkpoint policy'
-                      : isIntegrationRecoveryCode(blocker.code)
-                        ? ['integration.recovery.queued', 'integration.recovery.planning'].includes(
-                            blocker.code,
-                          )
-                          ? 'View completed result'
-                          : 'View recovery work'
-                        : blocker.code === 'integration.conflict'
-                          ? 'Inspect integration conflict'
-                          : 'Inspect integration'}
+                  {blocker.target === 'decision'
+                    ? 'Recover saved answer'
+                    : blocker.target === 'team'
+                      ? 'Review reviewer assignment'
+                      : blocker.target === 'review'
+                        ? blocker.code === 'integration.recovery.reviewing'
+                          ? 'Open independent review'
+                          : blocker.code === 'review.checkpoint.blocked'
+                            ? 'Inspect blocked review'
+                            : 'Review checkpoint policy'
+                        : isIntegrationRecoveryCode(blocker.code)
+                          ? [
+                              'integration.recovery.queued',
+                              'integration.recovery.planning',
+                            ].includes(blocker.code)
+                            ? 'View completed result'
+                            : 'View recovery work'
+                          : blocker.code === 'integration.conflict'
+                            ? 'Inspect integration conflict'
+                            : 'Inspect integration'}
                 </Button>
                 <details className="mt-2 text-xs text-muted-foreground">
                   <summary className="cursor-pointer">Technical details</summary>

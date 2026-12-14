@@ -451,3 +451,14 @@ checkpoint is queued. This exception does not retry cognitive reviews, change
 membership, approve a verdict, erase consumed budget, or bypass Human retries
 for other blocked review conditions. Overview shows persisted review blockers
 ahead of team recovery and links directly to the checkpoint retry controls.
+
+
+Increasing only the Task checkpoint allowance preserves an exact Human `correct`
+answer for a historical reviewed range (V208). All other policy and authority
+pins remain binding, and correction starts from the current integrated head.
+If applying that saved answer previously failed on the policy revision, the
+owner/admin can retry the saved effects without another model turn. The original
+failure and consumed budgets remain recorded. Overview surfaces failed answer
+continuations even alongside active work. A shared current checkpoint appears
+once for its recovered results, with reviewer activity distinguished from a
+queued checkpoint; Review links directly to the reviewer WorkUnit.

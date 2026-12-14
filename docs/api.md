@@ -1164,6 +1164,32 @@ WorkUnit allocation/create/cancel/prepare/complete/integrate, Proposal/Decision
 and PR approval APIs retain their current authority. Grouping duplicate question
 cards in the UI is presentation only and does not propagate an answer.
 
+### Human correction continuation after a checkpoint budget increase
+
+V208 preserves an exact recorded Human `correct` answer when the current Task
+policy differs from the report policy only by a strictly larger
+`max_checkpoints_per_repo`. Every other policy field must match, as must the
+current authorization, team, envelope, Task version, repository set, report,
+triage and bound unresolved findings. Automatic range triage still requires its
+current exact policy and head. New correction links use the current integrated
+head; the historical review does not supply a workspace base.
+
+The saved-effects endpoint also permits the exact completed Human continuation
+that failed with `review.correction_batch_rejected` across this budget-only
+increase. It reuses the saved output and Execution, retains the original failure
+in the retry ledger, and consumes the ordinary correction budget. It does not
+answer another question, call the provider, refund a turn, waive review or grant
+external-action permission. Other rejection causes remain ineligible.
+
+Coordination overview exposes `coordination.human_continuation_failed` for an
+answered commit-range decision whose bound continuation remains failed under the
+current authorization, even when a later request or unrelated worker is active.
+An explicitly superseded decision is excluded. This operational blocker grants
+no work or lifecycle authority. Overview groups recovery results sharing one
+exact current checkpoint into one review card; Review shows its assigned reviewer,
+actual active Execution, covered results and direct navigation to reviewer work.
+Historical checkpoint evidence remains available in a disclosure.
+
 ### Integration recovery notifications
 
 SSE `task.coordination_integration_recovery_changed` projects only `task_id`,

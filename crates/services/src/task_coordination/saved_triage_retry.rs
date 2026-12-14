@@ -93,7 +93,7 @@ impl TaskCoordinationService {
                    AND s.producer_execution_id=q.review_producer_execution_id
                    AND s.authorization_version=q.authorization_version
              )) OR (q.kind='human_decision_resume' AND EXISTS (
-                 SELECT 1 FROM review_range_correction_request_current s
+                 SELECT 1 FROM review_range_correction_human_source_current s
                  WHERE s.request_id=q.resumes_request_id AND s.task_id=q.task_id
                    AND s.authorization_version=q.authorization_version
              ))))",
@@ -113,9 +113,15 @@ impl TaskCoordinationService {
         );
         let owner_failure = request.kind == TaskCoordinationRequestKind::HumanDecisionResume
             && request.failure_code.as_deref() == Some("review_correction_owner_active");
+        let budget_policy_failure: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM review_human_budget_extension_retry_source WHERE request_id=?)",
+        )
+        .bind(request_id)
+        .fetch_one(self.db.pool())
+        .await?;
         let recoverable = eligible_kind
             && ((request.state == TaskCoordinationRequestState::Failed
-                && (is_budget_failure(&request) || owner_failure || has_prior))
+                && (is_budget_failure(&request) || owner_failure || budget_policy_failure || has_prior))
                 || applying);
         let reason = if applied {
             "The saved coordinator decision was applied. Its earlier failure is preserved."

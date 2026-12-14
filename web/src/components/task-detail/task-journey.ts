@@ -777,34 +777,38 @@ export function deriveJourney(input: JourneyInput): JourneyProjection {
       : []),
   ]
   const uniqueBlockers = [...new Set(blockers)]
-  const humanEscalation = escalatedToHuman
-    ? activeActors.length && reviewFindings?.escalatedToHuman
-      ? {
-          nextOwner: reviewFindings.action.owner,
-          nextSummary: reviewFindings.action.summary,
-          nextDetail: reviewFindings.action.detail,
-        }
-      : activeActors.length
+  const failedHumanContinuation = coordination.blockers.some(
+    (blocker) => blocker.code === 'coordination.human_continuation_failed',
+  )
+  const humanEscalation =
+    !failedHumanContinuation && escalatedToHuman
+      ? activeActors.length && reviewFindings?.escalatedToHuman
         ? {
-            nextOwner: 'Team and a Human',
-            nextSummary: 'Existing work is still running while a Human decision is open.',
-            nextDetail:
-              'Running Executions may finish, but new automatic work waits for the recorded Human decision. Exact worker references are listed below and in Work.',
+            nextOwner: reviewFindings.action.owner,
+            nextSummary: reviewFindings.action.summary,
+            nextDetail: reviewFindings.action.detail,
           }
-        : {
-            nextOwner: 'You',
-            nextSummary: 'A quality decision needs a human.',
+        : activeActors.length
+          ? {
+              nextOwner: 'Team and a Human',
+              nextSummary: 'Existing work is still running while a Human decision is open.',
+              nextDetail:
+                'Running Executions may finish, but new automatic work waits for the recorded Human decision. Exact worker references are listed below and in Work.',
+            }
+          : {
+              nextOwner: 'You',
+              nextSummary: 'A quality decision needs a human.',
+              nextDetail:
+                'Review the escalated quality request below. Forge will not apply another automatic route while it is escalated.',
+            }
+      : done
+        ? {
+            nextOwner: 'Nobody',
+            nextSummary: 'The Task is done.',
             nextDetail:
-              'Review the escalated quality request below. Forge will not apply another automatic route while it is escalated.',
+              'No further action is required. Results, review evidence, and Gate facts remain available.',
           }
-    : done
-      ? {
-          nextOwner: 'Nobody',
-          nextSummary: 'The Task is done.',
-          nextDetail:
-            'No further action is required. Results, review evidence, and Gate facts remain available.',
-        }
-      : null
+        : null
 
   return {
     stages: [objective, planStage, executionStage, qualityStage, deliveryStage],

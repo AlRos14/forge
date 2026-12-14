@@ -152,6 +152,9 @@ jobs:
           cargo test --locked -p db --lib obsolete_range_question_retains_unresolved_question_and_never_copies_answer
       - name: Terminal password prompt readiness
         run: cargo test --locked -p forge-client --test login_password
+      - name: Exact Human correction policy and saved-output recovery
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p services --test range_review_prompt human_correct_
       - name: Exact correction and integration cycle
         if: ${{ !cancelled() }}
         run: cargo test --locked -p services --test review_range_correction_cycle

@@ -8,6 +8,15 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Preserve exact Human correction answers across checkpoint-budget-only policy
+  increases (V208), including explicit retry of the original completed saved
+  continuation. Other policy/authority changes remain rejected; failures and
+  consumed budgets are retained.
+- Surface failed Human continuations even alongside newer work, group recovered
+  results sharing one current review, and show the actual reviewer, covered work
+  and next step with direct reviewer-work navigation.
+
+
 - Review waits no longer block the next integration-recovery plan. This avoids a
   circular wait when passing full-range coverage needs another queued P1 fix;
   serialized integration and independent exact-head review remain required.

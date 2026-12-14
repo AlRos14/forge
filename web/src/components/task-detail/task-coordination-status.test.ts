@@ -1286,3 +1286,66 @@ it('claims active independent review only for the exact checkpoint with a runnin
     /waiting for independent review/i,
   )
 })
+
+it('groups recovered results only when they share the exact current checkpoint', () => {
+  const current = overview({
+    blockers: ['first', 'second'].map((id) => ({
+      code: 'integration.recovery.reviewing',
+      message: `WorkUnit ${id} waits for review`,
+      task_role_id: null,
+      actor_ref: null,
+    })),
+  })
+  const units = ['first', 'second'].map((id) =>
+    workUnit({ id, title: id, repository_ids: ['repo-1'] }),
+  )
+  const checkpoints = [
+    {
+      id: 'shared',
+      repo_id: 'repo-1',
+      head_commit: 'head',
+      state: 'in_review',
+      created_at: '2026-12-14',
+      review_work_unit_ids: [],
+    },
+  ] as unknown as ReviewCheckpointResponse[]
+  const coverage = [{ repo_id: 'repo-1', candidate_commit: 'head' }] as RepoReviewCoverageResponse[]
+  expect(coordinationRecoveryBlockers(current, units, checkpoints, coverage)).toMatchObject([
+    {
+      checkpointId: 'shared',
+      coveredResults: ['first', 'second'],
+      summary: 'One independent review is pending for 2 recovered results',
+    },
+  ])
+  units[1].repository_ids = ['repo-2']
+  expect(coordinationRecoveryBlockers(current, units, checkpoints, coverage)).toHaveLength(2)
+})
+
+it('does not hide an older failed Human continuation behind other running recovery work', () => {
+  const current = overview({
+    blockers: [
+      {
+        code: 'coordination.human_continuation_failed',
+        message: 'An earlier answer failed to apply',
+        task_role_id: null,
+        actor_ref: null,
+      },
+      {
+        code: 'integration.recovery.reviewing',
+        message: 'WorkUnit first waits for review',
+        task_role_id: null,
+        actor_ref: null,
+      },
+    ],
+  })
+  current.mode = 'prepare_and_execute'
+  current.dispatch.state = 'running'
+  expect(
+    deriveCoordinationNextAction(
+      current,
+      request({ state: 'triaged', kind: 'review_findings' }),
+      null,
+    ).summary,
+  ).toMatch(/answer is recorded, but its continuation failed/i)
+  expect(coordinationRecoveryBlockers(current)[0].target).toBe('decision')
+})

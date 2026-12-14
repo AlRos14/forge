@@ -1235,6 +1235,30 @@ impl TaskCoordinationService {
             {
                 blockers.push(blocker);
             }
+            let failed_answers: Vec<String> = sqlx::query_scalar(
+                "SELECT decision.id FROM human_decision_request decision
+                 JOIN task_coordination_request q ON q.id=decision.resume_request_id
+                  AND q.task_id=decision.task_id AND q.source_subject_id=decision.id
+                  AND q.kind='human_decision_resume' AND q.state='failed'
+                 WHERE decision.task_id=? AND decision.state='answered'
+                   AND decision.authorization_version=?
+                   AND json_extract(decision.resume_binding_json,'$.source_subject.kind')='commit_range'
+                   AND NOT EXISTS(SELECT 1 FROM range_human_decision_supersession superseded
+                       WHERE superseded.superseded_decision_id=decision.id)
+                 ORDER BY decision.answered_at,decision.id",
+            )
+            .bind(&task.id)
+            .bind(coordination.authorization_version)
+            .fetch_all(self.db.pool())
+            .await?;
+            for decision_id in failed_answers {
+                blockers.push(CoordinationBlocker {
+                    code: "coordination.human_continuation_failed".to_owned(),
+                    message: format!("Decision {decision_id}: the answer is recorded, but applying its continuation failed. Open the saved answer recovery; other running work does not resolve this failure."),
+                    task_role_id: None,
+                    actor_ref: None,
+                });
+            }
             blockers.extend(self.pending_integration_blockers(&task.id).await?);
             for (work_unit_id, message) in
                 crate::review_range::barrier::pending_blocker_messages(&self.db, &task.id).await?

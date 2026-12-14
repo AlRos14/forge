@@ -45,7 +45,9 @@ export function isCorrectionOwnerFailure(
   return (
     request?.kind === 'human_decision_resume' &&
     request.state === 'failed' &&
-    request.failure_code === 'review_correction_owner_active'
+    ['review_correction_owner_active', 'review.correction_batch_rejected'].includes(
+      request.failure_code ?? '',
+    )
   )
 }
 
