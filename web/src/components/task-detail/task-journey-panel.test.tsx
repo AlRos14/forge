@@ -296,7 +296,7 @@ describe('TaskJourneyPanel', () => {
       ],
     })
     expect(screen.getByText('1 of 2 planned repository items complete')).toBeTruthy()
-    expect(screen.getByText('0 active executions')).toBeTruthy()
+    expect(screen.getByText('0 active worker executions')).toBeTruthy()
   })
 
   it('links to the open Human decision without repeating its question', () => {

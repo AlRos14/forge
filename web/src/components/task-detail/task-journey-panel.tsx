@@ -380,7 +380,7 @@ export function TaskJourneyPanel({
         ) : null}
         <p className="mt-2 break-words text-xs opacity-80">
           {planRepositoryProgress ?? workStages.find((stage) => stage.id === 'execution')?.summary}
-          {workUnitsState === 'loaded' ? ` · ${activeExecutionCount} active executions` : ''}
+          {workUnitsState === 'loaded' ? ` · ${activeExecutionCount} active worker executions` : ''}
         </p>
       </div>
 

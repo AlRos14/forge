@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Review waits no longer block the next integration-recovery plan. This avoids a
+  circular wait when passing full-range coverage needs another queued P1 fix;
+  serialized integration and independent exact-head review remain required.
+
 - Breaking: coordination blocker `integration.recovering` is replaced by explicit
   `integration.recovery.{queued,planning,working,integrating,reviewing,finalizing}`
   stages. Overview prioritizes blocked review evidence, shows the exact recovery

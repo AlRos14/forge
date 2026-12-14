@@ -68,7 +68,20 @@ impl TaskCoordinationService {
                 }
             }
         }
-        let id:Option<String>=sqlx::query_scalar("SELECT r.id FROM work_unit_integration_recovery r WHERE r.task_id=? AND r.state NOT IN ('resolved','superseded')
+        // Review waits cannot occupy the reconciliation lane: passing full
+        // coverage may need another queued P1 recovery in this repository.
+        let reviews: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM work_unit_integration_recovery WHERE task_id=? AND state IN ('reviewing','finalizing') ORDER BY created_at,id LIMIT 64",
+        )
+        .bind(task_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        for review in reviews {
+            if let Err(error) = Box::pin(self.advance_recovery_row(&review, &coordination)).await {
+                self.recovery_progress(&review, "blocked", &error.to_string().chars().take(4000).collect::<String>()).await?;
+            }
+        }
+        let id:Option<String>=sqlx::query_scalar("SELECT r.id FROM work_unit_integration_recovery r WHERE r.task_id=? AND r.state NOT IN ('resolved','superseded','reviewing','finalizing')
             AND NOT EXISTS(SELECT 1 FROM work_unit_integration i WHERE i.work_unit_id=r.recovery_work_unit_id AND i.outcome='conflict'
                 AND NOT EXISTS(SELECT 1 FROM work_unit_integration s WHERE s.work_unit_id=i.work_unit_id AND s.outcome='success'))
             ORDER BY EXISTS(SELECT 1 FROM work_unit_integration_recovery parent WHERE parent.recovery_work_unit_id=r.source_work_unit_id) DESC,r.created_at,r.id LIMIT 1")

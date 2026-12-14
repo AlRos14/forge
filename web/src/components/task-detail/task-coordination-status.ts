@@ -715,7 +715,7 @@ export function deriveCoordinationNextAction(
     return {
       summary: blockedReview.summary,
       detail: blockedReview.detail,
-      owner: 'You',
+      owner: recoveryBlockers.some((item) => item.isRunning) ? 'Team and You' : 'You',
       kind: 'blocked',
       tone: 'blocked',
     }

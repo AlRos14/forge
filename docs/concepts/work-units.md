@@ -418,3 +418,10 @@ one recovery planning turn per source result.
 Overview displays recovery stages separately from active Executions and gives
 blocked independent review precedence. See the automatic preflight recovery
 contract in [Review and validation](review-and-validation.md).
+
+A pending independent review does not occupy the reconciliation work lane.
+Forge may plan and integrate the next queued recovery while earlier recovered
+results await review; otherwise a full-range review could wait for a P1 whose
+correction was itself waiting in that queue. Only one reconciliation chain is
+advanced at a time, integration keeps its existing serialized lease, and every
+original result still requires passing coverage of the exact current head.
