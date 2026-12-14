@@ -815,7 +815,19 @@ impl ReviewScheduler {
                        FROM work_unit_repository_integration candidate
                        WHERE candidate.task_id = link.task_id
                          AND candidate.repo_id = link.repo_id
-                         AND candidate.work_unit_id = link.correction_work_unit_id
+                         AND (
+                             candidate.work_unit_id = link.correction_work_unit_id
+                             OR EXISTS (
+                                 SELECT 1 FROM work_unit_integration_recovery recovery
+                                 JOIN task_coordination_request request ON request.id=recovery.request_id
+                                 JOIN task_coordination_materialization materialization
+                                   ON materialization.plan_artifact_id=request.plan_artifact_id
+                                  AND materialization.task_id=recovery.task_id
+                                 WHERE recovery.task_id=link.task_id
+                                   AND recovery.source_work_unit_id=link.correction_work_unit_id
+                                   AND candidate.work_unit_id IN (SELECT value FROM json_each(materialization.work_unit_ids_json))
+                             )
+                         )
                          AND candidate.outcome IN ('success', 'unchanged')
                          AND candidate.target_after_sha IS NOT NULL
                        ORDER BY candidate.started_at DESC, candidate.id DESC
