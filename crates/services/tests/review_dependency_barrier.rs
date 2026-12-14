@@ -2006,7 +2006,9 @@ async fn assert_list_matches_readiness(fixture: &Fixture) {
         .list_with_readiness(source.clone(), &fixture.task_id)
         .await
         .expect("list with checkpoint waits");
-    assert!(units.iter().any(|(unit, _)| unit.id == fixture.dependent_id));
+    assert!(units
+        .iter()
+        .any(|(unit, _)| unit.id == fixture.dependent_id));
     for (unit, listed) in units {
         let exact = service
             .readiness(source.clone(), &unit.id)
