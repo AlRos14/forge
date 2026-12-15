@@ -199,7 +199,9 @@ async fn response_with_readiness(
         integrations,
     );
     if response.status == ApiWorkUnitStatus::Cancelled
-        && retired_corrections(state, &response.task_id).await?.contains(&response.id)
+        && retired_corrections(state, &response.task_id)
+            .await?
+            .contains(&response.id)
     {
         response.retired_by_review = Some(true);
     }

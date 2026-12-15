@@ -899,7 +899,10 @@ impl OrchestratorRuntime {
         // it as a new decision would consume one turn per obsolete correction.
         if event.actor_type == "system"
             && event.entity_type == "work_unit"
-            && matches!(event.event_type.as_str(), "work_unit.cancelled" | "work_unit.dependency_removed")
+            && matches!(
+                event.event_type.as_str(),
+                "work_unit.cancelled" | "work_unit.dependency_removed"
+            )
             && parse_payload(event).get("reason").and_then(Value::as_str)
                 == Some(crate::task_dispatcher::RETIREMENT)
         {

@@ -3934,13 +3934,12 @@ async fn retirement_skips_an_unstarted_fix_without_passing_the_new_range() {
         &[],
     )
     .await;
-    let finding: String = sqlx::query_scalar(
-        "SELECT id FROM review_finding WHERE report_artifact_id=?",
-    )
-    .bind(&report)
-    .fetch_one(f.db.pool())
-    .await
-    .unwrap();
+    let finding: String =
+        sqlx::query_scalar("SELECT id FROM review_finding WHERE report_artifact_id=?")
+            .bind(&report)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
     let unit = complete_range_triage(&f, &report, &digest, &finding).await;
     let eligible = || async {
         sqlx::query_scalar::<_, bool>(
@@ -3956,12 +3955,20 @@ async fn retirement_skips_an_unstarted_fix_without_passing_the_new_range() {
     let scheduler = ReviewScheduler::new(Arc::clone(&f.db), f.workspace_root.path().to_path_buf());
     let checkpoint = scheduler
         .request(
-            services::review_range::ReviewRequestSource::Human { user_id: f.owner_id.clone() },
-            &f.task_id, &f.repo_id, "Other work addressed the same finding".into(), "retirement-review",
+            services::review_range::ReviewRequestSource::Human {
+                user_id: f.owner_id.clone(),
+            },
+            &f.task_id,
+            &f.repo_id,
+            "Other work addressed the same finding".into(),
+            "retirement-review",
         )
         .await
         .unwrap();
-    assert_eq!(frozen_input_finding_ids(&f, &checkpoint.id).await, vec![finding.clone()]);
+    assert_eq!(
+        frozen_input_finding_ids(&f, &checkpoint.id).await,
+        vec![finding.clone()]
+    );
     let (new_report, _, _) = publish_range_review(
         &f,
         checkpoint.base_commit.as_deref().unwrap(),
@@ -3987,9 +3994,17 @@ async fn retirement_skips_an_unstarted_fix_without_passing_the_new_range() {
                         WHERE key=? AND value=?))
          FROM work_unit u WHERE u.id=?",
     )
-    .bind(&head).bind(&finding).bind(&new_report).bind(&unit)
-    .fetch_one(f.db.pool()).await.unwrap();
+    .bind(&head)
+    .bind(&finding)
+    .bind(&new_report)
+    .bind(&unit)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
     assert_eq!(result, ("cancelled".to_owned(), 0, 1));
-    assert_eq!(coverage_status_at(&f, &head).await, ReviewCoverageStatus::FindingsOpen);
+    assert_eq!(
+        coverage_status_at(&f, &head).await,
+        ReviewCoverageStatus::FindingsOpen
+    );
     assert!(barrier_blocks_dependent(&f).await);
 }

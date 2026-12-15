@@ -98,7 +98,8 @@ impl TaskDispatcher {
                         verified.insert(finding, report);
                     }
                 }
-                if verified.is_empty() || proofs.iter().any(|(id, _, _)| !verified.contains_key(id)) {
+                if verified.is_empty() || proofs.iter().any(|(id, _, _)| !verified.contains_key(id))
+                {
                     continue;
                 }
                 let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -118,10 +119,12 @@ impl TaskDispatcher {
                 .bind(verified.len() as i64)
                 .fetch_one(&mut *tx)
                 .await?;
-                if !current || sqlx::query_as::<_, Proof>(PROOFS)
-                    .bind(&unit)
-                    .fetch_all(&mut *tx)
-                    .await? != proofs
+                if !current
+                    || sqlx::query_as::<_, Proof>(PROOFS)
+                        .bind(&unit)
+                        .fetch_all(&mut *tx)
+                        .await?
+                        != proofs
                 {
                     tx.rollback().await?;
                     continue;
@@ -149,8 +152,12 @@ impl TaskDispatcher {
                     .fetch_one(&mut *tx)
                     .await?;
                     let event = retirement_event(
-                        task, &next, revision, "work_unit.dependency_removed",
-                        json!({"depends_on_work_unit_id":unit}), &now,
+                        task,
+                        &next,
+                        revision,
+                        "work_unit.dependency_removed",
+                        json!({"depends_on_work_unit_id":unit}),
+                        &now,
                     );
                     events.push(self.db.append_event_in_tx(&mut tx, &event).await?);
                 }
@@ -165,9 +172,13 @@ impl TaskDispatcher {
                 .fetch_one(&mut *tx)
                 .await?;
                 let event = retirement_event(
-                    task, &unit, revision, "work_unit.cancelled",
+                    task,
+                    &unit,
+                    revision,
+                    "work_unit.cancelled",
                     json!({"status":"cancelled","repo_id":repo,"head_commit":head,
-                        "authorization_version":authorization,"finding_reports":verified}), &now,
+                        "authorization_version":authorization,"finding_reports":verified}),
+                    &now,
                 );
                 events.push(self.db.append_event_in_tx(&mut tx, &event).await?);
                 tx.commit().await?;

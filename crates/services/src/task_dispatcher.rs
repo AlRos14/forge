@@ -18,8 +18,8 @@ mod fallback;
 mod integration;
 mod range_review_prompt;
 mod retirement;
-pub(crate) use retirement::RETIREMENT;
 pub(crate) use dispatch::work_unit_consumption_context;
+pub(crate) use retirement::RETIREMENT;
 
 pub use dispatch::DispatchOutcome;
 
