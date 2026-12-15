@@ -1152,6 +1152,16 @@ and `resume_when` for open waits (absent or null otherwise). The existing
 `review.findings_triaged` event adds counts for both dispositions. No
 review resolution, authority, correction link or decision is implied.
 
+An explicit Human checkpoint request can revisit an already covered head
+when the latest reviewed report at that head has an open design or evidence
+wait under the current policy and authorization. A new review-context
+revision must supply new text or source material applicable to this repository.
+Changing only titles, deleting entries or updating another repository does
+not qualify. Forge pins that revision at activation and rechecks the full
+range from the Task base with the regular reviewer, budget and admission checks.
+A context save alone schedules nothing. The automatic scheduler and
+coordinator cannot poll covered heads using this exception.
+
 Saved effect recovery accepts completed exact schema-3 range ReviewFindings
 output or schema-2 range HumanDecisionResume output with no additional outputs
 and a currently applicable report/authorization. V203 admits the latter after

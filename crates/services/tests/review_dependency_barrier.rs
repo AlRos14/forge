@@ -1016,6 +1016,7 @@ async fn publish_review(
             checkpoint_id: checkpoint.id.clone(),
             expected_version: checkpoint.version,
             expected_coverage_revision: coverage_revision(fixture).await,
+            expected_context_revision: None,
             range: ReviewRange {
                 id: range_id.clone(),
                 task_id: fixture.task_id.clone(),

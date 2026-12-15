@@ -1084,6 +1084,7 @@ async fn range_review_completion_never_persists_an_adapter_scalar_after_sha() {
             checkpoint_id: checkpoint_id.clone(),
             expected_version: 1,
             expected_coverage_revision,
+            expected_context_revision: None,
             range: db::ReviewRange {
                 id: range_id.clone(),
                 task_id: task.id.clone(),

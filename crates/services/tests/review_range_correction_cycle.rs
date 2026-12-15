@@ -1015,6 +1015,7 @@ async fn activate_or_reuse_checkpoint(
         checkpoint_id: checkpoint_id.clone(),
         expected_version,
         expected_coverage_revision: coverage_revision(fixture).await,
+        expected_context_revision: None,
         range: ReviewRange {
             id: range_id.clone(),
             task_id: fixture.task_id.clone(),
@@ -1388,45 +1389,7 @@ async fn complete_range_triage(
     report_digest: &str,
     finding_id: &str,
 ) -> String {
-    let (request_id, coordinator_execution_id) =
-        insert_range_triage_request(fixture, report_id, report_digest).await;
-    let output = serde_json::json!({
-        "schema_version": 3,
-        "request_id": request_id,
-        "task_id": fixture.task_id,
-        "authorization_version": 1,
-        "range_review": {
-            "review_report_artifact_id": report_id,
-            "report_digest": report_digest,
-            "findings": [{
-                "finding_id": finding_id,
-                "disposition": "correct",
-                "rationale": "The boundary needs its exact correction.",
-                "instructions": "Change boundary.txt and keep the original WorkUnit unchanged."
-            }]
-        },
-        "outputs": []
-    })
-    .to_string();
-    sqlx::query("UPDATE execution SET summary = ? WHERE id = ?")
-        .bind(&output)
-        .bind(&coordinator_execution_id)
-        .execute(fixture.db.pool())
-        .await
-        .expect("coordinator output stores");
-    let request =
-        db::TaskCoordinationRepo::get_task_coordination_request(&*fixture.db, &request_id)
-            .await
-            .expect("request loads")
-            .expect("request exists");
-    let execution = ExecutionRepo::get_by_id(&*fixture.db, &coordinator_execution_id)
-        .await
-        .expect("coordinator execution loads")
-        .expect("coordinator execution exists");
-    TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(32)))
-        .complete_turn(&request, &execution)
-        .await
-        .expect("schema-3 triage completes");
+    record_range_route(fixture, report_id, report_digest, finding_id, "correct").await;
     sqlx::query_scalar(
         "SELECT correction_work_unit_id FROM review_correction_link
          WHERE task_id = ? AND report_artifact_id = ?
@@ -4006,5 +3969,131 @@ async fn retirement_skips_an_unstarted_fix_without_passing_the_new_range() {
         coverage_status_at(&f, &head).await,
         ReviewCoverageStatus::FindingsOpen
     );
+    assert!(barrier_blocks_dependent(&f).await);
+}
+
+async fn record_range_route(
+    fixture: &CycleFixture,
+    report_id: &str,
+    report_digest: &str,
+    finding_id: &str,
+    disposition: &str,
+) {
+    let (request_id, coordinator_execution_id) =
+        insert_range_triage_request(fixture, report_id, report_digest).await;
+    let output = serde_json::json!({
+        "schema_version": 3,
+        "request_id": request_id,
+        "task_id": fixture.task_id,
+        "authorization_version": 1,
+        "range_review": {
+            "review_report_artifact_id": report_id,
+            "report_digest": report_digest,
+            "findings": [{
+                "finding_id": finding_id,
+                "disposition": disposition,
+                "rationale": "The boundary needs its exact correction.",
+                "instructions": "Change boundary.txt and keep the original WorkUnit unchanged."
+            }]
+        },
+        "outputs": []
+    })
+    .to_string();
+    sqlx::query("UPDATE execution SET summary = ? WHERE id = ?")
+        .bind(&output)
+        .bind(&coordinator_execution_id)
+        .execute(fixture.db.pool())
+        .await
+        .expect("coordinator output stores");
+    let request =
+        db::TaskCoordinationRepo::get_task_coordination_request(&*fixture.db, &request_id)
+            .await
+            .expect("request loads")
+            .expect("request exists");
+    let execution = ExecutionRepo::get_by_id(&*fixture.db, &coordinator_execution_id)
+        .await
+        .expect("coordinator execution loads")
+        .expect("coordinator execution exists");
+    TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(32)))
+        .complete_turn(&request, &execution)
+        .await
+        .expect("schema-3 triage completes");
+}
+
+#[tokio::test]
+async fn wait_context_allows_human_review_once_after_new_input_on_a_covered_head() {
+    let f = fixture().await;
+    let (report, digest, _) = publish_range_review(
+        &f,
+        &f.base_commit,
+        &f.boundary_head,
+        &f.boundary_integration_id,
+        ReviewVerdict::RequestChanges,
+        Some(("R1", ReviewFindingSeverity::P2)),
+        &[],
+    )
+    .await;
+    let finding: String =
+        sqlx::query_scalar("SELECT id FROM review_finding WHERE report_artifact_id=?")
+            .bind(&report)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    record_range_route(&f, &report, &digest, &finding, "wait_for_design").await;
+    assert_eq!(
+        coverage_status_at(&f, &f.boundary_head).await,
+        ReviewCoverageStatus::Satisfied
+    );
+    let scheduler = ReviewScheduler::new(Arc::clone(&f.db), f.workspace_root.path().to_path_buf());
+    let request = |key| {
+        scheduler.request(
+            services::review_range::ReviewRequestSource::Human {
+                user_id: f.owner_id.clone(),
+            },
+            &f.task_id,
+            &f.repo_id,
+            "Review the supplied design".to_owned(),
+            key,
+        )
+    };
+    assert!(request("unchanged").await.is_err());
+    let snapshot = services::review_context::update(
+        Arc::clone(&f.db),
+        Arc::new(EventBus::new(32)),
+        &f.task_id,
+        &f.owner_id,
+        api_types::UpdateReviewContextRequest {
+            expected_revision: 0,
+            entries: vec![api_types::ReviewContextEntry {
+                title: finding.clone(),
+                repo_id: Some(f.repo_id.clone()),
+                media_asset_id: None,
+                content: "The approved boundary includes this case.".to_owned(),
+            }],
+            idempotency_key: "design-input".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(barrier_blocks_dependent(&f).await);
+    let checkpoint = request("design-review").await.unwrap();
+    assert_eq!(checkpoint.head_commit, f.boundary_head);
+    assert_eq!(checkpoint.base_commit.as_ref(), Some(&f.base_commit));
+    assert_eq!(request("design-review").await.unwrap().id, checkpoint.id);
+    assert!(request("already-active").await.is_err());
+    assert_eq!(
+        frozen_input_finding_ids(&f, &checkpoint.id).await,
+        vec![finding]
+    );
+    let pin: i64 = sqlx::query_scalar(
+        "SELECT pin.revision FROM review_work_unit_context pin
+         JOIN work_unit_review_range w ON w.review_work_unit_id=pin.work_unit_id
+         WHERE w.checkpoint_id=?",
+    )
+    .bind(&checkpoint.id)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(pin, snapshot.revision);
     assert!(barrier_blocks_dependent(&f).await);
 }

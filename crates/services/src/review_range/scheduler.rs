@@ -434,7 +434,17 @@ impl ReviewScheduler {
                         policy.revision,
                         &latest,
                     )
-                    .await?)
+                    .await?
+                && self
+                    .fresh_wait_context(
+                        &checkpoint.task_id,
+                        &checkpoint.repo_id,
+                        &head,
+                        policy.revision,
+                        &coverage.open_finding_ids,
+                    )
+                    .await?
+                    .is_none())
         {
             let now = db::now_rfc3339();
             let event = review_event(
@@ -871,6 +881,29 @@ impl ReviewScheduler {
         .await?)
     }
 
+    // A changed Human snapshot may address a wait without changing Git.
+    // Automatic scheduling and coordinator requests cannot poll this path.
+    async fn fresh_wait_context(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        head: &str,
+        policy_revision: i64,
+        open_ids: &[String],
+    ) -> Result<Option<i64>> {
+        if open_ids.is_empty() {
+            return Ok(None);
+        }
+        Ok(sqlx::query_scalar(include_str!("fresh_wait_context.sql"))
+            .bind(task_id)
+            .bind(repo_id)
+            .bind(head)
+            .bind(policy_revision)
+            .bind(json!(open_ids).to_string())
+            .fetch_optional(self.db.pool())
+            .await?)
+    }
+
     // Coverage counts historical reviewed edges. A plan prerequisite instead
     // needs a passing path under the current policy. Refresh once from the
     // pinned base when the only pass at this head predates that policy.
@@ -1162,10 +1195,29 @@ impl ReviewScheduler {
         let coverage = coverage_service
             .compute(task_id, repo_id, Some(head))
             .await?;
-        let refresh = coverage.frontier_commit.as_deref() == Some(head)
-            && self
-                .needs_policy_refresh(task_id, repo_id, head, policy.revision, &rows)
-                .await?;
+        let at_frontier = coverage.frontier_commit.as_deref() == Some(head);
+        let expected_context_revision = if at_frontier
+            && coverage.status != super::ReviewCoverageStatus::Unchanged
+            && request
+                .as_ref()
+                .is_some_and(|r| r.source_kind == ReviewRequestSourceKind::Human)
+        {
+            self.fresh_wait_context(
+                task_id,
+                repo_id,
+                head,
+                policy.revision,
+                &coverage.open_finding_ids,
+            )
+            .await?
+        } else {
+            None
+        };
+        let refresh = expected_context_revision.is_some()
+            || (at_frontier
+                && self
+                    .needs_policy_refresh(task_id, repo_id, head, policy.revision, &rows)
+                    .await?);
         if existing_checkpoint.is_none()
             && !refresh
             && reason != ReviewCheckpointReason::Recheck
@@ -1265,6 +1317,13 @@ impl ReviewScheduler {
             None
         };
 
+        if expected_context_revision.is_some() && self.has_active_checkpoint(task_id, repo_id).await?
+        {
+            return Err(coordination(
+                CHECKPOINT_ACTIVE,
+                "another review checkpoint is already active for this repository",
+            ));
+        }
         let now = db::now_rfc3339();
         let requested_attempt = retry
             .as_ref()
@@ -1655,6 +1714,7 @@ impl ReviewScheduler {
                 checkpoint_id: checkpoint.id.clone(),
                 expected_version: checkpoint.version,
                 expected_coverage_revision: rows_after_queue.state_revision,
+                expected_context_revision,
                 range,
                 contributors: range_contributors,
                 work_unit,

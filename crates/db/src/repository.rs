@@ -3778,6 +3778,8 @@ pub struct ActivateReviewCheckpoint {
     pub checkpoint_id: String,
     pub expected_version: i64,
     pub expected_coverage_revision: i64,
+    /// When a Human context change permits a new review, V201 must pin that revision.
+    pub expected_context_revision: Option<i64>,
     pub range: ReviewRange,
     /// Ignored when the range already has its contributors frozen.
     pub contributors: Vec<ReviewRangeContributor>,

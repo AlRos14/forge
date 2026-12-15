@@ -1475,6 +1475,16 @@ impl ReviewCheckpointRepo for SqliteDb {
         {
             return Err(DbError::VersionConflict);
         }
+        if let Some(expected) = input.expected_context_revision {
+            let current: Option<i64> =
+                sqlx::query_scalar("SELECT MAX(revision) FROM task_review_context WHERE task_id=?")
+                    .bind(&checkpoint.task_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if current != Some(expected) {
+                return Err(DbError::VersionConflict);
+            }
+        }
         let range = &input.range;
         let frozen = &input.review_range;
         ensure(

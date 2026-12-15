@@ -555,6 +555,7 @@ async fn activation(
         checkpoint_id: checkpoint.id.clone(),
         expected_version: checkpoint.version,
         expected_coverage_revision: coverage_revision(w).await,
+        expected_context_revision: None,
         range: ReviewRange {
             id: range_id.clone(),
             task_id: w.task.clone(),

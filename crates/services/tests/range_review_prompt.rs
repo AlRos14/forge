@@ -725,6 +725,7 @@ async fn fixture_with_findings(include_p2: bool) -> Fixture {
             checkpoint_id: checkpoint.id.clone(),
             expected_version: checkpoint.version,
             expected_coverage_revision: coverage_revision,
+            expected_context_revision: None,
             range: ReviewRange {
                 id: range_id.clone(),
                 task_id: task_id.clone(),
