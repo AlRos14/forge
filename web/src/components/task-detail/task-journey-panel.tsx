@@ -485,9 +485,33 @@ export function TaskJourneyPanel({
         dispatch={dispatch?.work_units}
         findings={reviewFindingItems}
         findingsState={reviewFindingsState}
+        pendingRisks={
+          reviewFindingsState !== 'loaded' && reviewCoverageState === 'loaded'
+            ? reviewCoverage.reduce(
+                (total, repo) => ({
+                  p0: total.p0 + (repo.open_findings?.p0 ?? 0),
+                  p1: total.p1 + (repo.open_findings?.p1 ?? 0),
+                }),
+                { p0: 0, p1: 0 },
+              )
+            : undefined
+        }
         onOpen={onOpenWorkUnit ?? onOpenAdvancedWork}
         onReview={() => onOpenReview(null, 'review-findings-title')}
       />
+
+      {reviewFindingsState === 'loaded' ? (
+        <ReviewPriorities
+          findings={reviewFindingItems}
+          heldIds={coordination.review_triage?.flatMap(
+            (triage) => triage.retained_hold_finding_ids ?? [],
+          )}
+          decisions={humanDecisions}
+          units={workUnits}
+          unitsState={workUnitsState}
+          onOpenFinding={onOpenFinding}
+        />
+      ) : null}
 
       {(recoveryGroups.length > 0 || pendingReviews.length > 0) &&
       !['done', 'cancelled', 'merging', 'ready_to_merge'].includes(task.lifecycle.state) ? (
@@ -649,19 +673,6 @@ export function TaskJourneyPanel({
             </div>
           ) : null}
         </section>
-      ) : null}
-
-      {reviewFindingsState === 'loaded' ? (
-        <ReviewPriorities
-          findings={reviewFindingItems}
-          heldIds={coordination.review_triage?.flatMap(
-            (triage) => triage.retained_hold_finding_ids ?? [],
-          )}
-          decisions={humanDecisions}
-          units={workUnits}
-          unitsState={workUnitsState}
-          onOpenFinding={onOpenFinding}
-        />
       ) : null}
 
       {continuationError ? (

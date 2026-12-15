@@ -51,6 +51,7 @@ export function TaskProgress({
   dispatch,
   findings,
   findingsState,
+  pendingRisks,
   onOpen,
   onReview,
 }: {
@@ -61,6 +62,7 @@ export function TaskProgress({
   dispatch?: WorkUnitDispatchResponse[]
   findings: ReviewFindingResponse[]
   findingsState: ReviewFindingsDataState
+  pendingRisks?: { p0: number; p1: number }
   onOpen: (id: string) => void
   onReview: () => void
 }) {
@@ -254,6 +256,17 @@ export function TaskProgress({
             })}
           </div>
         </>
+      )}
+      {findingsState !== 'loaded' && (
+        <p
+          aria-live="polite"
+          className="border-t bg-muted/20 px-3 py-2 text-sm text-muted-foreground"
+        >
+          {pendingRisks && (pendingRisks.p0 > 0 || pendingRisks.p1 > 0) && (
+            <strong className="mr-2 text-foreground">{text('riskCounts', pendingRisks)}</strong>
+          )}
+          {text(findingsState === 'loading' ? 'findingsLoading' : 'findingsFailed')}
+        </p>
       )}
       {findingsState === 'loaded' && findingCount > 0 && (
         <button

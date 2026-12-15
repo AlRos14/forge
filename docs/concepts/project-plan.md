@@ -21,6 +21,9 @@ cannot replace the full task plan. Reviews, corrections, recoveries and
 other work each have their own totals. Select a group to search its work
 and open the exact work item. Bars count work items, with no estimate of
 effort or remaining time. A completed review can still have open findings.
+While the full list loads, the overview shows any known P0 and P1 counts
+from repository coverage. Review events refresh the list. For lists longer
+than 100 findings the fallback refresh runs once a minute while visible.
 
 ## Graph and proposals
 

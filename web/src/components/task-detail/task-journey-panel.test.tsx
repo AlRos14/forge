@@ -25,6 +25,7 @@ const data = vi.hoisted(() => ({
   decisions: [] as unknown[],
   automationError: false,
   findingsError: false,
+  findingsLoading: false,
   decisionsError: false,
 }))
 
@@ -46,7 +47,7 @@ vi.mock('@/api/hooks', () => ({
     refetch: vi.fn(),
   }),
   useTaskReviewFindingsQuery: () => ({
-    data: data.findingsError ? undefined : { items: data.findings },
+    data: data.findingsError || data.findingsLoading ? undefined : { items: data.findings },
     isError: data.findingsError,
     isFetching: false,
     refetch: vi.fn(),
@@ -242,6 +243,7 @@ describe('TaskJourneyPanel', () => {
     data.decisions.length = 0
     data.automationError = false
     data.findingsError = false
+    data.findingsLoading = false
     data.decisionsError = false
   })
 
@@ -302,6 +304,29 @@ describe('TaskJourneyPanel', () => {
     })
     expect(screen.getByText('1 of 2 planned repository items complete')).toBeTruthy()
     expect(screen.getByText('0 active worker executions')).toBeTruthy()
+  })
+
+  it('shows repository risk counts while the full ledger is loading', () => {
+    data.findingsLoading = true
+    const coverage = (repo_id: string, p0: number): RepoReviewCoverageResponse => ({
+      repo_id,
+      status: 'findings_open',
+      revision: 1,
+      reason_code: null,
+      base_commit: 'base',
+      candidate_commit: 'candidate',
+      frontier_commit: 'base',
+      unreviewed_commits: 0,
+      ranges: [],
+      open_findings: { p0, p1: 1, p2: 0, p3: 0 },
+      open_finding_ids: p0 ? ['critical', 'second'] : ['first'],
+      active_checkpoint_id: null,
+      snapshot_digest: 'digest',
+    })
+    renderPanel({ reviewCoverage: [coverage('one', 0), coverage('two', 1)] })
+    expect(screen.getByText('Open · P0 × 1 · P1 × 2')).toBeTruthy()
+    expect(screen.getByText(/Loading review findings/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: /Open findings/ })).toBeNull()
   })
 
   it('keeps the entire plan visible when the last plan was a recovery and opens exact work', () => {

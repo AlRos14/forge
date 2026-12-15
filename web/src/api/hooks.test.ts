@@ -97,6 +97,29 @@ describe('execution log API helpers', () => {
     queryClient.clear()
   })
 
+  it('cancels a paginated ledger read when the last viewer leaves', async () => {
+    let finish!: (response: Response) => void
+    const fetchMock = vi.spyOn(window, 'fetch').mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          finish = resolve
+        }),
+    )
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children)
+    const { unmount } = renderHook(() => useTaskReviewFindingsQuery('task-1'), { wrapper })
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    const signal = fetchMock.mock.calls[0][1]?.signal
+    expect(signal?.aborted).toBe(false)
+    unmount()
+    expect(signal?.aborted).toBe(true)
+    finish(new Response(JSON.stringify({ items: [], next_cursor: 'cursor-2' })))
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    queryClient.clear()
+  })
+
   it('invalidates Task dispatch preflight after a lifecycle transition', async () => {
     const fetchMock = vi.spyOn(window, 'fetch').mockResolvedValue(
       new Response(
