@@ -902,48 +902,41 @@ impl TaskCoordinationService {
     /// is superseded only through the explicit HumanDecision domain operation
     /// and only when every Human ID in its binding has a valid hold.
     pub(super) async fn recover_triaged_range_reports(&self, limit: i64) -> Result<usize> {
+        // A held question can outlive its report HEAD and need no correction.
+        // Only rebuild work for reports the correction writer can still admit.
         let rows = sqlx::query(
-            "SELECT DISTINCT triage.review_report_artifact_id, triage.task_id
+            "SELECT triage.review_report_artifact_id, triage.task_id
              FROM task_review_triage triage
-             JOIN review_range_report report
-               ON report.report_artifact_id = triage.review_report_artifact_id
-              AND report.task_id = triage.task_id
-             JOIN task task ON task.id = triage.task_id AND task.deleted_at IS NULL
-             JOIN task_coordination coordination
-               ON coordination.task_id = triage.task_id
-              AND coordination.authorization_version = triage.authorization_version
-             JOIN task_dispatch dispatch
-               ON dispatch.task_id = triage.task_id AND dispatch.state = 'running'
-             JOIN task_lifecycle lifecycle
-               ON lifecycle.task_id = triage.task_id
-              AND lifecycle.state NOT IN ('done', 'cancelled', 'merging')
-             WHERE coordination.revoked_at IS NULL AND coordination.team_stale = 0
-               AND coordination.mode != 'manual'
-               AND COALESCE(json_extract(coordination.envelope_json,
-                                         '$.orchestrator_reviews_findings'), 0) = 1
-               AND EXISTS (
-                   SELECT 1 FROM review_finding_triage human_triage
-                   WHERE human_triage.report_artifact_id = triage.review_report_artifact_id
-                     AND human_triage.task_id = triage.task_id
-                     AND human_triage.execution_id = triage.execution_id
-                     AND human_triage.authorization_version = triage.authorization_version
-                     AND human_triage.disposition = 'human'
-               )
-               AND EXISTS (
-                   SELECT 1 FROM review_finding_triage correct_triage
-                   WHERE correct_triage.report_artifact_id = triage.review_report_artifact_id
-                     AND correct_triage.task_id = triage.task_id
-                     AND correct_triage.execution_id = triage.execution_id
-                     AND correct_triage.authorization_version = triage.authorization_version
-                     AND correct_triage.disposition = 'correct'
-               )
+             JOIN review_range_question_reconciliation_source source
+               ON source.report_artifact_id = triage.review_report_artifact_id
+              AND source.task_id = triage.task_id
+              AND source.execution_id = triage.execution_id
+              AND source.authorization_version = triage.authorization_version
+             WHERE triage.disposition = 'human'
                AND (
                    EXISTS (
+                       SELECT 1 FROM human_decision_request decision
+                       WHERE decision.task_id = source.task_id AND decision.state = 'open'
+                         AND decision.source_kind = 'coordination_request'
+                         AND decision.source_id = source.request_id
+                         AND decision.authorization_version = source.authorization_version
+                         AND json_array_length(decision.resume_binding_json,
+                                               '$.source_subject.human_finding_ids') > 0
+                         AND NOT EXISTS (
+                             SELECT 1 FROM json_each(decision.resume_binding_json,
+                                                     '$.source_subject.human_finding_ids') named
+                             WHERE NOT EXISTS (
+                                 SELECT 1 FROM review_finding_hold_current hold
+                                 WHERE hold.finding_id = named.value AND hold.task_id = source.task_id
+                                   AND hold.repo_id = source.repo_id
+                             )
+                         )
+                   )
+                   OR EXISTS (
                        SELECT 1 FROM review_finding_triage correct_triage
-                       WHERE correct_triage.report_artifact_id = triage.review_report_artifact_id
-                         AND correct_triage.task_id = triage.task_id
-                         AND correct_triage.execution_id = triage.execution_id
-                         AND correct_triage.authorization_version = triage.authorization_version
+                       JOIN review_range_correction_request_current current_source
+                         ON current_source.request_id = correct_triage.request_id
+                       WHERE correct_triage.request_id = source.request_id
                          AND correct_triage.disposition = 'correct'
                          AND NOT EXISTS (
                              SELECT 1 FROM review_correction_link link
@@ -951,17 +944,6 @@ impl TaskCoordinationService {
                                AND link.task_id = correct_triage.task_id
                                AND link.finding_id = correct_triage.finding_id
                          )
-                   )
-                   OR EXISTS (
-                       SELECT 1 FROM human_decision_request decision
-                       JOIN task_coordination_request request
-                         ON request.id = decision.source_id
-                        AND request.task_id = decision.task_id
-                       WHERE decision.task_id = triage.task_id AND decision.state = 'open'
-                         AND decision.source_kind = 'coordination_request'
-                         AND request.kind = 'review_findings'
-                         AND request.review_report_artifact_id = triage.review_report_artifact_id
-                         AND request.authorization_version = triage.authorization_version
                    )
                )
              ORDER BY triage.created_at, triage.review_report_artifact_id
@@ -1153,7 +1135,61 @@ impl TaskCoordinationService {
             .await?;
             changed = true;
         }
+        // Retire duplicate questions before an independent correction can
+        // defer or fail. The writer checks every bound finding in one transaction.
+        let open_decisions = sqlx::query(
+            "SELECT id, version FROM human_decision_request
+             WHERE task_id = ? AND source_kind = 'coordination_request'
+               AND source_id = ? AND state = 'open'
+             ORDER BY created_at, id",
+        )
+        .bind(task_id)
+        .bind(&request.id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let human_decisions =
+            HumanDecisionService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
+        for row in open_decisions {
+            let decision_id: String = row.try_get("id")?;
+            let version: i64 = row.try_get("version")?;
+            let Some(decision) =
+                db::HumanDecisionRepo::get_human_decision_request(&*self.db, &decision_id).await?
+            else {
+                continue;
+            };
+            let binding: ResumeBinding = serde_json::from_str(&decision.resume_binding_json)
+                .map_err(|_| invalid_plan("redundant Human decision binding is invalid"))?;
+            let human_ids = binding
+                .source_subject
+                .get("human_finding_ids")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default();
+            if !human_ids.is_empty() && human_ids.iter().all(|id| held.contains_key(id)) {
+                human_decisions
+                    .supersede_held_range_decision(&decision.id, version)
+                    .await?;
+                changed = true;
+            }
+        }
         if !missing_correct.is_empty() {
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM review_range_correction_request_current
+                 WHERE request_id = ? AND task_id = ? AND report_artifact_id = ?)",
+            )
+            .bind(&request.id)
+            .bind(task_id)
+            .bind(report_id)
+            .fetch_one(self.db.pool())
+            .await?;
+            if !current {
+                return Ok(changed);
+            }
             let corrections = ordered
                 .iter()
                 .filter(|(_, decision)| {
@@ -1246,46 +1282,6 @@ impl TaskCoordinationService {
                         Err(error) => return Err(error.into()),
                     }
                 }
-            }
-        }
-        let open_decisions = sqlx::query(
-            "SELECT id, version FROM human_decision_request
-             WHERE task_id = ? AND source_kind = 'coordination_request'
-               AND source_id = ? AND state = 'open'
-             ORDER BY created_at, id",
-        )
-        .bind(task_id)
-        .bind(&request.id)
-        .fetch_all(self.db.pool())
-        .await?;
-        let human_decisions =
-            HumanDecisionService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
-        for row in open_decisions {
-            let decision_id: String = row.try_get("id")?;
-            let version: i64 = row.try_get("version")?;
-            let Some(decision) =
-                db::HumanDecisionRepo::get_human_decision_request(&*self.db, &decision_id).await?
-            else {
-                continue;
-            };
-            let binding: ResumeBinding = serde_json::from_str(&decision.resume_binding_json)
-                .map_err(|_| invalid_plan("redundant Human decision binding is invalid"))?;
-            let human_ids = binding
-                .source_subject
-                .get("human_finding_ids")
-                .and_then(Value::as_array)
-                .map(|ids| {
-                    ids.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect::<BTreeSet<_>>()
-                })
-                .unwrap_or_default();
-            if !human_ids.is_empty() && human_ids.iter().all(|id| held.contains_key(id)) {
-                human_decisions
-                    .supersede_held_range_decision(&decision.id, version)
-                    .await?;
-                changed = true;
             }
         }
         Ok(changed)

@@ -417,7 +417,7 @@ describe('review findings continuation projection', () => {
       humanDecisions: [old],
     })
     expect(projection?.heldFindings).toEqual([])
-    expect(projection?.action.detail).not.toMatch(/held by answered keep_open/)
+    expect(projection?.action.detail).not.toMatch(/No further reply is needed/)
   })
 
   it('excludes findings from another repository even when a stale payload names a hold', () => {
@@ -470,6 +470,8 @@ describe('review findings continuation projection', () => {
     expect(projection?.escalatedToHuman).toBe(false)
     expect(projection?.action.kind).toBe('wait')
     expect(projection?.action.summary).toMatch(/Local correction work is running/)
+    expect(projection?.action.detail).toContain('No further reply is needed here.')
+    expect(projection?.action.detail).not.toContain('keep_open')
     expect(projection?.action.summary).toMatch(/held findings remain open/)
     expect(projection?.action.detail).not.toMatch(
       /No correction or fresh review WorkUnit is created/,

@@ -218,7 +218,7 @@
     "findings": "Hallazgos abiertos · {{open}} de {{total}} registrados",
     "backlog": "Tarea en cartera",
     "ready_to_merge": "Lista para fusionar",
-    "held": "Se mantiene abierto por decisión humana. La aceptación sigue bloqueada.",
+    "held": "Sigue vigente la decisión de mantenerlo abierto. No tienes que volver a responder. La aceptación sigue bloqueada.",
     "priorKeep": "Última respuesta · mantener abierto",
     "journey": "Seguimiento",
     "situation": "Situación actual",

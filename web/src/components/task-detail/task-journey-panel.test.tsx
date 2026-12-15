@@ -635,6 +635,42 @@ it('separates the latest decision from a previous approval and a current hold', 
   expect(screen.queryByText(/Correction previously approved|Acceptance remains blocked/)).toBeNull()
 })
 
+it('explains an applicable hold without asking again or hiding the open P1', () => {
+  const id = '22222222-2222-4222-8222-222222222222'
+  const report = '11111111-1111-4111-8111-111111111111'
+  data.decisions = [
+    {
+      ...decision('superseded'),
+      question: `Choose how to handle the Human-routed findings in ReviewReport ${report}: ${id}`,
+      evidence_links: [{ kind: 'review_report', id: report }],
+    },
+  ]
+  data.findings = [{ id, title: 'Evidence missing', severity: 'P1', open: true, repo_id: 'repo' }]
+  renderPanel({
+    coordination: overview({
+      review_triage: [
+        {
+          review_report_artifact_id: report,
+          execution_id: 'coordinator',
+          disposition: 'human',
+          reviewed_repo_id: 'repo',
+          retained_hold_finding_ids: [id],
+          rationale: 'Await evidence',
+          instructions: '',
+          review_work_unit_id: null,
+          created_at: '',
+        },
+      ],
+    }),
+    onOpenFinding: vi.fn(),
+  })
+  expect(screen.getByText('Evidence missing')).toBeTruthy()
+  expect(screen.getByText(/No reply is needed. Acceptance remains blocked/)).toBeTruthy()
+  expect(screen.getByText('No decision requests pending')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'View evidence' })).toBeTruthy()
+  expect(document.querySelector('a[href="#human-decision-decision-1"]')).toBeNull()
+})
+
 it('shows only the active execution model and opens its exact work', () => {
   data.decisions = []
   data.findings = []

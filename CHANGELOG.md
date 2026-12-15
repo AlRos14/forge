@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Forge remembers a decision to keep a review finding open across Task
+  recovery. V214 retires covered duplicate questions without answering on
+  behalf of the owner. Open P0/P1 findings still block acceptance.
+
 - Task detail now lets the operator recover interrupted Agent work after a
   restart. Each selected attempt uses its own versioned recovery request.
 

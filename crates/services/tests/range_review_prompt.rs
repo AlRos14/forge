@@ -2712,6 +2712,71 @@ async fn keep_open_resume_records_hold_without_duplicating_correction_or_budget(
 }
 
 #[tokio::test]
+async fn keep_open_survives_task_recovery_without_reauthorizing_corrections() {
+    let fixture = mixed_fixture().await;
+    let service =
+        TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+    let original = request(&fixture).await;
+    finish_range_triage(
+        &fixture,
+        &service,
+        &original,
+        json!([{
+            "finding_id": fixture.finding_id,
+            "disposition": "human",
+            "rationale": "Await independent evidence",
+            "instructions": ""
+        }]),
+    )
+    .await;
+    let answer = complete_keep_open_resume(&fixture, &service, &original).await;
+    // Blocking, metadata and recovery advanced Task.version in the incident.
+    sqlx::query("UPDATE task SET version = version + 3 WHERE id = ?")
+        .bind(&fixture.task_id)
+        .execute(fixture.db.pool())
+        .await
+        .unwrap();
+    let hold: String = sqlx::query_scalar(
+        "SELECT id FROM review_finding_hold_current
+         WHERE task_id = ? AND finding_id = ? AND decision_id = ?",
+    )
+    .bind(&fixture.task_id)
+    .bind(&fixture.finding_id)
+    .bind(&answer.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .expect("exact hold survives Task version drift");
+    let receipt = db::CreateReviewFindingHoldUse {
+        id: new_uuid_v4(),
+        hold_id: hold,
+        task_id: fixture.task_id.clone(),
+        request_id: original.id.clone(),
+        report_artifact_id: fixture.report_id.clone(),
+        execution_id: fixture.coordinator_execution_id.clone(),
+        authorization_version: original.authorization_version,
+        finding_id: fixture.finding_id.clone(),
+        created_at: now_rfc3339(),
+    };
+    db::ReviewLedgerRepo::record_review_finding_hold_use(&*fixture.db, receipt)
+        .await
+        .expect("write guard accepts the same hold");
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM review_range_correction_request_current WHERE request_id=?),
+                (SELECT COUNT(*) FROM review_finding_resolution WHERE finding_id=?),
+                (SELECT COUNT(*) FROM human_decision_request WHERE task_id=?),
+                (SELECT COUNT(*) FROM review_rework_round WHERE task_id=?)",
+    )
+    .bind(&original.id)
+    .bind(&fixture.finding_id)
+    .bind(&fixture.task_id)
+    .bind(&fixture.task_id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(counts, (0, 0, 1, 0));
+}
+
+#[tokio::test]
 async fn legacy_mixed_triage_recovery_creates_missing_p2_once_without_fake_answer() {
     use db::HumanDecisionRepo;
 

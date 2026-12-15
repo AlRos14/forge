@@ -112,6 +112,16 @@ answer. Current scope and authority must still match. Changed findings or
 inapplicable authority require a new decision; unrelated authorized corrections
 can continue meanwhile. Required P0/P1 resolution and Gate checks remain intact.
 
+V214 allows an earlier positive Task version in the frozen decision context.
+Blocking, recovering or updating a Task can advance its version without changing
+the finding. Forge checks the finding ID and digest, repository-set revision,
+authorization, team, envelope, review policy and answering owner's or admin's
+current membership. A resolution or a later correction decision prevents reuse.
+An existing unanswered question can be superseded when all of its bound findings
+have matching current hold receipts. This applies even when the report has no
+local corrections or its HEAD has advanced. The correction writer still requires
+its own exact source. No turn, round or new Human answer is needed for retirement.
+
 Recovery of already-triaged mixed reports uses the original exact report,
 coordinator disposition and current authorization. It creates only missing
 corrections with an idempotent receipt. Human answers received after local

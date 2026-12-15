@@ -283,7 +283,7 @@
     "findings": "Open findings · {{open}} of {{total}} recorded",
     "backlog": "Task in backlog",
     "ready_to_merge": "Ready to merge",
-    "held": "Kept open by decision. Acceptance remains blocked.",
+    "held": "The decision to keep this open still applies. No reply is needed. Acceptance remains blocked.",
     "priorKeep": "Last answer · keep open",
     "projectSingle": "1 task · {{done}} completed",
     "journey": "Task journey",

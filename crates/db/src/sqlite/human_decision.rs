@@ -592,6 +592,9 @@ impl HumanDecisionRepo for SqliteDb {
                    JOIN review_range_report report
                      ON report.report_artifact_id = request.review_report_artifact_id
                     AND report.task_id = request.task_id
+                   JOIN review_range_question_reconciliation_source current_source
+                     ON current_source.request_id = request.id
+                    AND current_source.report_artifact_id = report.report_artifact_id
                    WHERE request.id = decision.source_id AND request.task_id = decision.task_id
                      AND request.kind = 'review_findings' AND request.state = 'triaged'
                      AND request.authorization_version = decision.authorization_version
@@ -617,6 +620,12 @@ impl HumanDecisionRepo for SqliteDb {
                                AND receipt.finding_id = subject.value
                                AND hold.task_id = decision.task_id AND hold.repo_id = report.repo_id
                                AND hold.finding_id = subject.value
+                               AND EXISTS (
+                                   SELECT 1 FROM json_each(decision.resume_binding_json,
+                                       '$.source_subject.human_finding_digests') fingerprint
+                                   WHERE fingerprint.key = subject.value
+                                     AND fingerprint.value = hold.finding_digest
+                               )
                          )
                      )
                )",

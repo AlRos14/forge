@@ -746,7 +746,7 @@ function projectReviewFindingsAction(
               : completedCorrection
                 ? 'Correction work is complete; held findings remain open.'
                 : 'Human-routed findings are held open.',
-          `${findingContext.heldFindings.length} open Human-routed finding${findingContext.heldFindings.length === 1 ? ' is' : 's are'} held by answered keep_open decision${findingContext.heldFindings.length === 1 ? '' : 's'} at the current authorization. No Human question is pending now. ${correctionProgress} Held findings are not resolved; open P0/P1 findings still block review coverage and dependent work.`.trim(),
+          `The decision to keep ${findingContext.heldFindings.length === 1 ? 'this finding' : 'these findings'} open still applies. No further reply is needed here. ${correctionProgress} Open P0/P1 findings still block review coverage and dependent work.`.trim(),
         ),
         blockers,
         escalatedToHuman: false,
