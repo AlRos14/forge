@@ -717,6 +717,17 @@ impl ExecutionRepo for SqliteDb {
         if admitted == 0 {
             return Err(DbError::VersionConflict);
         }
+        // A pause may commit after the lease. Fence both the turn receipt
+        // and Execution under the same writer lock as dispatch transitions.
+        let paused: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM task_dispatch WHERE task_id=? AND state='paused')",
+        )
+        .bind(&input.task_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if paused {
+            return Err(DbError::TaskDispatchPaused);
+        }
         let charge_turn: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM task_coordination c JOIN orchestrator_wake w ON w.task_id=c.task_id
                 WHERE w.id=? AND NOT EXISTS(SELECT 1 FROM task_coordination_request request WHERE request.wake_id=w.id) AND c.mode!='manual'

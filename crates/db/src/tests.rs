@@ -2270,6 +2270,46 @@ async fn pr6_wake_admission_is_deduplicated_and_lease_expiry_is_retryable() {
         now: time.to_owned(),
         leased_until: lease.to_owned(),
     };
+    let transition = |operation, state, version| crate::TransitionTaskDispatch {
+        task_id: task_id.clone(),
+        operation,
+        state,
+        expected_intent_version: version,
+        requested_by_kind: "system".to_owned(),
+        requested_by_id: None,
+        reason: None,
+        idempotency_key: format!("dispatch-{version}"),
+        request_digest: "a".repeat(64),
+        receipt_id: new_uuid_v4(),
+        created_at: now.to_owned(),
+    };
+    TaskLifecycleRepo::transition_task_dispatch(
+        &db,
+        transition(
+            crate::TaskDispatchOperation::Pause,
+            crate::TaskDispatchState::Paused,
+            1,
+        ),
+    )
+    .await
+    .expect("pause before claiming an ordinary event");
+    assert!(OrchestratorWakeRepo::claim_orchestrator_wake(
+        &db,
+        claim("paused", now, "2026-09-30T12:01:00Z"),
+    )
+    .await
+    .expect("paused claim query succeeds")
+    .is_none());
+    TaskLifecycleRepo::transition_task_dispatch(
+        &db,
+        transition(
+            crate::TaskDispatchOperation::Resume,
+            crate::TaskDispatchState::Running,
+            2,
+        ),
+    )
+    .await
+    .expect("resume releases the same pending event");
     let leased = OrchestratorWakeRepo::claim_orchestrator_wake(
         &db,
         claim("process-a", now, "2026-09-30T12:01:00Z"),

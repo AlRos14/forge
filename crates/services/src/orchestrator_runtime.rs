@@ -2642,41 +2642,43 @@ impl OrchestratorRuntime {
                         }
                         return Ok(DispatchOutcome::Retried);
                     }
-                    if evidence == ProviderStartReceiptEvidence::NoAttempt
-                        && TaskLifecycleRepo::get_task_dispatch(&*self.db, &request.task_id)
-                            .await?
-                            .is_some_and(|dispatch| dispatch.state == db::TaskDispatchState::Paused)
-                    {
-                        self.fail_start_execution_if_running(&execution, reason)
-                            .await?;
-                        let failed_attempt =
-                            OrchestratorWakeRepo::transition_orchestrator_wake_execution(
-                                &*self.db,
-                                db::TransitionOrchestratorWakeExecution {
-                                    wake_id: wake.id.clone(),
-                                    attempt_number: reserved.attempt_number,
-                                    execution_id: reserved.execution_id.clone(),
-                                    lease_owner: Some(self.lease_owner.clone()),
-                                    expected_state: Some("start_requested".to_owned()),
-                                    state: "failed".to_owned(),
-                                    last_error: Some(Some(reason.to_owned())),
-                                    updated_at: now_rfc3339(),
-                                },
-                            )
-                            .await?;
-                        if !failed_attempt {
-                            self.make_uncertain(
-                                &wake,
-                                &reserved,
-                                "paused task coordinator attempt changed before its no-Start result was recorded",
-                            )
-                            .await?;
-                            return Ok(DispatchOutcome::Retried);
-                        }
-                        self.defer_wake_after_no_attempt(&wake, "Task paused before Harness Start")
-                            .await?;
+                }
+                // A pause can win after admission even for ordinary event
+                // wakes. Preserve only a proven NoAttempt for the next resume.
+                if evidence == ProviderStartReceiptEvidence::NoAttempt
+                    && TaskLifecycleRepo::get_task_dispatch(&*self.db, &wake.task_id)
+                        .await?
+                        .is_some_and(|dispatch| dispatch.state == db::TaskDispatchState::Paused)
+                {
+                    self.fail_start_execution_if_running(&execution, reason)
+                        .await?;
+                    let failed_attempt =
+                        OrchestratorWakeRepo::transition_orchestrator_wake_execution(
+                            &*self.db,
+                            db::TransitionOrchestratorWakeExecution {
+                                wake_id: wake.id.clone(),
+                                attempt_number: reserved.attempt_number,
+                                execution_id: reserved.execution_id.clone(),
+                                lease_owner: Some(self.lease_owner.clone()),
+                                expected_state: Some("start_requested".to_owned()),
+                                state: "failed".to_owned(),
+                                last_error: Some(Some(reason.to_owned())),
+                                updated_at: now_rfc3339(),
+                            },
+                        )
+                        .await?;
+                    if !failed_attempt {
+                        self.make_uncertain(
+                            &wake,
+                            &reserved,
+                            "paused task coordinator attempt changed before its no-Start result was recorded",
+                        )
+                        .await?;
                         return Ok(DispatchOutcome::Retried);
                     }
+                    self.defer_wake_after_no_attempt(&wake, "Task paused before Harness Start")
+                        .await?;
+                    return Ok(DispatchOutcome::Retried);
                 }
                 self.fail_start_execution_if_running(&execution, reason)
                     .await?;
