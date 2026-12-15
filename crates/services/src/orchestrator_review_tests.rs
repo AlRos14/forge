@@ -997,7 +997,9 @@ async fn triage_fixture(
             assert_eq!(round, extra_rechecks as i64 + 1);
         }
         api_types::TaskReviewDisposition::Human => assert_eq!(state, "blocked"),
-        api_types::TaskReviewDisposition::Defer => {
+        api_types::TaskReviewDisposition::Defer
+        | api_types::TaskReviewDisposition::WaitForEvidence
+        | api_types::TaskReviewDisposition::WaitForDesign => {
             unreachable!("defer is rejected for WorkUnit result reviews")
         }
         api_types::TaskReviewDisposition::Recheck => {

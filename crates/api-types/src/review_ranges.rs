@@ -361,6 +361,9 @@ pub struct ReviewFindingResponse {
     pub open: bool,
     pub locations: Vec<ReviewFindingLocationResponse>,
     pub disposition: Option<TaskReviewDisposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resume_when: Option<String>,
     pub correction_work_unit_ids: Vec<String>,
     pub resolutions: Vec<ReviewFindingResolutionResponse>,
     pub created_at: String,
@@ -568,7 +571,14 @@ mod tests {
             "workspace_prepare",
             "human_rebaseline",
         ]);
-        wire_strings::<TaskReviewDisposition>(&["correct", "recheck", "human", "defer"]);
+        wire_strings::<TaskReviewDisposition>(&[
+            "correct",
+            "recheck",
+            "human",
+            "defer",
+            "wait_for_evidence",
+            "wait_for_design",
+        ]);
         wire_strings::<ProposalTargetKind>(&["review_finding", "review_base", "review_commit"]);
     }
 

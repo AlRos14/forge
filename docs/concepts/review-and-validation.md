@@ -1,5 +1,31 @@
 # Review and validation
 
+## Corrections and missing prerequisites
+
+Before assigning work, the coordinator checks if a complete implementation
+inside the approved scope could satisfy the finding. A local defect gets a
+bounded repair and verification criterion. Missing external proof waits for
+evidence. An unresolved specification waits for design, with an authorized
+replan where appropriate. Ask the owner only for an actual decision. Keep
+optional improvements in the backlog. A correction grants no external access.
+
+A wait records an observable resume condition. Other findings in the same
+report can still produce corrections. The wait costs no rework round and
+does not satisfy a checkpoint. Preserve a matching Human hold ahead of
+automation. On a subsequent independent review the original finding can be
+resolved against fresh proof. If still open, its prerequisite is retained
+under the same authorization, policy and pinned review context. Changing
+those inputs requires reassessment and never implies acceptance. To supply
+new evidence, update the Task review context and request an independent
+review through the existing controls.
+
+A comparable prior report may guide attention to the delta and all affected
+invariants, including unchanged paths. The current report remains responsible
+for the exact frozen range. A missing or divergent ancestor, different
+workspace, repository set, policy or review context, an explicit request
+or a recheck requires a full inspection. A previous report is never a pass
+for another head.
+
 This page describes the current separation between formal review, deterministic validation, and Gate evaluation. The [task operating model](task-operating-model.md) and [delivery fluency](delivery-fluency.md) pages summarize how these records fit into Task delivery.
 
 

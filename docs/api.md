@@ -1132,6 +1132,18 @@ Task limits retain their existing route and request schema. No migration changes
 installed Task limits or consumed counters. The most-used-route counter is a
 maximum across quality chains, not a global sum.
 
+Range ReviewFindings schema 3 accepts two additional per-finding dispositions.
+For `wait_for_evidence` and `wait_for_design`, `instructions` is the required
+resume condition (1–1024 UTF-8 bytes) and `rationale` explains the gap.
+They are range-only. A wait is valid at any severity. `defer` remains
+restricted to P2/P3. A wait cannot be used to poll via `request_range_review`.
+The aggregate action prioritizes Human decisions, corrections and rechecks
+before design and evidence waits, then backlog. Consult individual findings
+for mixed reports. REST and MCP finding lists expose the latest disposition
+and `resume_when` for open waits (absent or null otherwise). The existing
+`review.findings_triaged` event adds counts for both dispositions. No
+review resolution, authority, correction link or decision is implied.
+
 Saved effect recovery accepts completed exact schema-3 range ReviewFindings
 output or schema-2 range HumanDecisionResume output with no additional outputs
 and a currently applicable report/authorization. V203 admits the latter after

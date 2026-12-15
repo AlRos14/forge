@@ -6,7 +6,7 @@ import type {
   ReviewFindingResponse,
   WorkUnitResponse,
 } from '@/types/generated'
-import type { ReviewFindingsDataState } from './task-review-triage'
+import { prerequisiteLabel, type ReviewFindingsDataState } from './task-review-triage'
 import { parseReviewFindingQuestion } from './human-decision-summary'
 
 /** One finding can appear in several reports, answers and corrections. Only
@@ -94,6 +94,7 @@ export function ReviewPriorities({
                         : text('resolutionOutstanding')
           const decision = pending.get(finding.id)
           const held = !decision && heldIds.includes(finding.id)
+          const waiting = !decision && !held ? prerequisiteLabel(finding.disposition) : null
           const choice = lastAnswer.get(finding.id)?.answered_option_id
           const history =
             choice === 'correct'
@@ -107,11 +108,17 @@ export function ReviewPriorities({
               <div className="min-w-0 flex-1 basis-52">
                 <p className="break-words font-medium">{finding.title}</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {!held && history ? (
+                  {!held && !waiting && history ? (
                     <span className="font-medium text-foreground">{history} · </span>
                   ) : null}
-                  {held ? progress('held') : state}
+                  {held ? progress('held') : (waiting ?? state)}
                 </p>
+                {waiting ? (
+                  <div className="mt-1 break-words text-xs [overflow-wrap:anywhere]">
+                    {finding.resume_when && <p>{finding.resume_when}</p>}
+                    <p className="text-muted-foreground">{text('waitExplanation')}</p>
+                  </div>
+                ) : null}
               </div>
               {decision ? (
                 <a

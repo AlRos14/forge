@@ -696,18 +696,16 @@ pub(crate) async fn list_review_findings(
                     })
                 })
                 .collect::<Vec<_>>();
-        let disposition = ReviewLedgerRepo::list_review_finding_triage(&*state.db, &finding.id)
+        let latest = ReviewLedgerRepo::list_review_finding_triage(&*state.db, &finding.id)
             .await?
             .into_iter()
             .max_by(|left, right| {
                 (&left.created_at, &left.request_id).cmp(&(&right.created_at, &right.request_id))
-            })
-            .map(|triage| match triage.disposition {
-                db::ReviewFindingDisposition::Correct => "correct",
-                db::ReviewFindingDisposition::Recheck => "recheck",
-                db::ReviewFindingDisposition::Human => "human",
-                db::ReviewFindingDisposition::Defer => "defer",
             });
+        let disposition = latest.as_ref().map(|triage| triage.disposition.to_string());
+        let resume_when = latest
+            .filter(|triage| triage.disposition.is_wait() && is_open)
+            .map(|triage| triage.instructions);
         let mut correction_work_unit_ids =
             db::ReviewLedgerRepo::list_review_correction_links(&*state.db, &finding.id)
                 .await?
@@ -731,6 +729,7 @@ pub(crate) async fn list_review_findings(
             "open": is_open,
             "locations": locations,
             "disposition": disposition,
+            "resume_when": resume_when,
             "correction_work_unit_ids": correction_work_unit_ids,
             "resolutions": resolutions,
             "created_at": finding.created_at,

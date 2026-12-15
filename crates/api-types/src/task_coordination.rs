@@ -196,6 +196,14 @@ pub enum TaskReviewDisposition {
     Human,
     /// Only for non-blocking (P2/P3) findings of a commit-range review.
     Defer,
+    WaitForEvidence,
+    WaitForDesign,
+}
+
+impl TaskReviewDisposition {
+    pub fn is_wait(self) -> bool {
+        matches!(self, Self::WaitForEvidence | Self::WaitForDesign)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]

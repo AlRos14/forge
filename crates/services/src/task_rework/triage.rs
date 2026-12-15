@@ -29,8 +29,18 @@ impl TaskReworkService {
         &self,
         task_id: &str,
     ) -> Result<Vec<api_types::TaskReviewTriageResponse>> {
-        let rows=sqlx::query("SELECT * FROM task_review_triage WHERE task_id=? ORDER BY created_at DESC,review_report_artifact_id DESC LIMIT 30")
-            .bind(task_id).fetch_all(self.db.pool()).await?;
+        let rows = sqlx::query(
+            "SELECT t.*, CASE WHEN t.disposition='defer' THEN COALESCE((
+                 SELECT w.disposition FROM review_finding_wait w
+                 WHERE w.task_id=t.task_id AND w.report_artifact_id=t.review_report_artifact_id
+                 ORDER BY w.disposition, w.finding_id LIMIT 1
+             ), t.disposition) ELSE t.disposition END AS route
+             FROM task_review_triage t WHERE t.task_id=?
+             ORDER BY t.created_at DESC,t.review_report_artifact_id DESC LIMIT 30",
+        )
+        .bind(task_id)
+        .fetch_all(self.db.pool())
+        .await?;
         let mut results = Vec::with_capacity(rows.len());
         for row in rows {
             let report_id: String = row.try_get("review_report_artifact_id")?;
@@ -88,11 +98,13 @@ impl TaskReworkService {
                 retained_hold_finding_ids,
                 review_report_artifact_id: report_id,
                 execution_id,
-                disposition: match row.try_get::<String, _>("disposition")?.as_str() {
+                disposition: match row.try_get::<String, _>("route")?.as_str() {
                     "correct" => ReviewFindingsDisposition::Correct,
                     "recheck" => ReviewFindingsDisposition::Recheck,
                     "human" => ReviewFindingsDisposition::Human,
                     "defer" => ReviewFindingsDisposition::Defer,
+                    "wait_for_evidence" => ReviewFindingsDisposition::WaitForEvidence,
+                    "wait_for_design" => ReviewFindingsDisposition::WaitForDesign,
                     _ => {
                         return Err(ServiceError::invalid_operation(
                             "Invalid persisted review disposition",
@@ -397,6 +409,54 @@ impl TaskReworkService {
                 "range review findings exceed the coordinator context limit",
             ));
         }
+        // Fetch active prerequisites once for the exact report. No per-finding
+        // history walk and no inference from a title or a previous Human answer.
+        let ids = serde_json::to_string(&finding_ids)
+            .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
+        let holds = sqlx::query_scalar::<_, String>(
+            "SELECT h.finding_id FROM review_finding_hold_current h
+             JOIN review_finding f ON f.id=h.finding_id AND f.digest=h.finding_digest
+             WHERE h.task_id=? AND h.repo_id=? AND h.authorization_version=?
+               AND h.finding_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&request.task_id)
+        .bind(&report.repo_id)
+        .bind(request.authorization_version)
+        .bind(&ids)
+        .fetch_all(self.db.pool())
+        .await?
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+        let mut waits = std::collections::BTreeMap::new();
+        let routes = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT w.finding_id,w.disposition,w.instructions FROM review_finding_wait w
+             JOIN review_range_report prev ON prev.report_artifact_id=w.report_artifact_id
+             JOIN review_checkpoint a ON a.id=prev.checkpoint_id
+             JOIN review_checkpoint b ON b.id=?
+             JOIN work_unit_review_range subject ON subject.checkpoint_id=b.id AND subject.review_work_unit_id=?
+             LEFT JOIN review_work_unit_context old ON old.work_unit_id=prev.review_work_unit_id
+             LEFT JOIN review_work_unit_context new ON new.work_unit_id=subject.review_work_unit_id
+             WHERE w.task_id=? AND w.authorization_version=? AND w.report_artifact_id<>?
+               AND w.finding_id IN (SELECT value FROM json_each(?))
+               AND a.repo_id=b.repo_id AND a.policy_revision=b.policy_revision
+               AND old.revision IS new.revision
+               AND NOT EXISTS (SELECT 1 FROM review_finding_resolution f
+                               WHERE f.finding_id=w.finding_id AND f.created_at>=w.created_at)
+             ORDER BY w.created_at DESC,w.request_id DESC",
+        )
+        .bind(&report.checkpoint_id)
+        .bind(&report.review_work_unit_id)
+        .bind(&request.task_id)
+        .bind(request.authorization_version)
+        .bind(report_id)
+        .bind(&ids)
+        .fetch_all(self.db.pool())
+        .await?;
+        for (id, disposition, condition) in routes {
+            waits.entry(id).or_insert_with(|| serde_json::json!({
+                "disposition": disposition, "resume_when": condition,
+            }));
+        }
         let mut findings = Vec::with_capacity(finding_ids.len());
         for finding_id in finding_ids {
             let finding = coverage_rows
@@ -430,6 +490,8 @@ impl TaskReworkService {
                 .collect::<Vec<_>>();
             findings.push(serde_json::json!({
                 "finding_id": finding.id,
+                "keep_open": holds.contains(&finding.id),
+                "waiting": waits.get(&finding.id),
                 "ordinal": finding.ordinal,
                 "severity": finding.severity.to_string(),
                 "title": finding.title,
@@ -530,7 +592,7 @@ impl TaskReworkService {
         request_id: &str,
         input: ReviewFindingsDecision,
     ) -> Result<()> {
-        if matches!(input.disposition, ReviewFindingsDisposition::Defer) {
+        if input.disposition.is_wait() || matches!(input.disposition, ReviewFindingsDisposition::Defer) {
             return Err(defer_not_permitted());
         }
         if input.rationale.trim().is_empty()
@@ -731,7 +793,9 @@ impl TaskReworkService {
             ReviewFindingsDisposition::Correct => "correct",
             ReviewFindingsDisposition::Recheck => "recheck",
             ReviewFindingsDisposition::Human => "human",
-            ReviewFindingsDisposition::Defer => return Err(defer_not_permitted()),
+            ReviewFindingsDisposition::Defer
+            | ReviewFindingsDisposition::WaitForEvidence
+            | ReviewFindingsDisposition::WaitForDesign => return Err(defer_not_permitted()),
         };
         sqlx::query("INSERT INTO task_review_triage(review_report_artifact_id,task_id,report_digest,execution_id,authorization_version,disposition,rationale,instructions,decision_digest,review_work_unit_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&input.review_report_artifact_id).bind(&task_id).bind(&input.report_digest).bind(execution_id).bind(authorization_version).bind(disposition).bind(&input.rationale).bind(&input.instructions).bind(&decision_digest).bind(review_id.as_deref()).bind(&now).execute(&mut *tx).await?;

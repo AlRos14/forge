@@ -234,6 +234,8 @@ fn project_domain_event(event: &DomainEvent) -> Option<PublicEventEnvelope> {
                 "correct",
                 "recheck",
                 "human",
+                "wait_for_evidence",
+                "wait_for_design",
                 "defer",
             ],
         ),

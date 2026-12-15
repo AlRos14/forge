@@ -420,6 +420,23 @@ describe('review findings continuation projection', () => {
     expect(projection?.action.detail).not.toMatch(/No further reply is needed/)
   })
 
+  it.each(['wait_for_evidence', 'wait_for_design'] as const)(
+    'projects %s without creating a decision or a missing correction',
+    (disposition) => {
+      const condition = 'Confirm the contract in the approved design'
+      const projection = deriveReviewFindingsProjection({
+        overview: overview({ triages: [triage(disposition, { instructions: condition })] }),
+        request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+        reviewFindings: [reviewFinding('gap', { disposition, resume_when: condition })],
+      })
+      expect(projection?.action.kind).toBe('wait')
+      expect(projection?.action.detail).toContain(condition)
+      expect(projection?.escalatedToHuman).toBe(false)
+      expect(projection?.actionableHumanFindings).toEqual([])
+      expect(projection?.findingProgress[0]?.state).toBe('waiting')
+    },
+  )
+
   it('excludes findings from another repository even when a stale payload names a hold', () => {
     const projection = deriveReviewFindingsProjection({
       overview: overview({

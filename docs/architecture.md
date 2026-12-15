@@ -314,6 +314,15 @@ a generic wake racing with batch authorization fails closed.
 
 ## Review, validation, and Gates
 
+V215 separates missing prerequisites from actionable range triage. The
+coordinator can describe a wait. Only an independent review or an allowed
+existing resolution operation can resolve the finding (INV-018–020, INV-030).
+The V185 aggregate records no executable action (`defer`) for wait-only
+reports. V215 records the exact typed reason in `review_finding_wait`, never
+as a P0/P1 deferral in the correction authority table. The read projection
+combines both ledgers and promotes the primary wait in the aggregate API.
+Existing Task lifecycle, admission and authority checks stay in force.
+
 Formal review is an Execution admitted under a TaskRole snapshot with `formal_review`. Its ReviewReport is an Artifact with exact Execution provenance. Review judgment remains distinct from deterministic checks. A durable review line follows the source result and each correction; a typed approval requirement is satisfied only by a favorable report for the line's latest result.
 
 A ValidationRun represents a deterministic command or check and its exact workspace, commit, status, output, and Evidence. Project owners/admins publish immutable validation-check catalog versions; an authorized coordinator can request only an exact check pinned in the Task envelope, and Forge can run configured checks after integration. Optional baseline comparisons distinguish regressions from existing failures. Agent validation-related cognition remains ordinary WorkUnit work, not deterministic validation evidence.

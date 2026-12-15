@@ -5683,6 +5683,8 @@ pub enum ReviewFindingDisposition {
     Recheck,
     Human,
     Defer,
+    WaitForEvidence,
+    WaitForDesign,
 }
 
 enum_strings!(ReviewFindingDisposition {
@@ -5690,7 +5692,15 @@ enum_strings!(ReviewFindingDisposition {
     Recheck => "recheck",
     Human => "human",
     Defer => "defer",
+    WaitForEvidence => "wait_for_evidence",
+    WaitForDesign => "wait_for_design",
 });
+
+impl ReviewFindingDisposition {
+    pub fn is_wait(self) -> bool {
+        matches!(self, Self::WaitForEvidence | Self::WaitForDesign)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

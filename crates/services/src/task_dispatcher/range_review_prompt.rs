@@ -17,6 +17,7 @@ const MAX_DIFFSTAT_FILES: usize = 400;
 struct RangePromptInput<'a> {
     range: &'a ReviewRange,
     repository_path: &'a str,
+    previous_head: Option<&'a str>,
     recheck: bool,
     external_provider_contrast: bool,
     contributors: &'a [ReviewRangeContributor],
@@ -63,9 +64,54 @@ pub(super) async fn range_review_context(
         ReviewPolicyRepo::get_current_task_review_policy(db, &frozen.task_id)
             .await?
             .is_some_and(|policy| policy.policy.risk_class == ReviewRiskClass::R2);
+    // The full immutable subject still governs admission, attribution and
+    // verdicts. A comparable earlier inspection only focuses reviewer effort.
+    let mut previous_head = None;
+    if !checkpoint.reasons.iter().any(|reason| {
+        matches!(
+            reason,
+            db::ReviewCheckpointReason::Recheck | db::ReviewCheckpointReason::Requested
+        )
+    }) {
+        let prior = sqlx::query_scalar::<_, String>(
+            "SELECT r.head_commit FROM review_range_report p
+             JOIN review_range r ON r.id=p.range_id
+             JOIN review_checkpoint c ON c.id=p.checkpoint_id
+             LEFT JOIN review_work_unit_context old ON old.work_unit_id=p.review_work_unit_id
+             LEFT JOIN review_work_unit_context new ON new.work_unit_id=?
+             WHERE p.task_id=? AND p.repo_id=? AND r.base_commit=? AND r.head_commit<>?
+               AND r.repository_set_revision=? AND r.integration_workspace_id=?
+               AND c.policy_revision=? AND c.state='reviewed'
+               AND old.revision IS new.revision AND p.created_at<?
+               AND p.verdict IN ('pass','request_changes')
+             ORDER BY p.created_at DESC,p.report_artifact_id DESC LIMIT 1",
+        )
+        .bind(&frozen.review_work_unit_id)
+        .bind(&range.task_id)
+        .bind(&range.repo_id)
+        .bind(&range.base_commit)
+        .bind(&range.head_commit)
+        .bind(range.repository_set_revision)
+        .bind(&range.integration_workspace_id)
+        .bind(checkpoint.policy_revision)
+        .bind(&frozen.created_at)
+        .fetch_optional(db.pool())
+        .await?;
+        if let Some(head) = prior {
+            let path = Path::new(&workspace.worktree_path);
+            if matches!(head.len(), 40 | 64)
+                && head.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && git::is_ancestor(path, &range.base_commit, &head).await.unwrap_or(false)
+                && git::is_ancestor(path, &head, &range.head_commit).await.unwrap_or(false)
+            {
+                previous_head = Some(head);
+            }
+        }
+    }
     Ok(render(&RangePromptInput {
         range: &range,
         repository_path: &workspace.worktree_path,
+        previous_head: previous_head.as_deref(),
         recheck: checkpoint
             .reasons
             .contains(&db::ReviewCheckpointReason::Recheck),
@@ -84,7 +130,7 @@ fn render(input: &RangePromptInput<'_>) -> String {
     // Writing to a String cannot fail.
     let _ = writeln!(
         prompt,
-        "Range under review: repository `{}`, base `{}`, head `{}` (range digest `{}`).\nCheckout (detached at head): `{}`. Context repositories listed in `FORGE_WORKSPACE.md` are pinned references, not part of the range.\nRead the complete diff yourself with `git diff {}..{}` and `git log {}..{}`; it is not included here.",
+        "Range under review: repository `{}`, base `{}`, head `{}` (range digest `{}`).\nCheckout (detached at head): `{}`. Context repositories listed in `FORGE_WORKSPACE.md` are pinned references, not part of the range.\nThe full subject is available via `git diff {}..{}` and `git log {}..{}`.",
         range.repo_id,
         range.base_commit,
         range.head_commit,
@@ -96,6 +142,15 @@ fn render(input: &RangePromptInput<'_>) -> String {
         range.head_commit,
     );
 
+    if let Some(head) = input.previous_head {
+        let _ = writeln!(
+            prompt,
+            "An earlier independent report inspected through {head}. This is not a pass. Start with `git diff {head}..{}`. Review every change since then, all unresolved inputs, regressions, affected invariants, callers, tests and provider contracts, including relevant unchanged paths. Expand to the complete diff for changed authority, trust boundaries, missing evidence or uncertain reach. Do not reopen unrelated decisions without new evidence. The verdict must cover the full frozen subject.",
+            range.head_commit
+        );
+    } else {
+        prompt.push_str("Read the complete diff yourself. Establish the baseline against the approved design, risks, contracts and tests.\n");
+    }
     let (added, deleted) = input
         .diffstat
         .iter()
@@ -193,7 +248,7 @@ fn render(input: &RangePromptInput<'_>) -> String {
 
     prompt.push_str(
         "\nRequired criteria:\n\
-         1. Review every change in the range for correctness, security and the Task scope.\n\
+         1. Account for correctness, security and the Task scope over the entire range. Tie findings to a concrete defect, requirement or invariant, with evidence. Separate missing provider proof from implementation errors. Keep unchanged gaps as still_open under the original ID. Optional enhancements belong in the P3 backlog. Do not prescribe new infrastructure or expand scope to satisfy an unavailable prerequisite.\n\
          2. Read the repository's `AGENTS.md` and `CLAUDE.md` at the head commit, and check every MUST (and MUST NOT) rule that applies to the changed paths. Each violation is a finding naming the rule in `invariant`.\n",
     );
     if input.external_provider_contrast {
@@ -286,6 +341,7 @@ mod tests {
         let mut input = RangePromptInput {
             range: &range,
             repository_path: "/checkout",
+            previous_head: None,
             recheck: false,
             external_provider_contrast: true,
             contributors: &contributors,
@@ -307,6 +363,14 @@ mod tests {
         ] {
             assert!(prompt.contains(expected), "{expected}");
         }
+        assert!(prompt.contains("Read the complete diff yourself"));
+        input.previous_head = Some("previous");
+        let delta = render(&input);
+        assert!(delta.contains("git diff previous..headsha"));
+        assert!(delta.contains("including relevant unchanged paths"));
+        assert!(delta.contains("recorded real provider responses"));
+        assert!(!delta.contains("Read the complete diff yourself"));
+        input.previous_head = None;
         input.external_provider_contrast = false;
         input.recheck = true;
         let prompt = render(&input);
@@ -320,6 +384,7 @@ mod tests {
         let prompt = render(&RangePromptInput {
             range: &range,
             repository_path: "/checkout",
+            previous_head: None,
             recheck: false,
             external_provider_contrast: false,
             contributors: &[],
@@ -354,6 +419,7 @@ mod tests {
         let prompt = render(&RangePromptInput {
             range: &range,
             repository_path: "/checkout",
+            previous_head: None,
             recheck: false,
             external_provider_contrast: false,
             contributors: &[],

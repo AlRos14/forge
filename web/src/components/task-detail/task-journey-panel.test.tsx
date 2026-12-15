@@ -635,6 +635,26 @@ it('separates the latest decision from a previous approval and a current hold', 
   expect(screen.queryByText(/Correction previously approved|Acceptance remains blocked/)).toBeNull()
 })
 
+it('shows an evidence wait once with its condition, without an unnecessary decision', () => {
+  const wait = {
+    id: 'proof',
+    title: 'Recorded response missing',
+    severity: 'P1',
+    open: true,
+    repo_id: 'repo',
+    disposition: 'wait_for_evidence',
+    resume_when: 'Review the approved recording for this exact revision.',
+  }
+  data.findings = [wait, wait]
+  const onOpenFinding = vi.fn()
+  renderPanel({ onOpenFinding })
+  expect(screen.getAllByText('Waiting for evidence')).toHaveLength(1)
+  expect(screen.getByText(wait.resume_when)).toBeTruthy()
+  expect(screen.queryByText(/Blocked · needs intervention/)).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'View evidence' }))
+  expect(onOpenFinding).toHaveBeenCalledWith('proof')
+})
+
 it('explains an applicable hold without asking again or hiding the open P1', () => {
   const id = '22222222-2222-4222-8222-222222222222'
   const report = '11111111-1111-4111-8111-111111111111'

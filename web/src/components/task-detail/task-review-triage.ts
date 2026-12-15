@@ -19,7 +19,13 @@ export type ReviewFindingsAction = {
 
 export type ReviewFindingsDataState = 'loading' | 'error' | 'loaded'
 
-export type ReviewFindingProgressState = 'held' | 'actionable' | 'correction' | 'open'
+export type ReviewFindingProgressState = 'held' | 'actionable' | 'correction' | 'open' | 'waiting'
+
+export function prerequisiteLabel(route: ReviewFindingResponse['disposition']) {
+  if (route === 'wait_for_evidence') return i18n.t('operability.waitEvidence')
+  if (route === 'wait_for_design') return i18n.t('operability.waitDesign')
+  return null
+}
 
 export type ReviewFindingProgress = {
   finding: ReviewFindingResponse
@@ -267,6 +273,16 @@ function projectReviewFindingContext({
                 : 'Open · correction WorkUnit is recorded',
           blocking,
           correctionWorkUnitIds: units.map((unit) => unit.id),
+        }
+      }
+      const prerequisite = prerequisiteLabel(finding.disposition)
+      if (prerequisite) {
+        return {
+          finding,
+          state: 'waiting',
+          statusLabel: [prerequisite, finding.resume_when].filter(Boolean).join(' · '),
+          blocking,
+          correctionWorkUnitIds: [],
         }
       }
       if (finding.disposition === 'human') {
@@ -570,6 +586,23 @@ function projectReviewFindingsAction(
         'The request and triage must refer to the same ReviewReport and coordinator Execution. Refresh the Task records before admitting follow-up work.',
       ),
       blockers: ['No matching immutable review triage receipt is visible.'],
+      escalatedToHuman: false,
+    }
+  }
+
+  const prerequisite = prerequisiteLabel(triage.disposition)
+  if (prerequisite) {
+    return {
+      action: action(
+        'wait',
+        'wait',
+        i18n.t('operability.prerequisiteOwner'),
+        prerequisite,
+        [triage.rationale, triage.instructions, i18n.t('operability.waitExplanation')]
+          .filter((text, index, all) => text && all.indexOf(text) === index)
+          .join(' '),
+      ),
+      blockers: [],
       escalatedToHuman: false,
     }
   }

@@ -48,16 +48,54 @@ fn db_disposition(disposition: api_types::TaskReviewDisposition) -> ReviewFindin
         api_types::TaskReviewDisposition::Recheck => ReviewFindingDisposition::Recheck,
         api_types::TaskReviewDisposition::Human => ReviewFindingDisposition::Human,
         api_types::TaskReviewDisposition::Defer => ReviewFindingDisposition::Defer,
+        api_types::TaskReviewDisposition::WaitForEvidence => ReviewFindingDisposition::WaitForEvidence,
+        api_types::TaskReviewDisposition::WaitForDesign => ReviewFindingDisposition::WaitForDesign,
     }
 }
 
 fn disposition_rank(disposition: api_types::TaskReviewDisposition) -> u8 {
     match disposition {
         api_types::TaskReviewDisposition::Defer => 0,
-        api_types::TaskReviewDisposition::Recheck => 1,
-        api_types::TaskReviewDisposition::Correct => 2,
-        api_types::TaskReviewDisposition::Human => 3,
+        api_types::TaskReviewDisposition::WaitForEvidence => 1,
+        api_types::TaskReviewDisposition::WaitForDesign => 2,
+        api_types::TaskReviewDisposition::Recheck => 3,
+        api_types::TaskReviewDisposition::Correct => 4,
+        api_types::TaskReviewDisposition::Human => 5,
     }
+}
+
+/// A later report may repeat the exact unresolved input. Never turn a
+/// current hold or missing prerequisite into speculative work. New defects
+/// use their own IDs. The writer validates the exact hold again at commit.
+fn retain_range_prerequisite(
+    decision: &mut RangeFindingDecisionV3,
+    finding: &Value,
+) -> Result<()> {
+    use api_types::TaskReviewDisposition as Route;
+    if finding["keep_open"] == true {
+        decision.disposition = Route::Human;
+        decision.rationale = "The existing Human decision to keep this finding open still applies.".to_owned();
+        decision.instructions.clear();
+    } else if let Some(wait) = finding.get("waiting").filter(|w| !w.is_null()) {
+        decision.disposition = match wait["disposition"].as_str() {
+            Some("wait_for_evidence") => Route::WaitForEvidence,
+            Some("wait_for_design") => Route::WaitForDesign,
+            _ => return Err(invalid_plan("unknown range prerequisite")),
+        };
+        decision.instructions = wait["resume_when"]
+            .as_str()
+            .ok_or_else(|| invalid_plan("missing range resume condition"))?
+            .to_owned();
+        decision.rationale = decision.instructions.clone();
+    }
+    if decision.disposition.is_wait()
+        && (decision.instructions.trim().is_empty() || decision.instructions.len() > 1024)
+    {
+        return Err(invalid_plan(
+            "a range wait requires a concrete resume condition of 1 to 1024 bytes",
+        ));
+    }
+    Ok(())
 }
 
 impl TaskCoordinationService {
@@ -419,7 +457,7 @@ impl TaskCoordinationService {
                 "the range ReviewFindings output exceeds 64 KiB",
             ));
         }
-        let response: RangeReviewDecisionV3 = serde_json::from_str(output).map_err(|_| {
+        let mut response: RangeReviewDecisionV3 = serde_json::from_str(output).map_err(|_| {
             invalid_plan("range ReviewFindings requires its schema 3 typed JSON envelope")
         })?;
         if response.schema_version != 3
@@ -486,7 +524,11 @@ impl TaskCoordinationService {
             expected.insert(id.to_owned(), (severity.to_owned(), ordinal));
         }
         let mut decisions = BTreeMap::<String, RangeFindingDecisionV3>::new();
-        for decision in response.range_review.findings.iter().cloned() {
+        for decision in &mut response.range_review.findings {
+            let finding = required.iter().find(|value| {
+                value["finding_id"].as_str() == Some(decision.finding_id.as_str())
+            }).ok_or_else(|| invalid_plan("range triage names a finding outside its exact context"))?;
+            retain_range_prerequisite(decision, finding)?;
             let Some((severity, _)) = expected.get(&decision.finding_id) else {
                 return Err(invalid_plan(
                     "range triage names a finding outside its exact context",
@@ -550,6 +592,15 @@ impl TaskCoordinationService {
                     .map(|decision| (*ordinal, decision.clone()))
             })
             .collect::<Vec<_>>();
+        let waiting = ordered.iter().any(|(_, decision)| decision.disposition.is_wait());
+        let held = required.iter().any(|finding| finding["keep_open"] == true);
+        if (waiting || held)
+            && outputs.iter().any(|output| matches!(output, CoordinatorOutput::RequestRangeReview(_)))
+        {
+            return Err(output_not_permitted(
+                "a prerequisite wait cannot request another range review",
+            ));
+        }
         let all_human_finding_ids = ordered
             .iter()
             .filter(|(_, decision)| decision.disposition == api_types::TaskReviewDisposition::Human)
@@ -599,6 +650,14 @@ impl TaskCoordinationService {
             held_findings = rework
                 .held_human_findings(request, &report, &human_findings)
                 .await?;
+        }
+        if required.iter().any(|finding| {
+            finding["keep_open"] == true
+                && finding["finding_id"].as_str().is_some_and(|id| {
+                    decisions.contains_key(id) && !held_findings.contains_key(id)
+                })
+        }) {
+            return Err(invalid_plan("the current keep-open decision changed during triage"));
         }
         let held_human_ids = held_findings.keys().cloned().collect::<BTreeSet<_>>();
         let human_finding_ids = all_human_finding_ids
@@ -679,6 +738,8 @@ impl TaskCoordinationService {
                 "recheck": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Recheck).count(),
                 "human": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Human).count(),
                 "held_human": held_human_ids.len(),
+                "wait_for_evidence": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::WaitForEvidence).count(),
+                "wait_for_design": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::WaitForDesign).count(),
                 "defer": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Defer).count(),
             }),
             &now,
@@ -704,7 +765,9 @@ impl TaskCoordinationService {
                 authorization_version: request.authorization_version,
                 disposition: db_disposition(aggregate_disposition),
                 rationale: aggregate_rationale,
-                instructions: String::new(),
+                instructions: ordered.iter().find(|(_, d)| {
+                    d.disposition == aggregate_disposition && d.disposition.is_wait()
+                }).map(|(_, d)| d.instructions.clone()).unwrap_or_default(),
                 decision_digest,
                 review_work_unit_id: Some(report.review_work_unit_id.clone()),
                 created_at: now.clone(),
@@ -1559,7 +1622,7 @@ impl TaskCoordinationService {
                 .collect::<Vec<_>>()
                 .join("\n\n");
             let scope = format!(
-                "Correct the attributed commit-range findings {finding_titles} in repository {}. Work from the current integrated HEAD; do not reopen or modify the original WorkUnit.",
+                "Correct the attributed commit-range findings {finding_titles} in repository {}. Work from the current integrated HEAD. Keep the approved design, repair only these defects and verify each one. Do not reopen the original WorkUnit, broaden permissions or build replacement infrastructure for unavailable evidence.",
                 group.repo_id
             );
             let work_unit = CreateWorkUnit {
@@ -1695,4 +1758,34 @@ fn fallback_role(roles: &[db::TaskRole]) -> Result<(String, Option<db::ActorRef>
         });
     }
     Ok((role.role.clone(), None))
+}
+
+#[cfg(test)]
+mod prerequisite_tests {
+    use super::*;
+    use api_types::TaskReviewDisposition as Route;
+
+    #[test]
+    fn unchanged_prerequisites_override_speculative_actions_and_require_a_condition() {
+        let mut decision = RangeFindingDecisionV3 {
+            finding_id: "finding".to_owned(),
+            disposition: Route::Correct,
+            rationale: "repair".to_owned(),
+            instructions: "build a substitute".to_owned(),
+        };
+        let prior = json!({"waiting": {
+            "disposition": "wait_for_evidence", "resume_when": "A signed recording is attached."
+        }});
+        retain_range_prerequisite(&mut decision, &prior).unwrap();
+        assert_eq!(decision.disposition, Route::WaitForEvidence);
+        assert_eq!(decision.instructions, "A signed recording is attached.");
+        for bad in [" ".to_owned(), "x".repeat(1025)] {
+            decision.instructions = bad;
+            assert!(retain_range_prerequisite(&mut decision, &json!({})).is_err());
+        }
+        decision.disposition = Route::Recheck;
+        retain_range_prerequisite(&mut decision, &json!({"keep_open":true})).unwrap();
+        assert_eq!(decision.disposition, Route::Human);
+        assert!(decision.instructions.is_empty());
+    }
 }

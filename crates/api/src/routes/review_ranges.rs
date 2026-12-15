@@ -336,6 +336,8 @@ fn api_disposition(value: ReviewFindingDisposition) -> api_types::TaskReviewDisp
         ReviewFindingDisposition::Recheck => api_types::TaskReviewDisposition::Recheck,
         ReviewFindingDisposition::Human => api_types::TaskReviewDisposition::Human,
         ReviewFindingDisposition::Defer => api_types::TaskReviewDisposition::Defer,
+        ReviewFindingDisposition::WaitForEvidence => api_types::TaskReviewDisposition::WaitForEvidence,
+        ReviewFindingDisposition::WaitForDesign => api_types::TaskReviewDisposition::WaitForDesign,
     }
 }
 
@@ -389,13 +391,16 @@ async fn finding_response(
                 created_at: resolution.created_at,
             })
             .collect();
-    let disposition = db::ReviewLedgerRepo::list_review_finding_triage(&*state.db, &finding.id)
+    let latest = db::ReviewLedgerRepo::list_review_finding_triage(&*state.db, &finding.id)
         .await?
         .into_iter()
         .max_by(|left, right| {
             (&left.created_at, &left.request_id).cmp(&(&right.created_at, &right.request_id))
-        })
-        .map(|triage| api_disposition(triage.disposition));
+        });
+    let disposition = latest.as_ref().map(|triage| api_disposition(triage.disposition));
+    let resume_when = latest
+        .filter(|triage| triage.disposition.is_wait() && open_ids.contains(&finding.id))
+        .map(|triage| triage.instructions);
     let mut correction_work_unit_ids =
         db::ReviewLedgerRepo::list_review_correction_links(&*state.db, &finding.id)
             .await?
@@ -419,6 +424,7 @@ async fn finding_response(
         open: open_ids.contains(&finding.id),
         locations,
         disposition,
+        resume_when,
         correction_work_unit_ids,
         resolutions,
         created_at: finding.created_at,

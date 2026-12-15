@@ -2774,7 +2774,7 @@ impl ReviewLedgerRepo for SqliteDb {
         finding_id: &str,
     ) -> Result<Vec<ReviewFindingTriage>> {
         sqlx::query(
-            "SELECT * FROM review_finding_triage WHERE finding_id = ?
+            "SELECT * FROM review_finding_routes WHERE finding_id = ?
              ORDER BY created_at, request_id",
         )
         .bind(finding_id)
@@ -3116,7 +3116,13 @@ impl ReviewLedgerRepo for SqliteDb {
         .bind(&aggregate.report_digest)
         .bind(&aggregate.execution_id)
         .bind(aggregate.authorization_version)
-        .bind(aggregate.disposition.to_string())
+        // V185 records the aggregate action. A wait-only report schedules
+        // nothing. Its typed reason is projected from the V215 receipts.
+        .bind(if aggregate.disposition.is_wait() {
+            ReviewFindingDisposition::Defer.to_string()
+        } else {
+            aggregate.disposition.to_string()
+        })
         .bind(&aggregate.rationale)
         .bind(&aggregate.instructions)
         .bind(&aggregate.decision_digest)
@@ -3126,12 +3132,18 @@ impl ReviewLedgerRepo for SqliteDb {
         .await
         .map_err(write_error)?;
         for finding in &input.findings {
-            sqlx::query(
+            let insert = if finding.disposition.is_wait() {
+                "INSERT INTO review_finding_wait (
+                     finding_id, request_id, task_id, report_artifact_id, execution_id,
+                     authorization_version, disposition, rationale, instructions, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            } else {
                 "INSERT INTO review_finding_triage (
                      finding_id, request_id, task_id, report_artifact_id, execution_id,
                      authorization_version, disposition, rationale, instructions, created_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            };
+            sqlx::query(insert)
             .bind(&finding.finding_id)
             .bind(&finding.request_id)
             .bind(&finding.task_id)

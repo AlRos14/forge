@@ -6,6 +6,9 @@ import type {
   TaskReviewTriageResponse,
 } from '@/types/generated'
 
+import { prerequisiteLabel } from './task-review-triage'
+import { useOperabilityText } from '@/lib/operability-copy'
+
 function lineLabel(location: ReviewFindingLocationResponse): string {
   if (location.line_start === null && location.line_end === null) return 'line not recorded'
   if (
@@ -189,6 +192,8 @@ export function ReviewFindingDetails({
   finding: ReviewFindingResponse
   decisionReportId?: string | null
 }) {
+  const text = useOperabilityText()
+  const wait = finding.open && prerequisiteLabel(finding.disposition)
   const visibleLocations = finding.locations.slice(0, 3)
   const additionalLocations = finding.locations.slice(3)
   const sourceReportDiffers = Boolean(
@@ -215,10 +220,17 @@ export function ReviewFindingDetails({
             <Badge variant="outline">
               {finding.open ? 'Open on current revision' : 'No longer open'}
             </Badge>
-            {finding.disposition ? (
+            {finding.disposition && !wait ? (
               <span>Recorded triage: {finding.disposition.replaceAll('_', ' ')}</span>
             ) : null}
           </div>
+          {wait ? (
+            <div className="break-words text-sm [overflow-wrap:anywhere]">
+              <p className="font-medium">{wait}</p>
+              <p>{finding.resume_when}</p>
+              <p className="text-xs text-muted-foreground">{text('waitExplanation')}</p>
+            </div>
+          ) : null}
         </div>
       </div>
 

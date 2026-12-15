@@ -8,6 +8,12 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Range triage adds `wait_for_evidence` and `wait_for_design`. Clients matching
+  every disposition must handle both values. These prerequisites retain open
+  findings without scheduling work or asking the owner to approve a correction.
+  Comparable earlier reports can focus the independent review on changes and
+  affected invariants. The exact subject and acceptance rules are unchanged.
+
 - Forge remembers a decision to keep a review finding open across Task
   recovery. V214 retires covered duplicate questions without answering on
   behalf of the owner. Open P0/P1 findings still block acceptance.

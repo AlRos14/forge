@@ -395,6 +395,8 @@ impl ProjectRepo for SqliteDb {
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_rework_round WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_finding_wait WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_finding_triage WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_finding_resolution WHERE task_id IN

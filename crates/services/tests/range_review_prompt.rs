@@ -1270,6 +1270,8 @@ async fn range_review_prompt_uses_persisted_subject_and_schema3_reaches_correcti
     assert!(prompt.contains("\"range_review\""), "{prompt}");
     assert!(prompt.contains("\"kind\":\"commit_range\""), "{prompt}");
     assert!(prompt.contains("base-sha"), "{prompt}");
+    assert!(prompt.contains("wait_for_evidence"), "{prompt}");
+    assert!(prompt.contains("wait_for_design"), "{prompt}");
     assert!(prompt.contains(&fixture.head_commit), "{prompt}");
     assert!(!prompt.contains("\"schema_version\":2"), "{prompt}");
     let mut malformed = context.clone();
@@ -3265,4 +3267,106 @@ async fn human_correct_budget_extension_rejects_other_policy_changes_and_unrelat
             "failed answered continuation stays visible: {change}"
         );
     }
+}
+
+#[tokio::test]
+async fn evidence_wait_preserves_p1_without_spending_rework_or_asking_for_correction() {
+    use db::ReviewLedgerRepo;
+
+    let fixture = fixture().await;
+    let service =
+        TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+    let original = request(&fixture).await;
+    let condition = "A recorded response is available for independent verification.";
+    finish_range_triage(
+        &fixture,
+        &service,
+        &original,
+        json!([{
+            "finding_id": fixture.finding_id,
+            "disposition": "wait_for_evidence",
+            "rationale": "The missing recording requires a separately approved operation.",
+            "instructions": condition
+        }]),
+    )
+    .await;
+    let receipts = ReviewLedgerRepo::list_review_finding_triage(&*fixture.db, &fixture.finding_id)
+        .await
+        .unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].disposition, db::ReviewFindingDisposition::WaitForEvidence);
+    assert_eq!(receipts[0].instructions, condition);
+    let summary = services::TaskReworkService::new(
+        Arc::clone(&fixture.db),
+        Arc::new(EventBus::new(64)),
+    )
+    .list_review_triage(&fixture.task_id)
+    .await
+    .unwrap();
+    assert_eq!(summary[0].disposition, api_types::TaskReviewDisposition::WaitForEvidence);
+    assert_eq!(summary[0].instructions, condition);
+    let actions: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM review_correction_link WHERE finding_id=?1)
+              + (SELECT COUNT(*) FROM review_finding_resolution WHERE finding_id=?1)
+              + (SELECT COUNT(*) FROM review_finding_triage WHERE finding_id=?1)
+              + (SELECT COUNT(*) FROM review_rework_round WHERE report_artifact_id=?2)
+              + (SELECT COUNT(*) FROM human_decision_request WHERE source_id=?3)",
+    )
+    .bind(&fixture.finding_id)
+    .bind(&fixture.report_id)
+    .bind(&original.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(actions, 0);
+    assert!(sqlx::query("UPDATE review_finding_wait SET instructions='changed' WHERE finding_id=?")
+        .bind(&fixture.finding_id)
+        .execute(fixture.db.pool())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn design_wait_is_excluded_from_the_sibling_correction() {
+    let fixture = mixed_fixture().await;
+    let service =
+        TaskCoordinationService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)));
+    let original = request(&fixture).await;
+    let p2 = mixed_p2_finding(&fixture).await;
+    finish_range_triage(
+        &fixture,
+        &service,
+        &original,
+        json!([
+            {
+                "finding_id": fixture.finding_id,
+                "disposition": "wait_for_design",
+                "rationale": "A contract is missing.",
+                "instructions": "The approved contract defines the expected result."
+            },
+            {
+                "finding_id": p2,
+                "disposition": "correct",
+                "rationale": "An independent local defect",
+                "instructions": "Fix the P2 nit on the attributed line"
+            }
+        ]),
+    )
+    .await;
+    let linked: Vec<String> = sqlx::query_scalar(
+        "SELECT finding_id FROM review_correction_link WHERE report_artifact_id=?",
+    )
+    .bind(&fixture.report_id)
+    .fetch_all(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(linked, vec![p2]);
+    let waits: Vec<String> = sqlx::query_scalar(
+        "SELECT finding_id FROM review_finding_wait WHERE request_id=? AND disposition='wait_for_design'",
+    )
+    .bind(&original.id)
+    .fetch_all(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(waits, vec![fixture.finding_id.clone()]);
 }
