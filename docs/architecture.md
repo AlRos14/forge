@@ -61,6 +61,17 @@ context repositories are never writable.
 
 ## Authority and lifecycle
 
+V216 admits the exact policy-v4 retry receipt for the transition from
+`ready_to_merge` to `active`, retaining the original event, epoch, digest
+and sequence checks. V217 selects redundant automatic range corrections
+before workspace preparation. Git ancestry is checked outside the transaction.
+The dispatcher revalidates the linked evidence, integrated head, dependency
+edges, versions and live authorization under a SQLite write lock. It commits
+the cancellation and any generated serial edge removal together with their
+system events. These events need no additional coordinator turn. This preserves
+INV-016, INV-018, INV-020, INV-030, INV-033 and INV-038.
+
+
 Local integration continuation preserves INV-016/INV-017 (exact WorkUnit
 scope and serialized workspaces), INV-018 (independent review), INV-030
 (deterministic admission), and INV-038 (current mutation authority). A running

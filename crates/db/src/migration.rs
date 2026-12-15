@@ -116,6 +116,8 @@ use std::{
 // redundant range Human decision supersession. V197 widens only the range
 // rework-round and correction-batch storage bound to the existing 1..1000
 // per-Task budget range while preserving every row and current guard.
+// V216 admits the exact policy-v4 rework receipt after merge readiness.
+// V217 identifies untouched, independently fixed range corrections.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

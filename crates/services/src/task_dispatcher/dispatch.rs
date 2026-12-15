@@ -56,6 +56,7 @@ impl TaskDispatcher {
         ) {
             return Ok(DispatchOutcome::default());
         }
+        Box::pin(self.retire_fixed_corrections(task_id)).await?;
         let running: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM execution WHERE task_id = ? AND status = 'running'",
         )

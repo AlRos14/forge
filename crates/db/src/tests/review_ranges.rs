@@ -114,7 +114,7 @@ fn policy_document() -> ReviewPolicyDocument {
             changed_files: 25,
         },
         coordinator_may_request: true,
-        max_checkpoints_per_repo: 12,
+        max_checkpoints_per_repo: 64,
     }
 }
 

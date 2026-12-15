@@ -3920,3 +3920,76 @@ async fn report_repair_result_capture_survives_retry_exhaustion_but_not_revoked_
         "capture retains the exact lease fence even after recording a result"
     );
 }
+
+#[tokio::test]
+async fn retirement_skips_an_unstarted_fix_without_passing_the_new_range() {
+    let f = fixture().await;
+    let (report, digest, _) = publish_range_review(
+        &f,
+        &f.base_commit,
+        &f.boundary_head,
+        &f.boundary_integration_id,
+        ReviewVerdict::RequestChanges,
+        Some(("R1", ReviewFindingSeverity::P2)),
+        &[],
+    )
+    .await;
+    let finding: String = sqlx::query_scalar(
+        "SELECT id FROM review_finding WHERE report_artifact_id=?",
+    )
+    .bind(&report)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    let unit = complete_range_triage(&f, &report, &digest, &finding).await;
+    let eligible = || async {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM review_correction_retirement WHERE work_unit_id=?)",
+        )
+        .bind(&unit)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap()
+    };
+    assert!(!eligible().await);
+    let (head, integration) = normal_integration_after_correction(&f, &f.boundary_head).await;
+    let scheduler = ReviewScheduler::new(Arc::clone(&f.db), f.workspace_root.path().to_path_buf());
+    let checkpoint = scheduler
+        .request(
+            services::review_range::ReviewRequestSource::Human { user_id: f.owner_id.clone() },
+            &f.task_id, &f.repo_id, "Other work addressed the same finding".into(), "retirement-review",
+        )
+        .await
+        .unwrap();
+    assert_eq!(frozen_input_finding_ids(&f, &checkpoint.id).await, vec![finding.clone()]);
+    let (new_report, _, _) = publish_range_review(
+        &f,
+        checkpoint.base_commit.as_deref().unwrap(),
+        &head,
+        &integration,
+        ReviewVerdict::RequestChanges,
+        Some(("R2", ReviewFindingSeverity::P1)),
+        &[(finding.clone(), ReviewResolutionOutcome::Fixed)],
+    )
+    .await;
+    assert!(eligible().await);
+    let service = Arc::new(task_service(&f));
+    run_dispatch(&f, Arc::clone(&service)).await.unwrap();
+    run_dispatch(&f, service).await.unwrap();
+    assert!(!eligible().await);
+    let result: (String, i64, i64) = sqlx::query_as(
+        "SELECT u.status, (SELECT count(*) FROM execution WHERE work_unit_id=u.id),
+         (SELECT count(*) FROM domain_event e WHERE e.entity_id=u.id
+            AND e.event_type='work_unit.cancelled' AND e.actor_type='system'
+            AND json_extract(e.payload_json,'$.reason')='review_findings_already_fixed'
+            AND json_extract(e.payload_json,'$.head_commit')=?
+            AND EXISTS (SELECT 1 FROM json_each(e.payload_json,'$.finding_reports')
+                        WHERE key=? AND value=?))
+         FROM work_unit u WHERE u.id=?",
+    )
+    .bind(&head).bind(&finding).bind(&new_report).bind(&unit)
+    .fetch_one(f.db.pool()).await.unwrap();
+    assert_eq!(result, ("cancelled".to_owned(), 0, 1));
+    assert_eq!(coverage_status_at(&f, &head).await, ReviewCoverageStatus::FindingsOpen);
+    assert!(barrier_blocks_dependent(&f).await);
+}

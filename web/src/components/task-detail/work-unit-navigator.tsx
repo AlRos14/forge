@@ -44,7 +44,8 @@ export function workUnitLevels(ids: string[], dependencies: WorkUnitDependencyRe
 }
 
 export function workUnitState(unit: WorkUnitResponse, dispatch?: WorkUnitDispatchResponse) {
-  if (unit.status === 'cancelled') return 'Cancelled'
+  if (unit.status === 'cancelled')
+    return unit.retired_by_review ? 'Already fixed · no run needed' : 'Cancelled'
   if (unit.readiness.active_execution_ids.length) return 'Running'
   if (unit.readiness.awaiting_acceptance) return 'Result awaiting acceptance'
   if (unit.readiness.awaiting_integration) return 'Integration pending'

@@ -84,6 +84,15 @@ jobs:
             forge-linux-x86_64.tar.gz
             forge-linux-x86_64.tar.gz.sha256
           retention-days: 7
+      - name: Resolved correction queue, autonomy and retry receipts
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p services --test review_range_correction_cycle retirement_
+          cargo test --locked -p services --lib exact_validation_gate_moves_to_merge_ready
+          cargo test --locked -p db --lib review_range_new_repository_task
+          cargo test --locked -p db --lib review_range_explicit_project_default
+          cargo test --locked -p api --test task_autonomy --test ui_operability --test task_rework
       - name: Retained decisions and range question recovery
         env:
           FORGE_SKIP_WEB_BUILD: '1'

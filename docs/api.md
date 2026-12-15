@@ -708,6 +708,14 @@ The REST and MCP error codes include credential.invalid, credential.purpose_inva
 
 ## WorkUnits and generic collaboration
 
+List and individual WorkUnit responses include `retired_by_review: true`
+only for a system cancellation at the returned version with reason
+`review_findings_already_fixed`. It is otherwise omitted. The status stays
+`cancelled`. The cancellation event identifies the integrated commit,
+repository, authorization version and the resolving report for each finding.
+A cancellation alone grants no review, integration or Gate credit.
+
+
 | Method and path | Contract |
 | --- | --- |
 | `GET /tasks/{task_id}/work-units`, `POST /tasks/{task_id}/work-units` | List or create Task-scoped WorkUnits. The list includes ordered `dependencies` and newest-first `completed_execution_ids` for the current revision (the producing revision immediately before completion for completed work). The list also includes `progress_kind` for grouping by durable records. In priority order, review subjects or ranges are `review`, integration recovery units are `recovery`, correction links or rework receipts are `correction`, remaining materialization members are `planned` and unclassified work is `other`. This field is omitted on single-item responses. These read projections grant no execution or integration authority. Creation accepts `repository_ids` as a subset of the Task's primary/affected repositories; omission or an empty list means all writable Task repositories. Context repositories cannot be selected. It also accepts optional `execution_instructions` passed to the assigned harness instead of the generic Task/WorkUnit prompt, exact `artifact_inputs` IDs to pin on every Execution, and `review_approval: { gate_id, review_line_id }` to require a current satisfied review Gate before admission. |

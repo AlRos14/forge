@@ -186,6 +186,9 @@ pub struct WorkUnitResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub progress_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub retired_by_review: Option<bool>,
     pub review_subject: Option<crate::ReviewSubjectResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

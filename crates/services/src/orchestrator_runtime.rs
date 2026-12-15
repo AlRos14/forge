@@ -895,6 +895,16 @@ impl OrchestratorRuntime {
         if event.scope_type != "task" || !wake_depth_allowed(event.causation_depth) {
             return Ok(None);
         }
+        // A proven queue retirement already applied its full effect. Replaying
+        // it as a new decision would consume one turn per obsolete correction.
+        if event.actor_type == "system"
+            && event.entity_type == "work_unit"
+            && matches!(event.event_type.as_str(), "work_unit.cancelled" | "work_unit.dependency_removed")
+            && parse_payload(event).get("reason").and_then(Value::as_str)
+                == Some(crate::task_dispatcher::RETIREMENT)
+        {
+            return Ok(None);
+        }
         if crate::task_failure_retry::TaskFailureRetryService::source_event_has_retry_receipt(
             &self.db, &event.id,
         )

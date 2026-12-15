@@ -107,6 +107,7 @@ fn work_unit_response(
         ),
         completed_execution_ids: None,
         progress_kind: None,
+        retired_by_review: None,
         readiness: readiness_to_api(readiness),
         review_subject,
         review_range,
@@ -132,6 +133,26 @@ pub(crate) async fn response_for(
         .await
         .map_err(ApiError::from)?;
     response_with_readiness(state, unit, readiness).await
+}
+
+// Only a committed dispatcher retirement can explain a cancellation. A
+// later review of a manually cancelled unit does not change its history.
+async fn retired_corrections(
+    state: &AppState,
+    task_id: &str,
+) -> ApiResult<std::collections::HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT u.id FROM work_unit u JOIN domain_event e
+         ON e.entity_type='work_unit' AND e.entity_id=u.id
+         WHERE u.task_id=? AND u.status='cancelled' AND e.scope_id=u.task_id
+           AND e.event_type='work_unit.cancelled' AND e.actor_type='system'
+           AND json_extract(e.payload_json,'$.version')=u.version
+           AND json_extract(e.payload_json,'$.reason')='review_findings_already_fixed'",
+    )
+    .bind(task_id)
+    .fetch_all(state.db.pool())
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
 async fn response_with_readiness(
@@ -169,14 +190,20 @@ async fn response_with_readiness(
     let repository_ids = db::WorkUnitRepo::list_repository_ids(&*state.db, &unit.id).await?;
     let integrations =
         WorkUnitRepositoryIntegrationRepo::list_by_work_unit(&*state.db, &unit.id).await?;
-    Ok(work_unit_response(
+    let mut response = work_unit_response(
         unit,
         readiness,
         review_subject,
         review_range,
         repository_ids,
         integrations,
-    ))
+    );
+    if response.status == ApiWorkUnitStatus::Cancelled
+        && retired_corrections(state, &response.task_id).await?.contains(&response.id)
+    {
+        response.retired_by_review = Some(true);
+    }
+    Ok(response)
 }
 
 pub async fn create_work_unit(
@@ -304,6 +331,7 @@ pub async fn list_work_units(
     {
         completed.entry((unit, version)).or_default().push(id);
     }
+    let retired = retired_corrections(&state, &task_id).await?;
     let mut result = Vec::with_capacity(units.len());
     for (unit, readiness) in units {
         let subject = if subjects.contains(&unit.id) {
@@ -330,6 +358,9 @@ pub async fn list_work_units(
         let mut response = work_unit_response(unit, readiness, subject, review, repos, receipts);
         response.completed_execution_ids = Some(ids);
         response.progress_kind = kinds.remove(&response.id);
+        if response.status == ApiWorkUnitStatus::Cancelled && retired.contains(&response.id) {
+            response.retired_by_review = Some(true);
+        }
         result.push(response);
     }
     Ok(Json(result))

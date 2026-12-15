@@ -30,15 +30,15 @@ async fn project_defaults_apply_only_to_future_tasks_and_preserve_usage() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!((initial.max_turns, initial.max_rework_rounds), (256, 64));
+    assert_eq!((initial.max_turns, initial.max_rework_rounds), (768, 128));
     sqlx::query("UPDATE task_coordination SET turn_count=7 WHERE task_id=?")
         .bind(&before.id)
         .execute(harness.state.db.pool())
         .await
         .unwrap();
     let mut next = initial.clone();
-    next.max_turns = 384;
-    next.max_rework_rounds = 80;
+    next.max_turns = 832;
+    next.max_rework_rounds = 144;
     let body = json!({"expected_version":initial.version,"limits":next,"reason":"Longer future Tasks","idempotency_key":"defaults-1"});
     let changed: TaskAutonomyLimits = json_request(
         &harness.app,
@@ -75,7 +75,7 @@ async fn project_defaults_apply_only_to_future_tasks_and_preserve_usage() {
         StatusCode::OK,
     )
     .await;
-    for (task, turns, rounds) in [(&before, 256, 64), (&after, 384, 80)] {
+    for (task, turns, rounds) in [(&before, 768, 128), (&after, 832, 144)] {
         let limits: TaskAutonomyLimits = json_request(
             &harness.app,
             Method::GET,

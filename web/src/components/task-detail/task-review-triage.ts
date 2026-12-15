@@ -164,7 +164,8 @@ function correctionProgressText(units: WorkUnitResponse[]): string {
   const active = units.filter(hasActiveExecution)
   const open = units.filter((unit) => unit.status === 'open' && !hasActiveExecution(unit))
   const completed = units.filter((unit) => unit.status === 'completed')
-  const cancelled = units.filter((unit) => unit.status === 'cancelled')
+  const retired = units.filter((unit) => unit.status === 'cancelled' && unit.retired_by_review)
+  const cancelled = units.filter((unit) => unit.status === 'cancelled' && !unit.retired_by_review)
   const parts = [
     active.length
       ? `${active.length} exact correction WorkUnit${active.length === 1 ? ' has' : 's have'} an active Execution.`
@@ -174,6 +175,9 @@ function correctionProgressText(units: WorkUnitResponse[]): string {
       : '',
     completed.length
       ? `${completed.length} exact correction WorkUnit${completed.length === 1 ? ' is' : 's are'} complete.`
+      : '',
+    retired.length
+      ? `${retired.length} queued correction${retired.length === 1 ? ' was' : 's were'} skipped after independent review confirmed all linked findings were fixed.`
       : '',
     cancelled.length
       ? `${cancelled.length} exact correction WorkUnit${cancelled.length === 1 ? ' was' : 's were'} cancelled.`
@@ -260,7 +264,9 @@ function projectReviewFindingContext({
       if (units.length) {
         const active = units.some(hasActiveExecution)
         const completed = units.every((unit) => unit.status === 'completed')
-        const cancelled = units.some((unit) => unit.status === 'cancelled')
+        const cancelled = units.some(
+          (unit) => unit.status === 'cancelled' && !unit.retired_by_review,
+        )
         return {
           finding,
           state: 'correction',

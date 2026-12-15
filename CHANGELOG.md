@@ -8,6 +8,12 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Forge skips untouched queued corrections after independent review confirms
+  every linked finding is fixed on the integrated revision or its ancestors.
+  Task history distinguishes these from other cancellations.
+- An exact retry receipt can reopen a merge-ready Task under retry policy v4.
+
+
 - Range triage adds `wait_for_evidence` and `wait_for_design`. Clients matching
   every disposition must handle both values. These prerequisites retain open
   findings without scheduling work or asking the owner to approve a correction.

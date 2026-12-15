@@ -1,5 +1,24 @@
 # Review and validation
 
+## When other work already fixed a queued correction
+
+During authorised automatic execution, Forge checks the exact findings of
+a queued repository correction before starting another agent. Each needs a
+recorded `fixed` resolution from independent review at the current integrated
+commit or a verified ancestor. A report requesting further changes can resolve
+older findings while opening new ones. A waiver, missing proof or partial
+resolution cannot retire a grouped correction.
+
+Only untouched, automatically assigned work with no Execution qualifies.
+Human decisions, edited instructions, active work and pinned consumers retain
+their existing scope. Forge can remove an ordering edge from the same
+automatically generated batch once the earlier prerequisites have landed.
+Other dependencies keep their normal completion and integration requirements.
+
+History records a skipped correction as cancelled. The original reports,
+work IDs, dispatch history and consumed budgets remain available. No agent
+turn, synthetic result, successful integration or approval is created.
+
 ## Corrections and missing prerequisites
 
 Before assigning work, the coordinator checks if a complete implementation
