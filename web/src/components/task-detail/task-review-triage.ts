@@ -1,3 +1,4 @@
+import i18n from '@/lib/i18n'
 import type {
   HumanDecisionResponse,
   ReviewFindingResponse,
@@ -927,6 +928,37 @@ function projectReviewFindingsAction(
     automationIntents.find(
       (intent) => intent.review_report_artifact_id === triage.review_report_artifact_id,
     ) ?? null
+  // Range reviews record corrections on the findings themselves. Result
+  // reviews have a separate automation intent. The linked unit must also
+  // identify this exact report as its source, even for carried findings.
+  if (!reworkIntent && triage.disposition === 'correct' && findingContext) {
+    const unavailable =
+      unavailableContinuationData(findingContext.reviewFindingsState, 'the review findings') ??
+      unavailableContinuationData(workUnitsState, 'the linked correction work')
+    if (unavailable) return unavailable
+    const linked = findingContext.correctionWorkUnits.filter((unit) => unit.status !== 'cancelled')
+    if (linked.length) {
+      const current = linked.find(hasActiveExecution)
+      const pending = linked.find((unit) => unit.status === 'open')
+      const owner = current ?? pending
+      const summary = current
+        ? i18n.t('progress.rangeRunning')
+        : pending
+          ? i18n.t('progress.rangeWaiting')
+          : i18n.t('progress.rangeComplete')
+      return {
+        action: action(
+          'wait',
+          'wait',
+          owner?.assigned_actor?.kind === 'human' ? 'Assigned implementer' : 'Forge',
+          summary,
+          correctionProgressText(linked),
+        ),
+        blockers: findingBlockerLabels(findingContext),
+        escalatedToHuman: false,
+      }
+    }
+  }
   if (!reworkIntent) {
     return {
       action: action(

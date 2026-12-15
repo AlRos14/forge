@@ -334,6 +334,41 @@ describe('review findings continuation projection', () => {
     expect(projection?.correctionWorkUnit).toBeNull()
   })
 
+  it('recognizes linked range corrections without a result automation receipt', () => {
+    const input = {
+      overview: overview({ triages: [triage('correct')] }),
+      request: request({ state: 'triaged', execution_id: 'coordinator-execution-1' }),
+      reviewFindings: [
+        reviewFinding('carried', {
+          disposition: 'correct',
+          report_artifact_id: 'earlier-report',
+          correction_work_unit_ids: ['correction-1'],
+        }),
+      ],
+      workUnits: [activeCorrection()],
+    }
+    const running = deriveReviewFindingsProjection(input)
+    expect(running?.action.owner).toBe('Forge')
+    expect(running?.action.summary).toMatch(/team is correcting/i)
+    expect(running?.reworkIntent).toBeNull()
+    expect(running?.escalatedToHuman).toBe(false)
+    const idle = { ...activeCorrection(), readiness: workUnit('correction-1').readiness }
+    const project = (unit: WorkUnitResponse) =>
+      deriveReviewFindingsProjection({ ...input, workUnits: [unit] })
+    expect(project(idle)?.action.summary).toMatch(/awaits execution/i)
+    expect(project({ ...idle, status: 'completed' })?.action.summary).toMatch(/work is complete/i)
+    expect(project({ ...idle, status: 'cancelled' })?.action.kind).toBe('manual')
+    expect(
+      project({ ...idle, provenance: { kind: 'artifact', id: 'another-report' } })?.action.kind,
+    ).toBe('manual')
+    expect(
+      deriveReviewFindingsProjection({ ...input, reviewFindingsState: 'loading' })?.action.owner,
+    ).toBe('Forge')
+    expect(deriveReviewFindingsProjection({ ...input, reviewFindings: [] })?.action.kind).toBe(
+      'manual',
+    )
+  })
+
   it('shows queued correction only from the exact durable automation intent', () => {
     const projection = deriveReviewFindingsProjection({
       overview: overview({ triages: [triage('correct')] }),

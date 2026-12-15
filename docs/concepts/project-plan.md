@@ -24,6 +24,9 @@ effort or remaining time. A completed review can still have open findings.
 While the full list loads, the overview shows any known P0 and P1 counts
 from repository coverage. Review events refresh the list. For lists longer
 than 100 findings the fallback refresh runs once a minute while visible.
+For a range review, the next step follows a correction linked from a finding
+whose WorkUnit identifies that review report as its source. A result-based
+review has its own automation receipt. Neither record closes a finding.
 
 ## Graph and proposals
 
