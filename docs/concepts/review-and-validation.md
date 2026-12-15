@@ -34,13 +34,18 @@ does not satisfy a checkpoint. Preserve a matching Human hold ahead of
 automation. On a subsequent independent review the original finding can be
 resolved against fresh proof. If still open, its prerequisite is retained
 under the same authorization, policy and pinned review context. Changing
-those inputs requires reassessment and never implies acceptance. In the Task overview, open the design or evidence section for the
-affected repository. Review the condition for each finding and enter the
+those inputs requires reassessment and never implies acceptance.
+
+In the Task overview, go to **What the review needs**. For the affected
+repository, select **Provide input** (or the specific design or evidence
+action). Review the condition for each finding and enter the
 approved design and its reference or the relevant evidence excerpt. A file
 identifies the source. Its contents are not automatically extracted.
 
-Save entries together or in stages. When ready, request one independent
-review for the repository. This can revisit an already covered head with
+Use **Save without starting review** to work in stages. When ready, select
+**Save and request review** or **Request review of saved input** to request
+one independent review for the repository. This can revisit an already
+covered head with
 new applicable input. A failed request leaves saved input available for
 retry. Waits remain visible until the review and subsequent triage update
 them. Human decision requests and existing decisions to keep findings open

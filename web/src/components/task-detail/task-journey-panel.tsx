@@ -1,3 +1,5 @@
+import { ReviewPrerequisites } from './review-prerequisites-panel'
+import { reviewPrerequisites } from './review-prerequisites'
 import { needsRecoveryChoice } from './interrupted-work'
 import { TaskProgress } from './task-progress'
 import { useProgressText } from '@/components/work-progress'
@@ -160,6 +162,7 @@ function openHumanDecisionLabel(count: number) {
 export function TaskJourneyPanel({
   task,
   executions = [],
+  canManageReviewInputs = false,
   onOpenFinding,
   coordination,
   dispatch,
@@ -183,6 +186,7 @@ export function TaskJourneyPanel({
 }: {
   task: Task
   executions?: ExecutionResponse[]
+  canManageReviewInputs?: boolean
   onOpenFinding?: (id: string) => void
   coordination: TaskCoordinationOverviewResponse
   dispatch: TaskLaunchPreflightResponse | undefined
@@ -329,6 +333,34 @@ export function TaskJourneyPanel({
           (unit) => unit.status === 'open' && unit.readiness?.active_execution_ids.length,
         )
       : []
+  const heldIds =
+    coordination.review_triage?.flatMap((triage) => triage.retained_hold_finding_ids ?? []) ?? []
+  const waits =
+    reviewFindingsState === 'loaded' &&
+    !['done', 'cancelled', 'merging', 'ready_to_merge'].includes(task.lifecycle.state) &&
+    coordination.dispatch.state !== 'cancelled'
+      ? reviewPrerequisites(reviewFindingItems, humanDecisions, heldIds)
+      : []
+  const designCount = waits.filter((f) => f.disposition === 'wait_for_design').length
+  const waitIds = new Set(waits.map((f) => f.id))
+  const running = coordination.dispatch.state === 'running'
+  const waitsLead =
+    waits.length > 0 &&
+    running &&
+    workUnitsState === 'loaded' &&
+    humanDecisionsState === 'loaded' &&
+    !activeWorkers.length &&
+    !executions.some((e) => e.task_id === task.id && e.status === 'running') &&
+    !openHumanDecisionCount &&
+    !journey.escalatedToHuman &&
+    !workerFailed &&
+    !interrupted &&
+    !transport &&
+    !coordination.revoked_at &&
+    coordination.turn_count < coordination.max_turns &&
+    !recoveryGroups.some((g) => !g.team) &&
+    !['requested', 'running', 'failed', 'uncertain'].includes(currentRequest?.state ?? '') &&
+    !reviewCoverage.some((r) => r.active_checkpoint_id)
   const continuationError =
     automationIntentsState === 'error' ||
     workUnitsState === 'error' ||
@@ -382,15 +414,23 @@ export function TaskJourneyPanel({
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs font-medium uppercase tracking-wide opacity-80">
             {progress('next')} ·{' '}
-            {interrupted
-              ? progress('you')
-              : transport
-                ? 'Forge'
-                : journey.nextOwner === 'You'
-                  ? progress('you')
-                  : journey.nextOwner}
+            {waitsLead
+              ? canManageReviewInputs
+                ? progress('you')
+                : text('waitTeam')
+              : interrupted
+                ? progress('you')
+                : transport
+                  ? 'Forge'
+                  : journey.nextOwner === 'You'
+                    ? progress('you')
+                    : journey.nextOwner}
           </p>
-          {needsIntervention ? (
+          {waitsLead ? (
+            <Badge variant="outline">
+              {text('waitCount')} · {waits.length}
+            </Badge>
+          ) : needsIntervention ? (
             <Badge variant="destructive">
               {workerFailed ? text('technicalStop') : progress('blockedAction')}
             </Badge>
@@ -399,7 +439,9 @@ export function TaskJourneyPanel({
           ) : null}
         </div>
         <p className="mt-1 break-words text-base font-semibold sm:text-lg">
-          {interrupted ? (
+          {waitsLead ? (
+            text('waitIdle')
+          ) : interrupted ? (
             <button
               type="button"
               className="text-left underline underline-offset-4"
@@ -455,7 +497,7 @@ export function TaskJourneyPanel({
               )
             })}
           </ul>
-        ) : workUnitsState === 'loaded' ? (
+        ) : workUnitsState === 'loaded' && !waitsLead ? (
           <p className="mt-2 text-sm opacity-80">{text('noWorkers')}</p>
         ) : null}
         {isCorrectionBudgetFailure(currentRequest) ? (
@@ -485,7 +527,26 @@ export function TaskJourneyPanel({
             {openHumanDecisionLabel(openHumanDecisionCount)}
           </a>
         ) : null}
+        {waits.length > 0 ? (
+          <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
+            {designCount > 0 ? (
+              <span>
+                {text('waitDesignCount')} · <strong>{designCount}</strong>
+              </span>
+            ) : null}
+            {waits.length > designCount ? (
+              <span>
+                {text('waitEvidenceCount')} · <strong>{waits.length - designCount}</strong>
+              </span>
+            ) : null}
+            <a className="underline underline-offset-4" href="#task-review-inputs">
+              {text('waitLink')}
+            </a>
+          </div>
+        ) : null}
         {humanDecisionsState === 'loaded' &&
+        reviewFindingsState === 'loaded' &&
+        !waits.length &&
         !interrupted &&
         !openHumanDecisionCount &&
         !journey.escalatedToHuman ? (
@@ -493,6 +554,21 @@ export function TaskJourneyPanel({
         ) : null}
       </div>
 
+      {waits.length ? (
+        <ReviewPrerequisites
+          task={task}
+          waits={waits}
+          coverage={reviewCoverage}
+          checkpoints={reviewCheckpoints}
+          canManage={canManageReviewInputs && humanDecisionsState === 'loaded'}
+          canRequest={
+            running && reviewCheckpointsState === 'loaded' && reviewCoverageState === 'loaded'
+          }
+          onOpenFinding={onOpenFinding}
+          onOpenReview={onOpenReview}
+          onOpenResults={onOpenResults}
+        />
+      ) : null}
       <TaskProgress
         key={`progress-${task.id}`}
         projectId={task.project_id}
@@ -519,10 +595,8 @@ export function TaskJourneyPanel({
 
       {reviewFindingsState === 'loaded' ? (
         <ReviewPriorities
-          findings={reviewFindingItems}
-          heldIds={coordination.review_triage?.flatMap(
-            (triage) => triage.retained_hold_finding_ids ?? [],
-          )}
+          findings={reviewFindingItems.filter((f) => !waitIds.has(f.id))}
+          heldIds={heldIds}
           decisions={humanDecisions}
           units={workUnits}
           unitsState={workUnitsState}

@@ -1317,7 +1317,8 @@ impl ReviewScheduler {
             None
         };
 
-        if expected_context_revision.is_some() && self.has_active_checkpoint(task_id, repo_id).await?
+        if expected_context_revision.is_some()
+            && self.has_active_checkpoint(task_id, repo_id).await?
         {
             return Err(coordination(
                 CHECKPOINT_ACTIVE,

@@ -1,27 +1,19 @@
 import { useOperabilityText } from '@/lib/operability-copy'
 import { useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { apiFetch } from '@/api/client'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { reviewContextKey, useReviewContext, saveReviewContext } from '@/api/review-context'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { ProjectMediaPanel, useProjectMedia } from '@/components/project-media-panel'
 import { RepositoryIdentity, RepositoryOption } from '@/components/repository-identity'
 import { getApiErrorMessage, isApiStatus } from '@/lib/api-error'
-import type {
-  ReviewContextEntry,
-  ReviewContextResponse,
-  Task,
-  UpdateReviewContextRequest,
-} from '@/types/generated'
+import type { ReviewContextEntry, Task, UpdateReviewContextRequest } from '@/types/generated'
 
 export function TaskReviewContextPanel({ task, canManage }: { task: Task; canManage: boolean }) {
-  const key = ['task-review-context', task.id]
+  const key = reviewContextKey(task.id)
   const text = useOperabilityText()
-  const query = useQuery({
-    queryKey: key,
-    queryFn: () => apiFetch<ReviewContextResponse>(`/tasks/${task.id}/review-context`),
-  })
+  const query = useReviewContext(task.id)
   const media = useProjectMedia(task.project_id)
   const client = useQueryClient()
   const [draft, setDraft] = useState<{ revision: number; entries: ReviewContextEntry[] } | null>(
@@ -43,10 +35,7 @@ export function TaskReviewContextPanel({ task, canManage }: { task: Task; canMan
         entries: draft.entries,
         idempotency_key: crypto.randomUUID(),
       }
-      return apiFetch<ReviewContextResponse>(`/tasks/${task.id}/review-context`, {
-        method: 'PUT',
-        body: JSON.stringify(intent.current),
-      })
+      return saveReviewContext(task.id, intent.current)
     },
     onSuccess: async (data) => {
       client.setQueryData(key, data)

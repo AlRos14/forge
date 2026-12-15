@@ -1,3 +1,5 @@
+import { isReviewWait } from './review-prerequisites'
+import { useOperabilityText } from '@/lib/operability-copy'
 import { useEffect } from 'react'
 import { openTaskControl } from './saved-triage-recovery-panel'
 import { useTaskCoordinationQuery, useTaskReviewFindingsQuery } from '@/api/hooks'
@@ -80,10 +82,13 @@ function FindingReportGroup({
 export function TaskReviewFindingsPanel({
   taskId,
   focusedFindingId,
+  onOpenInputs,
 }: {
+  onOpenInputs?: () => void
   taskId: string
   focusedFindingId?: string | null
 }) {
+  const text = useOperabilityText()
   const findingsQuery = useTaskReviewFindingsQuery(taskId)
   const coordinationQuery = useTaskCoordinationQuery(taskId)
   const request = coordinationQuery.data?.latest_request ?? null
@@ -98,7 +103,9 @@ export function TaskReviewFindingsPanel({
   const findings = findingsQuery.data?.items ?? []
   const openFindings = findings.filter((finding) => finding.open)
   const earlierFindings = findings.filter((finding) => !finding.open)
-  const urgent = openFindings.filter((item) => ['p0', 'p1'].includes(item.severity.toLowerCase()))
+  const urgent = openFindings.filter(
+    (item) => isReviewWait(item) || ['p0', 'p1'].includes(item.severity.toLowerCase()),
+  )
   const remaining = openFindings.filter((item) => !urgent.includes(item))
   const openGroups = groupFindingsByReport(urgent.length ? urgent : openFindings)
   const earlierGroups = groupFindingsByReport(earlierFindings)
@@ -123,6 +130,15 @@ export function TaskReviewFindingsPanel({
           <div className="mt-1 flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
             <Badge variant="outline">{openFindings.length} open</Badge>
             <Badge variant="outline">{earlierFindings.length} no longer open</Badge>
+            {onOpenInputs && openFindings.some(isReviewWait) ? (
+              <button
+                type="button"
+                className="ml-1 font-medium text-foreground underline underline-offset-4"
+                onClick={onOpenInputs}
+              >
+                {text('waitReviewInput')}
+              </button>
+            ) : null}
           </div>
         ) : null}
       </div>

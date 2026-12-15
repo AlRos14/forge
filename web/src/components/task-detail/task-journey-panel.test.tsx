@@ -247,6 +247,66 @@ describe('TaskJourneyPanel', () => {
     data.decisionsError = false
   })
 
+  it('makes every outstanding prerequisite visible across reports without repeating a held risk', () => {
+    const wait = {
+      id: 'design',
+      severity: 'P2',
+      open: true,
+      repo_id: 'infra',
+      title: 'Sequence for pools',
+      disposition: 'wait_for_design',
+    }
+    const evidence = { ...wait, disposition: 'wait_for_evidence' }
+    data.findings.push(
+      wait,
+      wait,
+      { ...evidence, id: 'keys', title: 'Keys for both pools' },
+      { ...evidence, id: 'stack', title: 'Stack status' },
+      { ...wait, id: 'old', open: false, title: 'Old prerequisite' },
+      { ...wait, id: 'future', disposition: 'defer', severity: 'P3', title: 'Later' },
+      { ...wait, id: 'backend-hold', severity: 'P1', repo_id: 'backend', title: 'Held risk' },
+    )
+    renderPanel({
+      canManageReviewInputs: true,
+      coordination: overview({
+        dispatch: { ...overview().dispatch, state: 'running' },
+        review_triage: [
+          { retained_hold_finding_ids: ['backend-hold'] } as NonNullable<
+            TaskCoordinationOverviewResponse['review_triage']
+          >[number],
+        ],
+      }),
+    })
+    expect(screen.getByText('What the review needs · 3')).toBeTruthy()
+    expect(screen.getByText(/No agents are running/)).toBeTruthy()
+    expect(screen.getByText('Sequence for pools')).toBeTruthy()
+    expect(screen.getByText('Keys for both pools')).toBeTruthy()
+    expect(screen.getByText('Stack status')).toBeTruthy()
+    expect(screen.queryByText('Old prerequisite')).toBeNull()
+    expect(screen.queryByText('No decision requests pending')).toBeNull()
+    expect(screen.getByRole('link', { name: 'See what’s needed' }).getAttribute('href')).toBe(
+      '#task-review-inputs',
+    )
+    expect(screen.getByRole('button', { name: 'Provide input' })).toBeTruthy()
+  })
+
+  it('keeps the active human decision ahead of unrelated review context', () => {
+    data.decisions.push(decision())
+    data.findings.push({
+      id: 'keys',
+      severity: 'P2',
+      open: true,
+      repo_id: 'infra',
+      title: 'Key evidence',
+      disposition: 'wait_for_evidence',
+    })
+    renderPanel({
+      coordination: overview({ dispatch: { ...overview().dispatch, state: 'running' } }),
+    })
+    expect(screen.getByText('What the review needs · 1')).toBeTruthy()
+    expect(screen.queryByText(/No agents are running/)).toBeNull()
+  })
+
   it('shows one concise next step and keeps detailed sections closed', () => {
     renderPanel({
       coordination: overview({ latest_plan: proposedPlan(), latest_request: request() }),

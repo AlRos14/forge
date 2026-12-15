@@ -862,6 +862,8 @@ export function TaskDetailPage({
           <div className="min-w-0 space-y-4 lg:col-span-2">
             {coordinationQuery.data ? (
               <TaskJourneyPanel
+                key={task.id}
+                canManageReviewInputs={canManageAutonomy}
                 task={task}
                 executions={executions}
                 onOpenFinding={(id) => {
@@ -1701,6 +1703,12 @@ export function TaskDetailPage({
           </details>
           <TaskReviewFindingsPanel
             taskId={task.id}
+            onOpenInputs={() => {
+              setFindingId(null)
+              setActiveTab('overview')
+              window.history.replaceState(window.history.state, '', '#task-review-inputs')
+              requestAnimationFrame(() => openTaskControl('task-review-inputs'))
+            }}
             focusedFindingId={findingFromHash() ? findingId : null}
           />
           <div className="rounded-lg border p-4">
