@@ -3294,16 +3294,20 @@ async fn evidence_wait_preserves_p1_without_spending_rework_or_asking_for_correc
         .await
         .unwrap();
     assert_eq!(receipts.len(), 1);
-    assert_eq!(receipts[0].disposition, db::ReviewFindingDisposition::WaitForEvidence);
+    assert_eq!(
+        receipts[0].disposition,
+        db::ReviewFindingDisposition::WaitForEvidence
+    );
     assert_eq!(receipts[0].instructions, condition);
-    let summary = services::TaskReworkService::new(
-        Arc::clone(&fixture.db),
-        Arc::new(EventBus::new(64)),
-    )
-    .list_review_triage(&fixture.task_id)
-    .await
-    .unwrap();
-    assert_eq!(summary[0].disposition, api_types::TaskReviewDisposition::WaitForEvidence);
+    let summary =
+        services::TaskReworkService::new(Arc::clone(&fixture.db), Arc::new(EventBus::new(64)))
+            .list_review_triage(&fixture.task_id)
+            .await
+            .unwrap();
+    assert_eq!(
+        summary[0].disposition,
+        api_types::TaskReviewDisposition::WaitForEvidence
+    );
     assert_eq!(summary[0].instructions, condition);
     let actions: i64 = sqlx::query_scalar(
         "SELECT (SELECT COUNT(*) FROM review_correction_link WHERE finding_id=?1)
@@ -3319,11 +3323,13 @@ async fn evidence_wait_preserves_p1_without_spending_rework_or_asking_for_correc
     .await
     .unwrap();
     assert_eq!(actions, 0);
-    assert!(sqlx::query("UPDATE review_finding_wait SET instructions='changed' WHERE finding_id=?")
-        .bind(&fixture.finding_id)
-        .execute(fixture.db.pool())
-        .await
-        .is_err());
+    assert!(sqlx::query(
+        "UPDATE review_finding_wait SET instructions='changed' WHERE finding_id=?"
+    )
+    .bind(&fixture.finding_id)
+    .execute(fixture.db.pool())
+    .await
+    .is_err());
 }
 
 #[tokio::test]

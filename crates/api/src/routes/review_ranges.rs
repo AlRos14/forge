@@ -336,7 +336,9 @@ fn api_disposition(value: ReviewFindingDisposition) -> api_types::TaskReviewDisp
         ReviewFindingDisposition::Recheck => api_types::TaskReviewDisposition::Recheck,
         ReviewFindingDisposition::Human => api_types::TaskReviewDisposition::Human,
         ReviewFindingDisposition::Defer => api_types::TaskReviewDisposition::Defer,
-        ReviewFindingDisposition::WaitForEvidence => api_types::TaskReviewDisposition::WaitForEvidence,
+        ReviewFindingDisposition::WaitForEvidence => {
+            api_types::TaskReviewDisposition::WaitForEvidence
+        }
         ReviewFindingDisposition::WaitForDesign => api_types::TaskReviewDisposition::WaitForDesign,
     }
 }
@@ -397,7 +399,9 @@ async fn finding_response(
         .max_by(|left, right| {
             (&left.created_at, &left.request_id).cmp(&(&right.created_at, &right.request_id))
         });
-    let disposition = latest.as_ref().map(|triage| api_disposition(triage.disposition));
+    let disposition = latest
+        .as_ref()
+        .map(|triage| api_disposition(triage.disposition));
     let resume_when = latest
         .filter(|triage| triage.disposition.is_wait() && open_ids.contains(&finding.id))
         .map(|triage| triage.instructions);

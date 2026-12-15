@@ -48,7 +48,9 @@ fn db_disposition(disposition: api_types::TaskReviewDisposition) -> ReviewFindin
         api_types::TaskReviewDisposition::Recheck => ReviewFindingDisposition::Recheck,
         api_types::TaskReviewDisposition::Human => ReviewFindingDisposition::Human,
         api_types::TaskReviewDisposition::Defer => ReviewFindingDisposition::Defer,
-        api_types::TaskReviewDisposition::WaitForEvidence => ReviewFindingDisposition::WaitForEvidence,
+        api_types::TaskReviewDisposition::WaitForEvidence => {
+            ReviewFindingDisposition::WaitForEvidence
+        }
         api_types::TaskReviewDisposition::WaitForDesign => ReviewFindingDisposition::WaitForDesign,
     }
 }
@@ -67,14 +69,12 @@ fn disposition_rank(disposition: api_types::TaskReviewDisposition) -> u8 {
 /// A later report may repeat the exact unresolved input. Never turn a
 /// current hold or missing prerequisite into speculative work. New defects
 /// use their own IDs. The writer validates the exact hold again at commit.
-fn retain_range_prerequisite(
-    decision: &mut RangeFindingDecisionV3,
-    finding: &Value,
-) -> Result<()> {
+fn retain_range_prerequisite(decision: &mut RangeFindingDecisionV3, finding: &Value) -> Result<()> {
     use api_types::TaskReviewDisposition as Route;
     if finding["keep_open"] == true {
         decision.disposition = Route::Human;
-        decision.rationale = "The existing Human decision to keep this finding open still applies.".to_owned();
+        decision.rationale =
+            "The existing Human decision to keep this finding open still applies.".to_owned();
         decision.instructions.clear();
     } else if let Some(wait) = finding.get("waiting").filter(|w| !w.is_null()) {
         decision.disposition = match wait["disposition"].as_str() {
@@ -525,9 +525,12 @@ impl TaskCoordinationService {
         }
         let mut decisions = BTreeMap::<String, RangeFindingDecisionV3>::new();
         for decision in &mut response.range_review.findings {
-            let finding = required.iter().find(|value| {
-                value["finding_id"].as_str() == Some(decision.finding_id.as_str())
-            }).ok_or_else(|| invalid_plan("range triage names a finding outside its exact context"))?;
+            let finding = required
+                .iter()
+                .find(|value| value["finding_id"].as_str() == Some(decision.finding_id.as_str()))
+                .ok_or_else(|| {
+                    invalid_plan("range triage names a finding outside its exact context")
+                })?;
             retain_range_prerequisite(decision, finding)?;
             let Some((severity, _)) = expected.get(&decision.finding_id) else {
                 return Err(invalid_plan(
@@ -592,10 +595,14 @@ impl TaskCoordinationService {
                     .map(|decision| (*ordinal, decision.clone()))
             })
             .collect::<Vec<_>>();
-        let waiting = ordered.iter().any(|(_, decision)| decision.disposition.is_wait());
+        let waiting = ordered
+            .iter()
+            .any(|(_, decision)| decision.disposition.is_wait());
         let held = required.iter().any(|finding| finding["keep_open"] == true);
         if (waiting || held)
-            && outputs.iter().any(|output| matches!(output, CoordinatorOutput::RequestRangeReview(_)))
+            && outputs
+                .iter()
+                .any(|output| matches!(output, CoordinatorOutput::RequestRangeReview(_)))
         {
             return Err(output_not_permitted(
                 "a prerequisite wait cannot request another range review",
@@ -653,11 +660,13 @@ impl TaskCoordinationService {
         }
         if required.iter().any(|finding| {
             finding["keep_open"] == true
-                && finding["finding_id"].as_str().is_some_and(|id| {
-                    decisions.contains_key(id) && !held_findings.contains_key(id)
-                })
+                && finding["finding_id"]
+                    .as_str()
+                    .is_some_and(|id| decisions.contains_key(id) && !held_findings.contains_key(id))
         }) {
-            return Err(invalid_plan("the current keep-open decision changed during triage"));
+            return Err(invalid_plan(
+                "the current keep-open decision changed during triage",
+            ));
         }
         let held_human_ids = held_findings.keys().cloned().collect::<BTreeSet<_>>();
         let human_finding_ids = all_human_finding_ids
@@ -765,9 +774,13 @@ impl TaskCoordinationService {
                 authorization_version: request.authorization_version,
                 disposition: db_disposition(aggregate_disposition),
                 rationale: aggregate_rationale,
-                instructions: ordered.iter().find(|(_, d)| {
-                    d.disposition == aggregate_disposition && d.disposition.is_wait()
-                }).map(|(_, d)| d.instructions.clone()).unwrap_or_default(),
+                instructions: ordered
+                    .iter()
+                    .find(|(_, d)| {
+                        d.disposition == aggregate_disposition && d.disposition.is_wait()
+                    })
+                    .map(|(_, d)| d.instructions.clone())
+                    .unwrap_or_default(),
                 decision_digest,
                 review_work_unit_id: Some(report.review_work_unit_id.clone()),
                 created_at: now.clone(),

@@ -101,8 +101,12 @@ pub(super) async fn range_review_context(
             let path = Path::new(&workspace.worktree_path);
             if matches!(head.len(), 40 | 64)
                 && head.bytes().all(|byte| byte.is_ascii_hexdigit())
-                && git::is_ancestor(path, &range.base_commit, &head).await.unwrap_or(false)
-                && git::is_ancestor(path, &head, &range.head_commit).await.unwrap_or(false)
+                && git::is_ancestor(path, &range.base_commit, &head)
+                    .await
+                    .unwrap_or(false)
+                && git::is_ancestor(path, &head, &range.head_commit)
+                    .await
+                    .unwrap_or(false)
             {
                 previous_head = Some(head);
             }

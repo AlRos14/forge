@@ -453,9 +453,11 @@ impl TaskReworkService {
         .fetch_all(self.db.pool())
         .await?;
         for (id, disposition, condition) in routes {
-            waits.entry(id).or_insert_with(|| serde_json::json!({
-                "disposition": disposition, "resume_when": condition,
-            }));
+            waits.entry(id).or_insert_with(|| {
+                serde_json::json!({
+                    "disposition": disposition, "resume_when": condition,
+                })
+            });
         }
         let mut findings = Vec::with_capacity(finding_ids.len());
         for finding_id in finding_ids {
@@ -592,7 +594,9 @@ impl TaskReworkService {
         request_id: &str,
         input: ReviewFindingsDecision,
     ) -> Result<()> {
-        if input.disposition.is_wait() || matches!(input.disposition, ReviewFindingsDisposition::Defer) {
+        if input.disposition.is_wait()
+            || matches!(input.disposition, ReviewFindingsDisposition::Defer)
+        {
             return Err(defer_not_permitted());
         }
         if input.rationale.trim().is_empty()

@@ -3144,19 +3144,19 @@ impl ReviewLedgerRepo for SqliteDb {
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             };
             sqlx::query(insert)
-            .bind(&finding.finding_id)
-            .bind(&finding.request_id)
-            .bind(&finding.task_id)
-            .bind(&finding.report_artifact_id)
-            .bind(&finding.execution_id)
-            .bind(finding.authorization_version)
-            .bind(finding.disposition.to_string())
-            .bind(&finding.rationale)
-            .bind(&finding.instructions)
-            .bind(&finding.created_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(write_error)?;
+                .bind(&finding.finding_id)
+                .bind(&finding.request_id)
+                .bind(&finding.task_id)
+                .bind(&finding.report_artifact_id)
+                .bind(&finding.execution_id)
+                .bind(finding.authorization_version)
+                .bind(finding.disposition.to_string())
+                .bind(&finding.rationale)
+                .bind(&finding.instructions)
+                .bind(&finding.created_at)
+                .execute(&mut *tx)
+                .await
+                .map_err(write_error)?;
         }
         for hold_use in &input.hold_uses {
             ensure(
