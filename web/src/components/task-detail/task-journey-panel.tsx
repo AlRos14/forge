@@ -1,3 +1,4 @@
+import { needsRecoveryChoice } from './interrupted-work'
 import { TaskProgress } from './task-progress'
 import { useProgressText } from '@/components/work-progress'
 import { CoordinatorAvailabilityRecoveryPanel } from './coordinator-availability-recovery-panel'
@@ -292,7 +293,8 @@ export function TaskJourneyPanel({
   const stoppedUnit = stopped
     ? workUnits.find((unit) => unit.id === stopped.work_unit_id)
     : undefined
-  const needsIntervention = journey.nextTone === 'blocked' && !transport
+  const interrupted = needsRecoveryChoice(task)
+  const needsIntervention = interrupted || (journey.nextTone === 'blocked' && !transport)
   const recoveryGroups = [
     { team: false, items: recoveryBlockers.filter((item) => !isTeamRecoveryCode(item.code)) },
     {
@@ -380,11 +382,13 @@ export function TaskJourneyPanel({
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs font-medium uppercase tracking-wide opacity-80">
             {progress('next')} ·{' '}
-            {transport
-              ? 'Forge'
-              : journey.nextOwner === 'You'
-                ? progress('you')
-                : journey.nextOwner}
+            {interrupted
+              ? progress('you')
+              : transport
+                ? 'Forge'
+                : journey.nextOwner === 'You'
+                  ? progress('you')
+                  : journey.nextOwner}
           </p>
           {needsIntervention ? (
             <Badge variant="destructive">
@@ -395,7 +399,19 @@ export function TaskJourneyPanel({
           ) : null}
         </div>
         <p className="mt-1 break-words text-base font-semibold sm:text-lg">
-          {transport ? text('transportWait') : journey.nextSummary}
+          {interrupted ? (
+            <button
+              type="button"
+              className="text-left underline underline-offset-4"
+              onClick={() => openTaskControl('task-interrupted-work')}
+            >
+              {progress('chooseInterrupted')} ↑
+            </button>
+          ) : transport ? (
+            text('transportWait')
+          ) : (
+            journey.nextSummary
+          )}
         </p>
         {transport ? <p className="mt-1 text-sm">{transport.message}</p> : null}
         {stoppedId ? (
@@ -470,6 +486,7 @@ export function TaskJourneyPanel({
           </a>
         ) : null}
         {humanDecisionsState === 'loaded' &&
+        !interrupted &&
         !openHumanDecisionCount &&
         !journey.escalatedToHuman ? (
           <p className="mt-1 text-sm opacity-80">{text('noPendingAnswers')}</p>

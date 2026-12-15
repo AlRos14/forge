@@ -1,3 +1,4 @@
+import { openTaskControl } from './saved-triage-recovery-panel'
 import { useState } from 'react'
 import { CaretRight } from '@phosphor-icons/react'
 import { Link } from '@tanstack/react-router'
@@ -71,6 +72,9 @@ export function TaskProgress({
   const [scope, setScope] = useState<'all' | 'remaining' | 'finished'>('all')
   const [search, setSearch] = useState('')
   const [limit, setLimit] = useState(15)
+  const interrupted = new Set(
+    dispatch?.filter((item) => item.state === 'awaiting_recovery').map((item) => item.work_unit_id),
+  )
   const waiting = new Set(
     dispatch
       ?.filter((item) => item.state === 'awaiting_review_checkpoint')
@@ -229,11 +233,21 @@ export function TaskProgress({
                             <button
                               type="button"
                               className="grid w-full min-w-0 gap-1 py-2 text-left text-sm hover:text-primary sm:grid-cols-[minmax(0,1fr)_auto] sm:gap-4"
-                              onClick={() => onOpen(unit.id)}
+                              onClick={() =>
+                                interrupted.has(unit.id) &&
+                                document.getElementById('task-interrupted-work')
+                                  ? openTaskControl('task-interrupted-work')
+                                  : onOpen(unit.id)
+                              }
                             >
                               <span className="[overflow-wrap:anywhere]">{unit.title}</span>
                               <span className="text-xs font-medium text-muted-foreground">
-                                {text(stage(unit, waiting))} ↗
+                                {text(
+                                  interrupted.has(unit.id)
+                                    ? 'interruptedItem'
+                                    : stage(unit, waiting),
+                                )}{' '}
+                                ↗
                               </span>
                             </button>
                           </li>

@@ -69,6 +69,8 @@ import {
   readRequiredChecks,
   validationRepositoryLabel,
 } from '@/components/task-detail/task-verification'
+import { InterruptedWorkPanel } from '@/components/task-detail/interrupted-work-panel'
+import { needsRecoveryChoice } from '@/components/task-detail/interrupted-work'
 import { TaskJourneyPanel } from '@/components/task-detail/task-journey-panel'
 import {
   derivePlanExecutionAction,
@@ -518,6 +520,10 @@ export function TaskDetailPage({
   }
   if (!task) return null
 
+  const recoveryBlocked = needsRecoveryChoice(task)
+  const launchBlockers =
+    dispatch?.blockers.filter((blocker) => !(recoveryBlocked && blocker.code === 'task_blocked')) ??
+    []
   const page = (
     <main className="mx-auto w-full max-w-6xl space-y-5 p-4 sm:p-6">
       <header className="space-y-3">
@@ -543,6 +549,56 @@ export function TaskDetailPage({
           </Button>
           <Badge variant="outline">{lifecycleLabels[task.lifecycle.state]}</Badge>
         </div>
+        <InterruptedWorkPanel
+          key={task.id}
+          task={task}
+          dispatch={dispatch}
+          units={workUnits}
+          history={history}
+          agents={agents}
+          userId={
+            members.some(
+              (m) => m.user_id === userId && ['owner', 'admin', 'member'].includes(m.role),
+            )
+              ? userId
+              : undefined
+          }
+          loading={
+            [
+              dispatchQuery,
+              workUnitsQuery,
+              executionsQuery,
+              agentsQuery,
+              membersQuery,
+              projectQuery,
+            ].some((query) => query.isLoading) || agentsQuery.isFetchingNextPage
+          }
+          failed={
+            [
+              dispatchQuery,
+              workUnitsQuery,
+              executionsQuery,
+              agentsQuery,
+              membersQuery,
+              projectQuery,
+            ].some((query) => query.isError) || older.isError
+          }
+          hasMore={Boolean(firstCursor && (!older.data || older.hasNextPage))}
+          loadMore={() => void older.fetchNextPage()}
+          loadingMore={older.isFetching}
+          refresh={() =>
+            Promise.all([
+              taskQuery.refetch(),
+              executionsQuery.refetch(),
+              workUnitsQuery.refetch(),
+              dispatchQuery.refetch(),
+              coordinationQuery.refetch(),
+              ...(agentsQuery.isError ? [agentsQuery.refetch()] : []),
+              ...(membersQuery.isError ? [membersQuery.refetch()] : []),
+              ...(projectQuery.isError ? [projectQuery.refetch()] : []),
+            ])
+          }
+        />
         <details className="text-xs text-muted-foreground">
           <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
             Task reference
@@ -553,7 +609,7 @@ export function TaskDetailPage({
           </div>
         </details>
         <div className="flex flex-wrap items-center gap-2">
-          {showStartReadyWork ? (
+          {showStartReadyWork && !recoveryBlocked ? (
             <Button
               size="sm"
               disabled={launchTask.isPending}
@@ -562,7 +618,7 @@ export function TaskDetailPage({
               Start ready work
             </Button>
           ) : null}
-          {planExecutionAction ? (
+          {planExecutionAction && !recoveryBlocked ? (
             <Button size="sm" onClick={openCoordinationPlan}>
               {planExecutionGuideLabel(planExecutionAction)}
             </Button>
@@ -620,7 +676,7 @@ export function TaskDetailPage({
             </div>
             <div className="flex flex-wrap gap-2">
               {(nextLifecycleStates[task.lifecycle.state] ?? [])
-                .filter((state) => state !== 'cancelled')
+                .filter((state) => state !== 'cancelled' && !recoveryBlocked)
                 .map((state) => (
                   <Button
                     key={state}
@@ -638,7 +694,7 @@ export function TaskDetailPage({
             </div>
           </div>
         </CollapsibleSection>
-        {dispatch?.blockers.length ? (
+        {launchBlockers.length ? (
           <section
             className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100"
             aria-labelledby="dispatch-blockers-title"
@@ -647,7 +703,7 @@ export function TaskDetailPage({
               Work cannot start yet
             </h2>
             <ul className="mt-1 list-disc pl-5">
-              {dispatch.blockers.map((blocker) => (
+              {launchBlockers.map((blocker) => (
                 <li key={`${blocker.code}:${blocker.work_unit_id ?? ''}`}>
                   {launchBlockerMessage(blocker.code, blocker.message)}
                   {blocker.work_unit_id ? (

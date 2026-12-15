@@ -8,6 +8,9 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Task detail now lets the operator recover interrupted Agent work after a
+  restart. Each selected attempt uses its own versioned recovery request.
+
 - Plan and Task Overview show searchable progress, dependent tasks and
   cancelled history separately. The browser defers hidden history reads
   and narrows refreshes on execution, coordination and review events.
