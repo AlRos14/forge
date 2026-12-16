@@ -698,20 +698,16 @@ pub async fn list_task_review_findings(
     let mut open_ids = BTreeSet::new();
     let mut all_ids = BTreeSet::new();
     for repo_id in repo_ids {
-        open_ids.extend(
-            service
-                .compute(&task_id, &repo_id, None)
-                .await
-                .map_err(ApiError::from)?
-                .open_finding_ids,
-        );
-        all_ids.extend(
-            db::ReviewLedgerRepo::load_review_coverage_rows(&*state.db, &task_id, &repo_id)
-                .await?
-                .findings
-                .into_iter()
-                .map(|finding| finding.id),
-        );
+        let findings = service
+            .finding_openness(&task_id, &repo_id)
+            .await
+            .map_err(ApiError::from)?;
+        for (id, open) in findings {
+            if open {
+                open_ids.insert(id.clone());
+            }
+            all_ids.insert(id);
+        }
     }
     let filter_ids = query.open.map(|is_open| {
         if is_open {
@@ -744,6 +740,7 @@ pub async fn list_task_review_findings(
     Ok(Json(ListReviewFindingsResponse {
         items: futures_util::future::try_join_all(findings).await?,
         next_cursor: page.next_cursor,
+        total_findings: u32::try_from(all_ids.len()).ok(),
     }))
 }
 

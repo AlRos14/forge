@@ -89,6 +89,7 @@ jobs:
           FORGE_SKIP_WEB_BUILD: '1'
         run: |
           cargo test --locked -p db --lib pr6_wake_admission_is_deduplicated
+          cargo test --locked -p services --lib review_range_coverage_collects_git_facts
           cargo test --locked -p services --test review_range_correction_cycle wait_context_
           cargo test --locked -p services --test review_range_correction_cycle retirement_
           cargo test --locked -p services --lib exact_validation_gate_moves_to_merge_ready

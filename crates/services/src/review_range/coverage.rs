@@ -242,13 +242,7 @@ fn evaluate_repo(repo_id: &str, rows: &ReviewCoverageRows, facts: &CommitFacts) 
     let mut open_finding_ids = Vec::new();
     let mut blocking_open = false;
     for finding in &rows.findings {
-        let resolved = candidate.is_some_and(|candidate| {
-            rows.resolutions.iter().any(|resolution| {
-                resolution.finding_id == finding.id
-                    && facts.is_ancestor(&resolution.anchor_commit, candidate)
-            })
-        });
-        if resolved {
+        if finding_resolved(rows, facts, &finding.id) {
             continue;
         }
         let count = match finding.severity {
@@ -346,6 +340,51 @@ fn evaluate_repo(repo_id: &str, rows: &ReviewCoverageRows, facts: &CommitFacts) 
     }
 }
 
+fn finding_resolved(rows: &ReviewCoverageRows, facts: &CommitFacts, finding_id: &str) -> bool {
+    !facts.candidate.is_empty()
+        && rows.resolutions.iter().any(|resolution| {
+            resolution.finding_id == finding_id
+                && facts.is_ancestor(&resolution.anchor_commit, &facts.candidate)
+        })
+}
+
+/// Listing findings only needs resolution ancestry. Never use these partial
+/// facts for coverage, checkpoint admission, integration or Gate evaluation.
+async fn collect_resolution_ancestry(
+    repo_path: &Path,
+    rows: &ReviewCoverageRows,
+    facts: &mut CommitFacts,
+) -> Result<()> {
+    let candidate = facts.candidate.as_str();
+    if !git::commit_exists(repo_path, candidate).await? {
+        return Ok(());
+    }
+    let anchors: BTreeSet<_> = rows
+        .resolutions
+        .iter()
+        .map(|r| r.anchor_commit.as_str())
+        .filter(|anchor| *anchor != candidate)
+        .collect();
+    let mut reachable = BTreeSet::new();
+    if anchors.len() > 1 {
+        for commit in git::recent_reachable_commits(repo_path, candidate).await? {
+            if anchors.contains(commit.as_str()) {
+                reachable.insert(commit);
+            }
+        }
+    }
+    for anchor in anchors {
+        if !reachable.contains(anchor)
+            && git::commit_exists(repo_path, anchor).await?
+            && git::is_ancestor(repo_path, anchor, candidate).await?
+        {
+            reachable.insert(anchor.to_owned());
+        }
+    }
+    facts.ancestors_of.insert(candidate.to_owned(), reachable);
+    Ok(())
+}
+
 /// The oldest checkpoint in one of the wanted states.
 fn first_checkpoint<'a>(
     rows: &'a ReviewCoverageRows,
@@ -426,6 +465,12 @@ fn latest_integrated_head(rows: &ReviewCoverageRows) -> Option<&str> {
         .map(|(_, after)| after)
 }
 
+fn listing_candidate(rows: &ReviewCoverageRows) -> &str {
+    latest_integrated_head(rows)
+        .or_else(|| rows.base.as_ref().map(|base| base.base_commit.as_str()))
+        .unwrap_or_default()
+}
+
 pub struct ReviewCoverageService {
     db: Arc<SqliteDb>,
     workspace_root: PathBuf,
@@ -447,6 +492,33 @@ impl ReviewCoverageService {
         .await?)
     }
 
+    /// Read-only listing projection. The same candidate and resolution
+    /// predicate as full coverage, without walking every historical range.
+    pub async fn finding_openness(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+    ) -> Result<BTreeMap<String, bool>> {
+        let rows = self.db.load_review_coverage_rows(task_id, repo_id).await?;
+        let candidate = listing_candidate(&rows);
+        let mut facts = CommitFacts {
+            candidate: candidate.to_owned(),
+            ..CommitFacts::default()
+        };
+        if rows.base.is_some() && !candidate.is_empty() && !rows.resolutions.is_empty() {
+            let repo = RepoRepo::get_by_id(&*self.db, repo_id)
+                .await?
+                .ok_or_else(|| ServiceError::not_found("repo", repo_id.to_owned()))?;
+            let source = resolve_repo_source(&repo, &self.workspace_root).await?;
+            collect_resolution_ancestry(Path::new(&source), &rows, &mut facts).await?;
+        }
+        Ok(rows
+            .findings
+            .iter()
+            .map(|f| (f.id.clone(), !finding_resolved(&rows, &facts, &f.id)))
+            .collect())
+    }
+
     /// Coverage of one repository for `candidate`, or for the latest integrated
     /// head (the base when nothing was integrated).
     pub async fn compute(
@@ -456,10 +528,7 @@ impl ReviewCoverageService {
         candidate: Option<&str>,
     ) -> Result<RepoCoverage> {
         let rows = self.db.load_review_coverage_rows(task_id, repo_id).await?;
-        let candidate = candidate
-            .or_else(|| latest_integrated_head(&rows))
-            .or_else(|| rows.base.as_ref().map(|base| base.base_commit.as_str()))
-            .unwrap_or_default();
+        let candidate = candidate.unwrap_or_else(|| listing_candidate(&rows));
         let facts = self.facts(repo_id, &rows, candidate).await?;
         Ok(evaluate_repo(repo_id, &rows, &facts))
     }

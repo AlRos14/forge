@@ -374,6 +374,9 @@ pub struct ReviewFindingResponse {
 pub struct ListReviewFindingsResponse {
     pub items: Vec<ReviewFindingResponse>,
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_findings: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
