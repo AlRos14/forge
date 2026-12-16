@@ -1,3 +1,6 @@
+import { AcceptanceEditor } from './acceptance-panel'
+import { type CheckDraft, buildEnvelope, draftState, readPins } from './acceptance-checks'
+import { useProgressText } from '@/components/work-progress'
 import { isPriorRangeQuestion } from './human-decision-summary'
 import { isCorrectionBudgetFailure, openTaskControl } from './saved-triage-recovery-panel'
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
@@ -12,6 +15,7 @@ import {
   useRequestTaskCoordinationTurn,
   useTaskCoordinationPlanQuery,
   useTaskCoordinationQuery,
+  useProjectValidationChecksQuery,
   useTaskCoordinationRequestQuery,
   useTaskHumanDecisionsQuery,
   useTaskReviewFindingsQuery,
@@ -203,6 +207,25 @@ export function TaskCoordinationPanel({
   )
   const query = useTaskCoordinationQuery(task.id)
   const overview = query.data
+  const label = useProgressText()
+  const [checkDraft, setCheckDraft] = useState<CheckDraft>()
+  const canEditChecks = Boolean(
+    canManageLimits && task.repo_id && overview && canEditTaskCoordinationAuthorization(overview),
+  )
+  const catalog = useProjectValidationChecksQuery(canEditChecks ? task.project_id : '', 'active')
+  const checks = overview
+    ? draftState(task, overview, catalog.isError ? undefined : catalog.data?.items, checkDraft)
+    : null
+  const restricted = Boolean(
+    overview && readPins(overview.envelope)?.some((p) => p.definition_id) && !canManageLimits,
+  )
+  const preventSave =
+    !checks ||
+    restricted ||
+    checks.unreadable ||
+    checks.conflict ||
+    (checks.dirty && !canEditChecks) ||
+    (canEditChecks && checks.invalid)
   const latestRequestIsTyped = isTypedCoordinationRequest(overview?.latest_request)
   const planQuery = useTaskCoordinationPlanQuery(
     task.id,
@@ -491,7 +514,8 @@ export function TaskCoordinationPanel({
   )
 
   async function authorizeCoordination() {
-    if (!overview || !canEditCoordinationAuthorization || !selectedCoordinator) return
+    if (!overview || !canEditCoordinationAuthorization || !selectedCoordinator || preventSave)
+      return
     setActionError(null)
     try {
       await authorize.mutateAsync({
@@ -502,10 +526,11 @@ export function TaskCoordinationPanel({
           mode,
           coordinator_task_role_id: selectedCoordinator.role.id,
           coordinator_actor: selectedCoordinator.member.actor_ref,
-          envelope: null,
+          envelope: buildEnvelope(overview, checks.pins, checks.dirty),
           idempotency_key: newIdempotencyKey(),
         },
       })
+      setCheckDraft(undefined)
       toast.success('Task coordination authorization saved')
     } catch (error) {
       const message = getApiErrorMessage(error, 'Task coordination could not be authorized')
@@ -514,8 +539,17 @@ export function TaskCoordinationPanel({
     }
   }
 
+  const needsSave = Boolean(
+    overview &&
+    (checks?.dirty ||
+      !plannedModeIsAuthorized ||
+      overview.blockers.some((blocker) => blocker.code === 'coordination.authorization_stale') ||
+      overview.mode !== mode ||
+      selectedCoordinator?.value !== currentCoordinatorValue),
+  )
   async function requestPlan(event?: FormEvent<HTMLFormElement>) {
     event?.preventDefault()
+    if (!checks || (needsSave && preventSave)) return
     if (
       !overview ||
       batchScopedCoordination ||
@@ -528,24 +562,21 @@ export function TaskCoordinationPanel({
       return
     setActionError(null)
     try {
-      const authorization =
-        !plannedModeIsAuthorized ||
-        overview.blockers.some((blocker) => blocker.code === 'coordination.authorization_stale') ||
-        overview.mode !== mode ||
-        selectedCoordinator.value !== currentCoordinatorValue
-          ? await authorize.mutateAsync({
-              taskId: task.id,
-              body: {
-                expected_task_version: overview.task_version,
-                expected_coordination_version: overview.authorization_version,
-                mode,
-                coordinator_task_role_id: selectedCoordinator.role.id,
-                coordinator_actor: selectedCoordinator.member.actor_ref,
-                envelope: null,
-                idempotency_key: newIdempotencyKey(),
-              },
-            })
-          : overview
+      const authorization = needsSave
+        ? await authorize.mutateAsync({
+            taskId: task.id,
+            body: {
+              expected_task_version: overview.task_version,
+              expected_coordination_version: overview.authorization_version,
+              mode,
+              coordinator_task_role_id: selectedCoordinator.role.id,
+              coordinator_actor: selectedCoordinator.member.actor_ref,
+              envelope: buildEnvelope(overview, checks.pins, checks.dirty),
+              idempotency_key: newIdempotencyKey(),
+            },
+          })
+        : overview
+      if (needsSave) setCheckDraft(undefined)
       const response = await requestTurn.mutateAsync({
         taskId: task.id,
         body: {
@@ -1178,6 +1209,18 @@ export function TaskCoordinationPanel({
                 </label>
               ))}
             </fieldset>
+            {canEditChecks && checks ? (
+              <AcceptanceEditor
+                task={task}
+                overview={overview}
+                selection={checks}
+                loading={catalog.isLoading}
+                error={catalog.isError}
+                change={setCheckDraft}
+              />
+            ) : restricted ? (
+              <p>{label('checksOwner')}</p>
+            ) : null}
             <details className="text-xs text-muted-foreground">
               <summary className="w-fit cursor-pointer">
                 Current coordination limits and team snapshot
@@ -1201,7 +1244,7 @@ export function TaskCoordinationPanel({
             <Button
               size="sm"
               onClick={() => void authorizeCoordination()}
-              disabled={!selectedCoordinator || authorize.isPending}
+              disabled={!selectedCoordinator || authorize.isPending || preventSave}
               className={overview.mode === 'manual' ? 'hidden' : undefined}
             >
               {authorize.isPending ? 'Saving authorization…' : 'Save authorization'}
@@ -1293,7 +1336,12 @@ export function TaskCoordinationPanel({
             <Button
               size="sm"
               type="submit"
-              disabled={!objective.trim() || requestTurn.isPending || authorize.isPending}
+              disabled={
+                !objective.trim() ||
+                requestTurn.isPending ||
+                authorize.isPending ||
+                (needsSave && preventSave)
+              }
             >
               {requestTurn.isPending || authorize.isPending ? 'Preparing plan…' : 'Prepare plan'}
             </Button>

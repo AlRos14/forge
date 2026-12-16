@@ -164,6 +164,21 @@ review and review may be required even when no validation command exists.
 
 ### Executable acceptance criteria
 
+Open **Task → Overview → Acceptance checks**. **Project catalog** links
+to the project's validation settings. **Choose checks** opens the Task
+authorization editor when the owner or admin can edit that authorization.
+Select up to eight checks, read the command and repository, and describe
+what needs to be true. Save the authorization, or prepare the first plan
+with these settings. Forge preserves other envelope fields. An active
+batch retains its own authorization.
+
+An unselected check does not run. Each selected entry shows the trigger
+and available evidence. A completed request can contain a failed run.
+After integration the overview matches the repository commit, definition,
+authorization version and run provenance in the most recent 100 requests.
+Missing evidence stays pending. The scheduler uses durable records without
+the UI page limit. On-demand results identify the actual commit checked.
+
 A Project owner or admin publishes a trusted check in Project settings and
 chooses an exact version in Task authorization. Define the expected behaviour,
 a negative case, the verifier and any separate operational proof. Commands

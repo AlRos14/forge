@@ -246,7 +246,8 @@ impl ValidationService {
         if let Some(catalog) = catalog.as_ref() {
             // Exact requests remain idempotent. A different authorization or
             // trigger cannot accidentally reuse another request's terminal run.
-            config_summary["check_request_id"] = serde_json::Value::String(catalog.check_request_id.clone());
+            config_summary["check_request_id"] =
+                serde_json::Value::String(catalog.check_request_id.clone());
             config_summary["definition_digest"] =
                 serde_json::Value::String(catalog.definition_digest.clone());
         }
@@ -771,7 +772,11 @@ where
 fn catalog_environment() -> Vec<(String, String)> {
     ["LANG", "LC_ALL", "PATH", "TZ"]
         .into_iter()
-        .filter_map(|name| std::env::var(name).ok().map(|value| (name.to_owned(),value)))
+        .filter_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| (name.to_owned(), value))
+        })
         .collect()
 }
 

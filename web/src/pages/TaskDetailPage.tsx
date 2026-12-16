@@ -55,6 +55,7 @@ import { MarkdownEditor, MarkdownView } from '@/components/ui/markdown-editor'
 import { getApiErrorMessage } from '@/lib/api-error'
 import { useAuthStore } from '@/stores/auth'
 import { TaskTerminalPanel } from '@/components/task-detail/task-terminal-panel'
+import {AcceptanceSummary} from '@/components/task-detail/acceptance-panel'
 import { TaskHumanDecisionsPanel } from '@/components/task-detail/task-human-decisions-panel'
 import { TaskWorkManagement } from '@/components/task-detail/task-work-management'
 import { TaskRepositoryPanel } from '@/components/task-detail/task-repository-panel'
@@ -954,6 +955,10 @@ export function TaskDetailPage({
           <div className={`min-w-0 ${coordinatorBudgetExhausted ? '' : 'lg:col-span-2'}`}>
             <TaskHumanDecisionsPanel task={task} members={members} />
           </div>
+          {task.repo_id&&coordination?<AcceptanceSummary key={task.id} task={task} overview={coordination} canManage={canManageAutonomy} onEdit={()=>{
+            if(!showPrimaryCoordinationControls)setHistoryTask(taskId)
+            requestAnimationFrame(()=>openTaskControl('task-check-editor'))
+          }}/>:null}
           <div className="min-w-0 lg:col-span-2">
             <TaskRetryExhaustionsPanel
               key={`retry:${task.id}`}

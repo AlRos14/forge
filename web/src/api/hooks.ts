@@ -881,10 +881,23 @@ export function useValidationsQuery(taskId: string) {
 export function useProjectValidationChecksQuery(projectId: string, state?: ValidationCheckState) {
   return useQuery({
     queryKey: [...qk.projectValidationChecks(projectId), state ?? 'all'] as const,
-    queryFn: () =>
-      apiFetch<ValidationCheckListResponse>(
-        `/projects/${projectId}/validation-checks${state ? `?state=${state}` : ''}`,
-      ),
+    queryFn: async ({ signal }): Promise<ValidationCheckListResponse> => {
+      const items: ValidationCheckDefinitionResponse[] = []
+      const seen = new Set<string>()
+      let cursor: string | undefined
+      do {
+        const page = await apiFetch<ValidationCheckListResponse>(
+          `/projects/${projectId}/validation-checks`,
+          { signal, search: { state, limit: 100, cursor } },
+        )
+        items.push(...page.items)
+        cursor = page.next_cursor ?? undefined
+        if (cursor && seen.has(cursor)) throw new Error('Validation catalog cursor repeated')
+        if (cursor) seen.add(cursor)
+      } while (cursor)
+      return { items, next_cursor: null }
+    },
+    staleTime: 30_000,
     enabled: Boolean(projectId),
   })
 }
@@ -919,7 +932,9 @@ export function useTaskValidationCheckRequestsQuery(taskId: string) {
   return useQuery({
     queryKey: qk.taskValidationCheckRequests(taskId),
     queryFn: () =>
-      apiFetch<ValidationCheckRequestListResponse>(`/tasks/${taskId}/validation-check-requests`),
+      apiFetch<ValidationCheckRequestListResponse>(`/tasks/${taskId}/validation-check-requests`, {
+        search: { limit: 100 },
+      }),
     enabled: Boolean(taskId),
     staleTime: 10_000,
     refetchInterval: (query) =>

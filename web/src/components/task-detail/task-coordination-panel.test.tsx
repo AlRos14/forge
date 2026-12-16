@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/api/hooks', () => ({
+  useProjectValidationChecksQuery: () => ({ data: { items: [] } }),
   useTaskCoordinationQuery: () => ({
     data: mocks.state.overview,
     isLoading: false,

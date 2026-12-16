@@ -429,10 +429,17 @@ impl CoordinationEnvelope {
         let mut seen = HashSet::new();
         let mut digests = HashMap::new();
         for pin in &self.validation_checks {
-            if pin.definition_id.as_ref().is_some_and(|id| id.trim().is_empty() || id.len() > 128)
-                || pin.criterion.as_ref().is_some_and(|item| item.trim().is_empty() || item.len() > 512 || item.contains('\0'))
-                || (pin.before_review && (pin.definition_id.is_none() || pin.criterion.is_none()
-                    || pin.trigger != db::EnvelopeCheckTrigger::AfterIntegration))
+            if pin
+                .definition_id
+                .as_ref()
+                .is_some_and(|id| id.trim().is_empty() || id.len() > 128)
+                || pin.criterion.as_ref().is_some_and(|item| {
+                    item.trim().is_empty() || item.len() > 512 || item.contains('\0')
+                })
+                || (pin.before_review
+                    && (pin.definition_id.is_none()
+                        || pin.criterion.is_none()
+                        || pin.trigger != db::EnvelopeCheckTrigger::AfterIntegration))
             {
                 return Err(unsupported_item("Before-review checks require an exact definition, after_integration and a criterion of 1–512 bytes"));
             }
@@ -483,7 +490,13 @@ impl CoordinationEnvelope {
                 ).bind(ctx.task_id).bind(ctx.project_id).bind(id).bind(&pin.check_key)
                   .bind(&pin.definition_digest).fetch_one(ctx.db.pool()).await?;
                 if !active {
-                    return Err(coordination_error("validation.check_stale_pin",format!("Check {} is not active in a writable Task repository",pin.check_key)));
+                    return Err(coordination_error(
+                        "validation.check_stale_pin",
+                        format!(
+                            "Check {} is not active in a writable Task repository",
+                            pin.check_key
+                        ),
+                    ));
                 }
                 continue;
             }
@@ -7221,7 +7234,10 @@ mod tests {
         assert!(exact.validate().is_err());
         exact.validation_checks[0].definition_id = Some("id".into());
         exact.validation_checks[0].criterion = Some("Reject invalid state".into());
-        assert!(exact.validate().is_err(), "on-request must never gate automatic review");
+        assert!(
+            exact.validate().is_err(),
+            "on-request must never gate automatic review"
+        );
         exact.validation_checks[0].trigger = db::EnvelopeCheckTrigger::AfterIntegration;
         exact.validate().unwrap();
         exact.validation_checks[0].criterion = Some(" ".into());

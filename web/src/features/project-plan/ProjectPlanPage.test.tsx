@@ -470,6 +470,42 @@ describe('ProjectPlanPage', () => {
     })
   })
 
+  it('previews indirect dependencies across phases and leaves authorization explicit', () => {
+    const { authorize } = setupPage(
+      graph({
+        nodes: [
+          planNode('a', 'Foundation', { phase: 'build' }),
+          planNode('b', 'Bridge', { phase: 'prep', lifecycle_state: 'done', parallel_level: 1 }),
+          planNode('c', 'Release', { phase: 'release', parallel_level: 2 }),
+          planNode('d', 'Unrelated', { phase: 'release' }),
+        ],
+        edges: [
+          { predecessor_key: 'a', successor_key: 'b', inferred: false, source_ids: [] },
+          { predecessor_key: 'b', successor_key: 'c', inferred: true, source_ids: [] },
+        ],
+      }),
+    )
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter by phase' }), {
+      target: { value: 'release' },
+    })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Plan up to a task' }), {
+      target: { value: 'c' },
+    })
+    const apply = screen.getByRole('button', { name: 'Replace selection' })
+    fireEvent.click(apply)
+    expect(
+      screen.getByRole('button', { name: 'Authorize 2 selected' }).hasAttribute('disabled'),
+    ).toBe(false)
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Include the goal' }))
+    fireEvent.click(apply)
+    expect(authorize.mutate).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize 1 selected' }))
+    expect(authorize.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ task_ids: ['task-a'] }),
+      expect.anything(),
+    )
+  })
+
   it('authorizes the explicitly selected phase slice with a separate Task concurrency cap', () => {
     const { authorize } = setupPage(
       graph({

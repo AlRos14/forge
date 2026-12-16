@@ -106,21 +106,39 @@ pub(crate) async fn ready_for_automatic_review(
     workspace_id: &str,
     head: &str,
 ) -> Result<bool> {
-    let Some(c) = TaskCoordinationRepo::get_task_coordination(db, &task.id).await?
+    let Some(c) = TaskCoordinationRepo::get_task_coordination(db, &task.id)
+        .await?
         .filter(|c| c.revoked_at.is_none() && c.mode != TaskCoordinationMode::Manual)
-    else { return Ok(true); };
+    else {
+        return Ok(true);
+    };
     if !c.envelope_json.contains("before_review") {
         return Ok(true);
     }
     let envelope: CoordinationEnvelope = serde_json::from_str(&c.envelope_json)
         .map_err(|_| crate::ServiceError::invalid_operation("Cannot read validation checks"))?;
     let mut ready = true;
-    for pin in envelope.validation_checks.iter().filter(|pin| pin.before_review) {
-        let Some(id) = &pin.definition_id else {return Ok(false)};
-        let Some(definition) = db::ValidationCatalogRepo::get_validation_check_definition(db,id).await?
-            .filter(|d| d.project_id == task.project_id && d.definition_digest == pin.definition_digest)
-        else {return Ok(false)};
-        if definition.repo_id.as_deref().is_some_and(|id| id != repo_id) {
+    for pin in envelope
+        .validation_checks
+        .iter()
+        .filter(|pin| pin.before_review)
+    {
+        let Some(id) = &pin.definition_id else {
+            return Ok(false);
+        };
+        let Some(definition) = db::ValidationCatalogRepo::get_validation_check_definition(db, id)
+            .await?
+            .filter(|d| {
+                d.project_id == task.project_id && d.definition_digest == pin.definition_digest
+            })
+        else {
+            return Ok(false);
+        };
+        if definition
+            .repo_id
+            .as_deref()
+            .is_some_and(|id| id != repo_id)
+        {
             continue;
         }
         if c.team_stale || definition.state != db::ValidationCheckState::Active {
@@ -146,17 +164,35 @@ pub(crate) async fn ready_for_automatic_review(
         // The integration notification can race the scheduler or be lost on
         // restart. Replay only the current authorized subject, idempotently.
         if let Some(event_bus) = bus {
-            crate::validation_check_runner::enqueue_bound_check(db, event_bus,
+            if let Err(error) = crate::validation_check_runner::enqueue_bound_check(
+                db,
+                event_bus,
                 EnqueueCheckRequest {
-                    task_id: task.id.clone(), repo_id:repo_id.to_owned(),
-                    check_key:pin.check_key.clone(),
-                    trigger:ValidationCheckRequestTrigger::AfterIntegration,
-                    subject_kind:ValidationCheckSubjectKind::TaskIntegration,
-                    subject_id:task.id.clone(), subject_version:task.version,
-                    baseline:false, requested_by_request_id:None, requested_by_execution_id:None,reason:None,
+                    task_id: task.id.clone(),
+                    repo_id: repo_id.to_owned(),
+                    check_key: pin.check_key.clone(),
+                    trigger: ValidationCheckRequestTrigger::AfterIntegration,
+                    subject_kind: ValidationCheckSubjectKind::TaskIntegration,
+                    subject_id: task.id.clone(),
+                    subject_version: task.version,
+                    baseline: false,
+                    requested_by_request_id: None,
+                    requested_by_execution_id: None,
+                    reason: None,
                 },
-                Some((c.authorization_version,workspace_id,head)),
-            ).await?;
+                Some((c.authorization_version, workspace_id, head)),
+            )
+            .await
+            {
+                // A stale candidate or a busy workspace delays only this repository.
+                tracing::warn!(
+                    task_id = %task.id,
+                    repo_id,
+                    check_key = %pin.check_key,
+                    %error,
+                    "cannot enqueue the check required before automatic review"
+                );
+            }
         }
     }
     Ok(ready)

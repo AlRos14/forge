@@ -1,6 +1,7 @@
 import { useMemo, useRef, useState } from 'react'
 import { ArrowClockwise, GitBranch, Pause, Play, Prohibit } from '@phosphor-icons/react'
 import { Link } from '@tanstack/react-router'
+import { useProgressText } from '@/components/work-progress'
 import { useTranslation } from 'react-i18next'
 import { useMembersQuery, useProjectQuery } from '@/api/hooks'
 import { ErrorBanner } from '@/components/error-banner'
@@ -39,6 +40,25 @@ const NON_REPLANNABLE_LIFECYCLES = new Set([
 
 function isBatchTaskSelectable(node: PlanNode) {
   return !NON_REPLANNABLE_LIFECYCLES.has(node.lifecycle_state)
+}
+
+function taskChain(goal: string, includeGoal: boolean, edges: ProjectPlanEdge[]) {
+  const incoming = new Map<string, string[]>()
+  for (const { predecessor_key: from, successor_key: to } of edges) {
+    const parents = incoming.get(to) ?? []
+    parents.push(from)
+    incoming.set(to, parents)
+  }
+  const keys = new Set<string>()
+  const pending = [goal]
+  while (pending.length) {
+    const key = pending.pop()!
+    if (keys.has(key)) continue
+    keys.add(key)
+    pending.push(...(incoming.get(key) ?? []))
+  }
+  if (!includeGoal) keys.delete(goal)
+  return keys
 }
 
 function humanize(value: string) {
@@ -389,7 +409,7 @@ function TaskNodeCard({
   return (
     <article
       aria-labelledby={`project-plan-node-${node.task_id}`}
-      className="absolute flex flex-col overflow-y-auto rounded-lg border border-border-subtle bg-card p-3 shadow-sm"
+      className={`absolute flex flex-col overflow-y-auto rounded-lg border bg-card p-3 shadow-sm ${selected ? 'border-primary ring-2 ring-primary/40' : 'border-border-subtle'}`}
       style={{ left: x, top: y, width: NODE_WIDTH, height: NODE_HEIGHT }}
     >
       <div className="flex min-w-0 items-start gap-2">
@@ -501,6 +521,10 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
   const projectQuery = useProjectQuery(projectId)
   const membersQuery = useMembersQuery(projectId)
   const mutations = useProjectPlanMutations(projectId)
+  const progress = useProgressText()
+  const [goal, setGoal] = useState('')
+  const [includeGoal, setIncludeGoal] = useState(true)
+  const [selectionVersion, setSelectionVersion] = useState<number>()
   const [phaseFilter, setPhaseFilter] = useState('__all__')
   const [selectedTaskIds, setSelectedTaskIds] = useState<Set<string>>(() => new Set())
   const [parallelLimit, setParallelLimit] = useState('1')
@@ -533,6 +557,16 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
     phaseFilter === '__all__'
       ? nodes
       : nodes.filter((node) => (node.phase?.trim() || '') === phaseFilter)
+  const target = nodes.find((node) => node.key === goal)
+  const chain = target ? taskChain(target.key, includeGoal, graph?.edges ?? []) : new Set<string>()
+  const preview = nodes.filter((n) => chain.has(n.key))
+  const candidates = preview.filter(isBatchTaskSelectable)
+  const selectionStale = selectedTaskIds.size > 0 && selectionVersion !== graph?.version
+  const selectedKeys = new Set(
+    visibleNodes
+      .filter((n) => selectedTaskIds.has(n.task_id) && isBatchTaskSelectable(n))
+      .map((n) => n.key),
+  )
   const selectableNodes = nodes.filter(isBatchTaskSelectable)
   const visibleSelectableNodes = visibleNodes.filter(isBatchTaskSelectable)
   const visibleNodeIds = new Set(visibleNodes.map((node) => node.key))
@@ -620,7 +654,7 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
   }
 
   const authorizeSelected = () => {
-    if (!graph || selectedVisibleIds.length === 0) return
+    if (!graph || selectionStale || selectedVisibleIds.length === 0) return
     const maxParallelTasks = Number(parallelLimit)
     if (!Number.isInteger(maxParallelTasks) || maxParallelTasks < 1) return
     const taskIds = [...selectedVisibleIds].sort()
@@ -658,6 +692,7 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
   }
 
   const toggleTask = (taskId: string) => {
+    if (!selectedTaskIds.size) setSelectionVersion(graph?.version)
     setSelectedTaskIds((current) => {
       const next = new Set(current)
       if (next.has(taskId)) next.delete(taskId)
@@ -667,6 +702,7 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
   }
 
   const toggleVisibleSelection = () => {
+    if (!selectedTaskIds.size) setSelectionVersion(graph?.version)
     const visibleIds = visibleSelectableNodes.map((node) => node.task_id)
     const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedTaskIds.has(id))
     setSelectedTaskIds((current) => {
@@ -901,6 +937,80 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
 
             {canManageBatch ? (
               <Card className="space-y-3 p-4">
+                <div className="space-y-2 border-b pb-3 text-sm">
+                  <div className="flex flex-wrap items-end gap-3">
+                    <label className="flex min-w-0 flex-1 flex-col gap-1 font-medium">
+                      {progress('goalTitle')}
+                      <select
+                        className="h-9 min-w-48 max-w-full truncate rounded-md border bg-background px-2 font-normal"
+                        value={target?.key ?? ''}
+                        onChange={(e) => setGoal(e.target.value)}
+                      >
+                        <option value="">{progress('goalChoose')}</option>
+                        {nodes.map((n) => (
+                          <option key={n.key} value={n.key}>
+                            {n.phase ? n.phase + ' · ' : ''}
+                            {n.title}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex h-9 items-center gap-2">
+                      <input
+                        type="checkbox"
+                        className="accent-primary"
+                        checked={includeGoal}
+                        onChange={(e) => setIncludeGoal(e.target.checked)}
+                      />
+                      {progress('goalInclude')}
+                    </label>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={!candidates.length || mutations.authorize.isPending}
+                      onClick={() => {
+                        setPhaseFilter('__all__')
+                        setSelectionVersion(graph.version)
+                        setSelectedTaskIds(new Set(candidates.map((n) => n.task_id)))
+                      }}
+                    >
+                      {progress('goalSelect')}
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{progress('goalExplain')}</p>
+                  {target ? (
+                    <div className="space-y-1 text-xs">
+                      <p aria-live="polite" className="font-medium">
+                        {progress('goalPreview', {
+                          count: candidates.length,
+                          excluded: preview.length - candidates.length,
+                        })}
+                      </p>
+                      <ol className="flex max-h-36 flex-wrap gap-1 overflow-y-auto">
+                        {preview
+                          .sort((a, b) => a.parallel_level - b.parallel_level)
+                          .map((n) => (
+                            <li
+                              key={n.key}
+                              className={
+                                isBatchTaskSelectable(n)
+                                  ? 'rounded bg-primary/10 px-2 py-1'
+                                  : 'rounded bg-muted px-2 py-1 text-muted-foreground'
+                              }
+                            >
+                              {n.title} · {humanize(n.lifecycle_state)}
+                            </li>
+                          ))}
+                      </ol>
+                    </div>
+                  ) : null}
+                  {selectionStale ? (
+                    <p role="alert" className="text-destructive">
+                      {progress('goalChanged')}
+                    </p>
+                  ) : null}
+                </div>
                 <div className="flex flex-wrap items-end justify-between gap-3">
                   <div>
                     <h3 className="text-sm font-semibold">{t('projectPlan.authorizeTitle')}</h3>
@@ -928,6 +1038,7 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
                       type="button"
                       size="sm"
                       disabled={
+                        selectionStale ||
                         selectedVisibleIds.length === 0 ||
                         !Number.isInteger(Number(parallelLimit)) ||
                         Number(parallelLimit) < 1 ||
@@ -1031,7 +1142,19 @@ export function ProjectPlanPage({ projectId }: { projectId: string }) {
                                 ? 'url(#project-plan-arrow-inferred)'
                                 : 'url(#project-plan-arrow)'
                             }
-                            strokeWidth="2"
+                            strokeWidth={
+                              selectedKeys.has(edge.predecessor_key) &&
+                              selectedKeys.has(edge.successor_key)
+                                ? 4
+                                : 2
+                            }
+                            opacity={
+                              !selectedKeys.size ||
+                              (selectedKeys.has(edge.predecessor_key) &&
+                                selectedKeys.has(edge.successor_key))
+                                ? 1
+                                : 0.35
+                            }
                           />
                         ) : null
                       })}

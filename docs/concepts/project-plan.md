@@ -12,8 +12,8 @@ with source provenance. Humans do not have to author JSON.
 **Plan** counts tasks with lifecycle `done` against all non-cancelled tasks
 registered in Forge. Cancelled tasks remain available in history. Readiness
 for a new launch is separate from ongoing work, delivery and the number of
-running executions. Phase and status filters are for reading progress.
-They never change the batch selection or its authorization.
+running executions. Progress filters change what you see. In the batch
+panel, the phase filter limits authorization to visible selected tasks.
 
 Open a task to see its **Task progress** breakdown. Both pages count planned
 work across materialized plans. A one-item integration recovery therefore
@@ -56,6 +56,15 @@ proposal records the plan and creates or maps Tasks; it never authorizes worker
 activity.
 
 ## Batch authorization and readiness
+
+Use **Plan up to a task** to preview a goal and its direct and indirect
+dependencies, including inferred edges across phases. Clear **Include the
+goal** for prerequisites alone. The preview lists skipped tasks by status.
+**Replace selection** shows all phases and selects only eligible tasks.
+Selected cards and their connecting edges are highlighted. Adjust the
+selection and concurrency before choosing **Authorize**. A graph version
+change requires clearing or replacing the selection first. Previewing a
+chain cannot start work, change the DAG or publish a pull request.
 
 A current Project owner or admin explicitly authorizes a selected phase or Task
 batch and sets `max_parallel_tasks`. That cap is independent of WorkUnit slots.

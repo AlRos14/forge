@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Project Plan can preview all dependencies of a goal across phases and
+  select eligible tasks with or without the goal before batch authorization.
+  Task Overview links to the check catalog and the authorization editor.
+
 - Task validation pins can bind a catalog definition ID and an acceptance
   criterion. Owners can opt into checking the integrated revision before
   automatic review. A failed check leaves review and merge authority intact.

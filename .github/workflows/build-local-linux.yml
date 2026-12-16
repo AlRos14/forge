@@ -87,7 +87,9 @@ jobs:
       - name: Acceptance checks and validation runner
         env:
           FORGE_SKIP_WEB_BUILD: '1'
-        run: cargo test --locked -p services --lib validation_check_runner_
+        run: |
+          cargo test --locked -p services --lib validation_catalog_envelope_pins_
+          cargo test --locked -p services --lib validation_check_runner_
       - name: Resolved correction queue, autonomy and retry receipts
         env:
           FORGE_SKIP_WEB_BUILD: '1'
