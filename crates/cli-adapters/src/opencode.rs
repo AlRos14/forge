@@ -36,7 +36,11 @@ struct RunningExecution {
 }
 
 impl RunningExecution {
-    async fn quiet_heartbeat(&self, quiet_for: Duration, writer: &mut LogWriter) -> std::io::Result<bool> {
+    async fn quiet_heartbeat(
+        &self,
+        quiet_for: Duration,
+        writer: &mut LogWriter,
+    ) -> std::io::Result<bool> {
         if quiet_for >= OPENCODE_QUIET_WINDOW || self.cancelled.load(Ordering::SeqCst) {
             return Ok(false);
         }
@@ -529,7 +533,9 @@ impl HarnessAdapter for OpencodeAdapter {
             child: child_arc.clone(),
             cancelled: cancelled.clone(),
         };
-        if let Err(registration_error) = self.insert_execution(ctx.execution_id.clone(), running.clone()) {
+        if let Err(registration_error) =
+            self.insert_execution(ctx.execution_id.clone(), running.clone())
+        {
             let cleanup_result = {
                 let mut child = child_arc.lock().await;
                 crate::command::kill_group_and_wait(&mut child).await
@@ -566,10 +572,14 @@ impl HarnessAdapter for OpencodeAdapter {
             .await?;
 
         let stream_result = stream_run_output(
-            stdout, stderr, &mut writer, &running,
+            stdout,
+            stderr,
+            &mut writer,
+            &running,
             Duration::from_secs(ctx.heartbeat_interval_seconds.clamp(1, 60)),
             !project_copilot && !ctx.availability_probe,
-        ).await;
+        )
+        .await;
         let status_result = {
             let mut child = child_arc.lock().await;
             crate::command::kill_group_and_wait(&mut child).await
@@ -2170,8 +2180,10 @@ mod tests {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .arg("-c")
-            .arg(r#"while [ ! -f done ]; do sleep 0.05; done
-printf '%s\n' '{"type":"text","sessionID":"ses_quiet","part":{"type":"text","text":"done"}}'"#);
+            .arg(
+                r#"while [ ! -f done ]; do sleep 0.05; done
+printf '%s\n' '{"type":"text","sessionID":"ses_quiet","part":{"type":"text","text":"done"}}'"#,
+            );
         let mut child = ProcessGroupChild::spawn(&mut command).unwrap();
         let stdout = child.inner().stdout.take().unwrap();
         let stderr = child.inner().stderr.take().unwrap();
@@ -2193,16 +2205,39 @@ printf '%s\n' '{"type":"text","sessionID":"ses_quiet","part":{"type":"text","tex
         };
         let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                stream_run_output(stdout, stderr, &mut writer, &running, Duration::from_millis(50), true),
+                stream_run_output(
+                    stdout,
+                    stderr,
+                    &mut writer,
+                    &running,
+                    Duration::from_millis(50),
+                    true
+                ),
                 progress
             )
-        }).await.expect("quiet CLI has a heartbeat and resumes output");
+        })
+        .await
+        .expect("quiet CLI has a heartbeat and resumes output");
         let result = result.unwrap();
         assert_eq!(result.assistant_output.as_deref(), Some("done"));
         assert_eq!(result.agent_session_id.as_deref(), Some("ses_quiet"));
-        assert!(running.child.lock().await.wait_leader().await.unwrap().success());
+        assert!(
+            running
+                .child
+                .lock()
+                .await
+                .wait_leader()
+                .await
+                .unwrap()
+                .success()
+        );
         running.child.lock().await.kill_and_wait().await.unwrap();
-        assert!(!running.quiet_heartbeat(Duration::from_secs(1), &mut writer).await.unwrap());
+        assert!(
+            !running
+                .quiet_heartbeat(Duration::from_secs(1), &mut writer)
+                .await
+                .unwrap()
+        );
     }
 
     #[cfg(unix)]
@@ -2212,14 +2247,31 @@ printf '%s\n' '{"type":"text","sessionID":"ses_quiet","part":{"type":"text","tex
         let mut command = tokio::process::Command::new("sleep");
         command.arg("60");
         let running = RunningExecution {
-            child: Arc::new(AsyncMutex::new(ProcessGroupChild::spawn(&mut command).unwrap())),
+            child: Arc::new(AsyncMutex::new(
+                ProcessGroupChild::spawn(&mut command).unwrap(),
+            )),
             cancelled: Arc::new(AtomicBool::new(false)),
         };
         let mut writer = LogWriter::new(dir.path().join("stream.jsonl"), "unit".into(), 4096);
-        assert!(running.quiet_heartbeat(Duration::from_secs(330), &mut writer).await.unwrap());
-        assert!(!running.quiet_heartbeat(OPENCODE_QUIET_WINDOW, &mut writer).await.unwrap());
+        assert!(
+            running
+                .quiet_heartbeat(Duration::from_secs(330), &mut writer)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !running
+                .quiet_heartbeat(OPENCODE_QUIET_WINDOW, &mut writer)
+                .await
+                .unwrap()
+        );
         running.cancelled.store(true, Ordering::SeqCst);
-        assert!(!running.quiet_heartbeat(Duration::from_secs(30), &mut writer).await.unwrap());
+        assert!(
+            !running
+                .quiet_heartbeat(Duration::from_secs(30), &mut writer)
+                .await
+                .unwrap()
+        );
         assert_eq!(writer.sequence(), 1);
         running.child.lock().await.kill_and_wait().await.unwrap();
     }

@@ -2648,7 +2648,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let scanned = ExecutionRepo::list_stalled_running(&*db, &now_rfc3339()).await.unwrap();
+        let scanned = ExecutionRepo::list_stalled_running(&*db, &now_rfc3339())
+            .await
+            .unwrap();
         assert_eq!(scanned.len(), 1);
         let heartbeat = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await

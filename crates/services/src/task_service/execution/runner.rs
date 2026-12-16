@@ -14,11 +14,16 @@ struct ExecutionActivity {
 
 impl ExecutionActivity {
     fn new() -> Self {
-        Self { pending: None, deadline: tokio::time::Instant::now() }
+        Self {
+            pending: None,
+            deadline: tokio::time::Instant::now(),
+        }
     }
 
     async fn flush(&mut self, db: &SqliteDb, id: &str) {
-        let Some(timestamp) = self.pending.take() else { return; };
+        let Some(timestamp) = self.pending.take() else {
+            return;
+        };
         if let Err(error) = ExecutionRepo::update_last_activity_at(db, id, &timestamp).await {
             tracing::warn!(execution_id = %id, %error, "failed to update execution activity timestamp");
             self.pending = Some(timestamp);
@@ -2485,8 +2490,11 @@ mod usage_tests {
         let db = SqliteDb::new(db::create_sqlite_pool("sqlite::memory:").await.unwrap());
         sqlx::raw_sql(
             "CREATE TABLE execution (id TEXT, status TEXT, last_activity_at TEXT, updated_at TEXT);
-             INSERT INTO execution VALUES ('run','running',NULL,NULL);"
-        ).execute(db.pool()).await.unwrap();
+             INSERT INTO execution VALUES ('run','running',NULL,NULL);",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
         let mut activity = ExecutionActivity::new();
         let observed = "2026-01-02T03:04:05+00:00";
         activity.pending = Some(observed.to_owned());
@@ -2496,13 +2504,19 @@ mod usage_tests {
         activity.pending = Some("2026-01-02T03:04:26+00:00".to_owned());
         activity.flush(&db, "run").await;
         activity.flush(&db, "run").await;
-        sqlx::query("UPDATE execution SET status='completed',updated_at='final'").execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE execution SET status='completed',updated_at='final'")
+            .execute(db.pool())
+            .await
+            .unwrap();
         activity.pending = Some("late".to_owned());
         activity.flush(&db, "run").await;
-        let (stamp, updated): (String,String) = sqlx::query_as("SELECT last_activity_at,updated_at FROM execution WHERE id='run'")
-            .fetch_one(db.pool()).await.unwrap();
-        assert_eq!(stamp,"2026-01-02T03:04:26+00:00");
-        assert_eq!(updated,"final");
+        let (stamp, updated): (String, String) =
+            sqlx::query_as("SELECT last_activity_at,updated_at FROM execution WHERE id='run'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stamp, "2026-01-02T03:04:26+00:00");
+        assert_eq!(updated, "final");
     }
 
     #[test]
