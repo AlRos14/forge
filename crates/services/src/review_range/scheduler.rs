@@ -829,63 +829,12 @@ impl ReviewScheduler {
         repo_id: &str,
         boundary_head: &str,
     ) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar(
-            "WITH RECURSIVE correction_chain(
-                 head_commit, depth, integration_started_at, integration_id
-             ) AS (
-                 SELECT ?, 0, '', ''
-                 UNION
-                 SELECT latest.target_after_sha, chain.depth + 1,
-                        latest.started_at, latest.id
-                 FROM correction_chain chain
-                 JOIN review_range reviewed_range
-                   ON reviewed_range.task_id = ?
-                  AND reviewed_range.repo_id = ?
-                  AND reviewed_range.head_commit = chain.head_commit
-                 JOIN review_range_report report
-                   ON report.range_id = reviewed_range.id
-                  AND report.task_id = reviewed_range.task_id
-                  AND report.repo_id = reviewed_range.repo_id
-                 JOIN review_correction_link link
-                   ON link.report_artifact_id = report.report_artifact_id
-                  AND link.task_id = report.task_id
-                  AND link.repo_id = report.repo_id
-                 JOIN work_unit_repository_integration latest
-                   ON latest.id = (
-                       SELECT candidate.id
-                       FROM work_unit_repository_integration candidate
-                       WHERE candidate.task_id = link.task_id
-                         AND candidate.repo_id = link.repo_id
-                         AND (
-                             candidate.work_unit_id = link.correction_work_unit_id
-                             OR EXISTS (
-                                 SELECT 1 FROM work_unit_integration_recovery recovery
-                                 JOIN task_coordination_request request ON request.id=recovery.request_id
-                                 JOIN task_coordination_materialization materialization
-                                   ON materialization.plan_artifact_id=request.plan_artifact_id
-                                  AND materialization.task_id=recovery.task_id
-                                 WHERE recovery.task_id=link.task_id
-                                   AND recovery.source_work_unit_id=link.correction_work_unit_id
-                                   AND candidate.work_unit_id IN (SELECT value FROM json_each(materialization.work_unit_ids_json))
-                             )
-                         )
-                         AND candidate.outcome IN ('success', 'unchanged')
-                         AND candidate.target_after_sha IS NOT NULL
-                       ORDER BY candidate.started_at DESC, candidate.id DESC
-                       LIMIT 1
-                   )
-                 WHERE chain.depth < 64
-             )
-             SELECT head_commit
-             FROM correction_chain
-             ORDER BY depth DESC, integration_started_at DESC, integration_id DESC
-             LIMIT 1",
-        )
-        .bind(boundary_head)
-        .bind(task_id)
-        .bind(repo_id)
-        .fetch_optional(self.db.pool())
-        .await?)
+        Ok(sqlx::query_scalar(include_str!("corrected_boundary_head.sql"))
+            .bind(boundary_head)
+            .bind(task_id)
+            .bind(repo_id)
+            .fetch_optional(self.db.pool())
+            .await?)
     }
 
     // A changed Human snapshot may address a wait without changing Git.
@@ -2262,6 +2211,51 @@ fn size_threshold_reached(size: &git::NumstatSummary, threshold: &db::ReviewSize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn p0_boundary_follows_latest_recovery_and_ignores_foreign_or_failed_results() {
+        let pool = db::create_sqlite_pool("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE review_range(id, task_id, repo_id, head_commit);
+            CREATE TABLE review_range_report(range_id, task_id, repo_id, report_artifact_id);
+            CREATE TABLE review_correction_link(report_artifact_id, task_id, repo_id, correction_work_unit_id);
+            CREATE TABLE work_unit_repository_integration(
+                task_id, repo_id, work_unit_id, target_after_sha, started_at, id, outcome);
+            CREATE TABLE work_unit_integration_recovery(task_id, request_id, source_work_unit_id);
+            CREATE TABLE task_coordination_request(id, plan_artifact_id);
+            CREATE TABLE task_coordination_materialization(task_id, plan_artifact_id, work_unit_ids_json);
+            INSERT INTO review_range VALUES ('a','t','r','base'),('b','t','r','first');
+            INSERT INTO review_range_report VALUES ('a','t','r','x'),('b','t','r','y');
+            INSERT INTO review_correction_link VALUES
+                ('x','t','r','w1'),('x','t','r','w1'),('y','t','r','w2');
+            INSERT INTO work_unit_integration_recovery VALUES ('t','request','w2');
+            INSERT INTO task_coordination_request VALUES ('request','plan');
+            INSERT INTO task_coordination_materialization VALUES ('t','plan','["w3","w4"]');
+            INSERT INTO work_unit_repository_integration VALUES
+                ('t','r','w1','first',1,'i1','success'),
+                ('t','r','w2','older',2,'i2','success'),
+                ('t','r','w3','tie',3,'i3','success'),
+                ('t','r','w4','final',3,'i4','unchanged'),
+                ('t','r','w4','failed',4,'i5','conflict'),
+                ('other','r','w3','unrelated',5,'i6','success'),
+                ('t','other','w4','unrelated',6,'i7','success');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (start, expected) in [("base", "final"), ("first", "final"), ("empty", "empty")] {
+            let actual: String = sqlx::query_scalar(include_str!("corrected_boundary_head.sql"))
+                .bind(start)
+                .bind("t")
+                .bind("r")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn review_range_scheduler_events_do_not_embed_review_text_or_commits() {

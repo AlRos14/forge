@@ -8,6 +8,8 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- The review scheduler computes direct and recovered correction links once
+  per boundary lookup, retaining the existing ordering and depth limit.
 - Before-review checks can declare required tools and existing fixture files.
   Forge waits for missing inputs on the affected repository and checks again.
 - Range triage identifies related prior fixes and pauses repeated actions on
