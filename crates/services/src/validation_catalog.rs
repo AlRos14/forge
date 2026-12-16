@@ -608,6 +608,8 @@ mod tests {
                 definition_id: None,
                 criterion: None,
                 before_review: false,
+                required_tools: Vec::new(),
+                required_fixtures: Vec::new(),
                 check_key: "tests".to_owned(),
                 definition_digest: definition.definition_digest.clone(),
                 trigger: db::EnvelopeCheckTrigger::OnRequest,

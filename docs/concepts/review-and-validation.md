@@ -199,6 +199,38 @@ This scheduling rule grants no merge authority, cannot establish provider
 evidence and does not replace independent review or required Gate checks.
 Changing a definition creates a new version that needs explicit selection.
 
+Before-review pins may list existing prerequisites. Use at most eight unique
+tool names (64 bytes each) and eight unique fixture paths (240 bytes each).
+Each slash-separated component starts with an ASCII letter or digit and
+contains only those characters or `._+-`. A tool is one component.
+Forge checks the server validation PATH and regular files under the integration
+workspace. Symlinks and hidden paths are excluded. List inputs that must
+exist before work starts. Leave out files the work itself must produce.
+
+A missing prerequisite delays otherwise ready integration writers on that
+repository and automatic review. Other repositories remain eligible.
+The dispatcher and scheduler retry automatically. An active execution keeps
+its allocation. Before command start the runner checks again under the
+workspace lock. Restoring a missing input needs no new authorization.
+A retired pin or lost authorization requires owner or administrator action.
+These probes establish local availability only. They never execute tools,
+read file contents or check external credentials.
+
+### Recurrent review findings
+
+The coordinator sees evidence from up to 2,048 recent history rows within
+the same Task, repository, authorization and checkpoint policy. A previously
+integrated correction for the exact finding or two related integrations on
+the same path with overlapping invariant text prompt a common-cause check,
+a regression and a positive control within the existing correction scope.
+Similarity alone cannot close a finding, grant authority or stop work.
+
+For an exact finding on the same base, head and pinned review context,
+another recheck after one recheck, or another correction after two
+integrations that changed nothing, becomes a team evidence wait. A changed
+range or new review context allows fresh triage. Existing Human holds and
+explicit prerequisites keep priority. Independent review remains required.
+
 ## Mixed findings and retained Human decisions
 
 A commit-range triage applies each finding's disposition independently. Findings

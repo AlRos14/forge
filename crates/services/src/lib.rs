@@ -71,6 +71,7 @@ pub mod types;
 pub mod validation_catalog;
 pub mod validation_check_runner;
 pub(crate) mod validation_post_integration;
+pub(crate) mod validation_prerequisites;
 pub mod validation_service;
 pub mod work_unit_service;
 pub mod workspace_cleanup;

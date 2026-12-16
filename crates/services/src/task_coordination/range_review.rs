@@ -92,6 +92,15 @@ fn retain_range_prerequisite(decision: &mut RangeFindingDecisionV3, finding: &Va
             .ok_or_else(|| invalid_plan("missing range resume condition"))?
             .to_owned();
         decision.rationale = decision.instructions.clone();
+        if wait["unchanged_inputs"] == true {
+            decision.rationale = crate::task_rework::recurrence::UNCHANGED.to_owned();
+        }
+    } else if (decision.disposition == Route::Recheck && finding["recurrence"]["rechecked_unchanged"] == true)
+        || (decision.disposition == Route::Correct && finding["recurrence"]["unchanged_corrections"].as_u64().unwrap_or(0) >= 2)
+    {
+        decision.disposition = Route::WaitForEvidence;
+        decision.rationale = crate::task_rework::recurrence::UNCHANGED.to_owned();
+        decision.instructions = "Resume with a changed integrated range or attach new evidence reproducing this finding to the review context. The team must verify the failing case and a valid control before another attempt.".to_owned();
     }
     if decision.disposition.is_wait()
         && (decision.instructions.trim().is_empty() || decision.instructions.len() > 1024)
@@ -579,7 +588,7 @@ impl TaskCoordinationService {
 
         let coordination = self.require_coordination(&request.task_id).await?;
         let envelope = self.envelope(&coordination)?;
-        let outputs =
+        let mut outputs =
             coordinator_outputs::parse_outputs(response.outputs, &envelope, allowed_outputs)
                 .map_err(ServiceError::from)?;
         if outputs.iter().any(|output| {
@@ -604,6 +613,10 @@ impl TaskCoordinationService {
             .iter()
             .any(|(_, decision)| decision.disposition.is_wait());
         let held = required.iter().any(|finding| finding["keep_open"] == true);
+        if waiting && ordered.iter().any(|(_,d)| d.disposition.is_wait() && d.rationale == crate::task_rework::recurrence::UNCHANGED) {
+            outputs.retain(|output| !matches!(output, CoordinatorOutput::RequestRangeReview(r)
+                if Some(r.repo_id.as_str()) == context["range"]["repo_id"].as_str()));
+        }
         if (waiting || held)
             && outputs
                 .iter()
@@ -1523,10 +1536,14 @@ impl TaskCoordinationService {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let mut instructions = decision.instructions.clone();
+            if let Some(count) = finding["recurrence"]["integrated_corrections"].as_u64().filter(|n| *n>0) {
+                instructions.push_str(&format!("\nRecurrence review ({count} earlier related integrations). Verify the common cause in the authorized scope. Where related, repair the shared boundary and prove the invariant with a failing regression and a valid control through the actual validation path. Report the evidence or exact missing input. Never substitute simulated external proof."));
+            }
             group.findings.push((
                 decision.finding_id.clone(),
                 title.to_owned(),
-                decision.instructions.clone(),
+                instructions,
                 path_lines,
             ));
         }
@@ -1782,6 +1799,28 @@ fn fallback_role(roles: &[db::TaskRole]) -> Result<(String, Option<db::ActorRef>
 mod prerequisite_tests {
     use super::*;
     use api_types::TaskReviewDisposition as Route;
+
+    #[test]
+    fn p0_only_exact_unchanged_actions_wait_and_human_holds_win() {
+        let signal = json!({"recurrence":{"integrated_corrections":8,"unchanged_corrections":0,"rechecked_unchanged":false}});
+        let mut decision = RangeFindingDecisionV3 {
+            finding_id:"one".into(), disposition:Route::Correct, rationale:"repair".into(), instructions:"verify".into()
+        };
+        retain_range_prerequisite(&mut decision,&signal).unwrap();
+        assert_eq!(decision.disposition,Route::Correct);
+        let same=json!({"recurrence":{"unchanged_corrections":2,"rechecked_unchanged":true}});
+        for route in [Route::Correct,Route::Recheck] {
+            decision.disposition=route;
+            retain_range_prerequisite(&mut decision,&same).unwrap();
+            assert_eq!(decision.disposition,Route::WaitForEvidence);
+            assert!(decision.instructions.contains("changed integrated range"));
+        }
+        let mut held=same;
+        held["keep_open"]=json!(true);
+        decision.disposition=Route::Recheck;
+        retain_range_prerequisite(&mut decision,&held).unwrap();
+        assert_eq!(decision.disposition,Route::Human);
+    }
 
     #[test]
     fn unchanged_prerequisites_override_speculative_actions_and_require_a_condition() {

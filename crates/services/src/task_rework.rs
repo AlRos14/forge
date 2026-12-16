@@ -15,6 +15,7 @@ mod external_feedback_triage;
 mod holds;
 mod micro_fix;
 mod range;
+pub(crate) mod recurrence;
 mod triage;
 mod validation_triage;
 pub(crate) use micro_fix::MicroFixSourceReceiptInput;

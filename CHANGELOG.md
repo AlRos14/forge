@@ -8,6 +8,11 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Before-review checks can declare required tools and existing fixture files.
+  Forge waits for missing inputs on the affected repository and checks again.
+- Range triage identifies related prior fixes and pauses repeated actions on
+  unchanged findings until the team has new evidence or a changed range.
+
 - Project Plan can preview all dependencies of a goal across phases and
   select eligible tasks with or without the goal before batch authorization.
   Task Overview links to the check catalog and the authorization editor.

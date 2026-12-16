@@ -342,6 +342,13 @@ A Gate is a deterministic policy over exact durable records. Its immutable GateE
 
 ### Acceptance checks (V220)
 
+Dispatch projects missing validation prerequisites as repository-scoped
+dependencies. It leaves TaskLifecycle, leases and provider-start authority
+unchanged (INV-016 and INV-017). Bounded triage history supplies advisory
+recurrence evidence. Only a repeated action on the same finding and exact
+inputs becomes a durable evidence wait. Existing Human decisions retain
+priority (INV-019, INV-020, INV-029 and INV-031).
+
 Exact catalog pins bind definition, criterion and trigger within the current
 coordination authorization. The validation runner rechecks authority after
 acquiring the workspace lock. SQLite checks the writable repository, project,

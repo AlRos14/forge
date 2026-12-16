@@ -577,6 +577,12 @@ impl ValidationCheckRunner {
                 .await;
         }
         if request.state == ValidationCheckRequestState::Queued {
+            if request.trigger_kind == ValidationCheckRequestTrigger::AfterIntegration
+                && crate::validation_prerequisites::inspect(&self.db, &task.id).await?
+                    .iter().any(|m| m.repo_id == workspace.repo_id && m.key == definition.check_key)
+            {
+                return Ok(request);
+            }
             let baseline_commit_sha = if request.baseline {
                 match workspace.before_sha.clone() {
                     Some(sha) => Some(sha),
@@ -1535,6 +1541,49 @@ mod tests {
                 .unwrap();
             assert!(!ready().await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn p0_prerequisites_retry_without_spending_an_attempt() {
+        use crate::validation_post_integration::{enqueue_after_integration,ready_for_automatic_review};
+        use crate::validation_prerequisites::inspect;
+        let f = make_fixture("true","after_integration").await;
+        let db = &*f.seed.db;
+        let bus = EventBus::new(8);
+        let head = read_head(&f.workspace.worktree_path).await.unwrap();
+        let ready = || ready_for_automatic_review(db,Some(&bus),&f.task,&f.seed.repo_id,&f.workspace.id,&head);
+        sqlx::query("UPDATE task_coordination SET envelope_json=json_set(envelope_json,
+            '$.validation_checks[0].definition_id',?,
+            '$.validation_checks[0].criterion','Example',
+            '$.validation_checks[0].before_review',json('true'),
+            '$.validation_checks[0].required_tools',json_array('forge-test-missing-991122'),
+            '$.validation_checks[0].required_fixtures',json_array('inputs.json')) WHERE task_id=?")
+            .bind(&f.definition.id).bind(&f.task.id).execute(db.pool()).await.unwrap();
+        assert_eq!(inspect(db,&f.task.id).await.unwrap()[0].code,"validation.missing_tool");
+        sqlx::query("UPDATE task_coordination SET envelope_json=json_set(envelope_json,
+            '$.validation_checks[0].required_tools',json_array('git')) WHERE task_id=?")
+            .bind(&f.task.id).execute(db.pool()).await.unwrap();
+        let missing = inspect(db,&f.task.id).await.unwrap();
+        assert_eq!(missing[0].repo_id,f.seed.repo_id);
+        assert_eq!(missing[0].code,"validation.missing_fixture");
+        assert_eq!(enqueue_after_integration(db,&bus,&f.task.id,&f.seed.repo_id).await.unwrap(),0);
+        assert!(!ready().await.unwrap());
+        let queued = || ValidationCheckRequestRepo::list_validation_check_requests_by_state(db,ValidationCheckRequestState::Queued,10);
+        assert!(queued().await.unwrap().is_empty());
+        let path = std::path::Path::new(&f.workspace.worktree_path).join("inputs.json");
+        std::fs::write(&path,"{}").unwrap();
+        assert!(!ready().await.unwrap());
+        assert!(!ready().await.unwrap());
+        let requests = queued().await.unwrap();
+        assert_eq!(requests.len(),1);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(f.runner.process_request(&requests[0].id).await.unwrap().state,ValidationCheckRequestState::Queued);
+        std::fs::write(&path,"{}").unwrap();
+        f.runner.process_request(&requests[0].id).await.unwrap();
+        assert!(ready().await.unwrap());
+        ValidationCatalogService::new(Arc::clone(&f.seed.db))
+            .retire(&f.seed.project_id,&f.seed.owner_id,&f.definition.id).await.unwrap();
+        assert_eq!(inspect(db,&f.task.id).await.unwrap()[0].code,"validation.check_authority");
     }
 
     #[tokio::test]

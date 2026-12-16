@@ -436,8 +436,8 @@ impl TaskReworkService {
                         .contains(&db::ReviewCheckpointReason::EvidenceSearch)
                 });
         let mut waits = std::collections::BTreeMap::new();
-        let routes = sqlx::query_as::<_, (String, String, String)>(
-            "SELECT w.finding_id,w.disposition,w.instructions FROM review_finding_wait w
+        let routes = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT w.finding_id,w.disposition,w.instructions,w.rationale FROM review_finding_wait w
              JOIN review_range_report prev ON prev.report_artifact_id=w.report_artifact_id
              JOIN review_checkpoint a ON a.id=prev.checkpoint_id
              JOIN review_checkpoint b ON b.id=?
@@ -448,6 +448,7 @@ impl TaskReworkService {
                AND w.finding_id IN (SELECT value FROM json_each(?))
                AND a.repo_id=b.repo_id AND a.policy_revision=b.policy_revision
                AND old.revision IS new.revision
+               AND (w.rationale<>? OR (a.head_commit=b.head_commit AND a.base_commit=b.base_commit))
                AND NOT EXISTS (SELECT 1 FROM review_finding_resolution f
                                WHERE f.finding_id=w.finding_id AND f.created_at>=w.created_at)
              ORDER BY w.created_at DESC,w.request_id DESC",
@@ -458,16 +459,19 @@ impl TaskReworkService {
         .bind(request.authorization_version)
         .bind(report_id)
         .bind(&ids)
+        .bind(super::recurrence::UNCHANGED)
         .fetch_all(self.db.pool())
         .await?;
-        for (id, disposition, condition) in routes {
+        for (id, disposition, condition, rationale) in routes {
             waits.entry(id).or_insert_with(|| {
                 serde_json::json!({
                     "disposition": disposition, "resume_when": condition,
                     "searched": evidence_search && disposition == "wait_for_evidence",
+                    "unchanged_inputs": rationale == super::recurrence::UNCHANGED,
                 })
             });
         }
+        let history = super::recurrence::History::load(&self.db, report_id, request.authorization_version).await?;
         let mut findings = Vec::with_capacity(finding_ids.len());
         for finding_id in finding_ids {
             let finding = coverage_rows
@@ -499,7 +503,8 @@ impl TaskReworkService {
                     })
                 })
                 .collect::<Vec<_>>();
-            findings.push(serde_json::json!({
+            let signal = history.signal(&finding.id, finding.invariant.as_deref(), &locations);
+            let mut item = serde_json::json!({
                 "finding_id": finding.id,
                 "keep_open": holds.contains(&finding.id),
                 "waiting": waits.get(&finding.id),
@@ -509,7 +514,11 @@ impl TaskReworkService {
                 "evidence": finding.evidence,
                 "invariant": finding.invariant,
                 "locations": locations,
-            }));
+            });
+            if let Some(signal) = signal {
+                item["recurrence"] = signal;
+            }
+            findings.push(item);
         }
         let repository_set = db::TaskRepositorySetRepo::get_current(&*self.db, &request.task_id)
             .await?
@@ -572,7 +581,7 @@ impl TaskReworkService {
             &report.repo_id,
         )
         .await?;
-        let context = serde_json::json!({
+        let mut context = serde_json::json!({
             "kind": "commit_range",
             "evidence_search": evidence_search,
             "pinned_review_context": pinned_context,
@@ -599,6 +608,17 @@ impl TaskReworkService {
         // The input contains both the immutable report and the attributed
         // ledger. Leave room for the rest of the 512 KiB runtime envelope.
         if context_bytes.len() > 256 * 1024 {
+            // Drop advisory matches first. Retain the exact repeated-input guard.
+            if let Some(entries) = context["findings"].as_array_mut() {
+                for entry in entries {
+                    if entry["recurrence"]["rechecked_unchanged"] != true
+                        && entry["recurrence"]["unchanged_corrections"].as_u64().unwrap_or(0) < 2
+                    {
+                        if let Some(object) = entry.as_object_mut() { object.remove("recurrence"); }
+                    }
+                }
+            }
+            if context.to_string().len() <= 256 * 1024 { return Ok(context); }
             return Err(ServiceError::invalid_operation(
                 "range ReviewFindings context exceeds 256 KiB",
             ));
