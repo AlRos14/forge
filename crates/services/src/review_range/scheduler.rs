@@ -829,12 +829,14 @@ impl ReviewScheduler {
         repo_id: &str,
         boundary_head: &str,
     ) -> Result<Option<String>> {
-        Ok(sqlx::query_scalar(include_str!("corrected_boundary_head.sql"))
-            .bind(boundary_head)
-            .bind(task_id)
-            .bind(repo_id)
-            .fetch_optional(self.db.pool())
-            .await?)
+        Ok(
+            sqlx::query_scalar(include_str!("corrected_boundary_head.sql"))
+                .bind(boundary_head)
+                .bind(task_id)
+                .bind(repo_id)
+                .fetch_optional(self.db.pool())
+                .await?,
+        )
     }
 
     // A changed Human snapshot may address a wait without changing Git.
