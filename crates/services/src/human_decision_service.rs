@@ -441,6 +441,27 @@ impl HumanDecisionService {
     /// `authority_effect`) and then try to create the exact resume request.
     /// A resume that cannot be created yet never undoes the answer.
     pub async fn answer(&self, input: AnswerDecisionInput) -> Result<AnswerOutcome> {
+        self.answer_with_capture(input, None).await
+    }
+
+    /// The separate development grant cannot be inferred from option text or a note.
+    pub async fn answer_with_capture(
+        &self,
+        input: AnswerDecisionInput,
+        capture: Option<db::DevelopmentCapture>,
+    ) -> Result<AnswerOutcome> {
+        if let Some(grant) = &capture {
+            if input.option_id != "correct"
+                || grant.scope.trim().is_empty()
+                || grant.scope.len() > MAX_NOTE_BYTES
+                || grant.scope.contains('\0')
+                || grant.finding_id.trim().is_empty()
+            {
+                return Err(ServiceError::invalid_operation(
+                    "A development capture requires an exact correction and a nonempty scope of at most 2048 bytes",
+                ));
+            }
+        }
         validate_note(input.note.as_deref())?;
         let decision = HumanDecisionRepo::get_human_decision_request(&*self.db, &input.decision_id)
             .await?
@@ -458,7 +479,10 @@ impl HumanDecisionService {
                 "the human decision changed since it was read",
             ));
         }
-        let effect = chosen_option_effect(&decision, &input.option_id)?;
+        let mut effect = chosen_option_effect(&decision, &input.option_id)?;
+        if capture.is_some() {
+            effect = AuthorityEffect::Authority;
+        }
         self.ensure_answer_authority(&decision.task_id, &input.user_id, effect)
             .await?;
 
@@ -474,6 +498,7 @@ impl HumanDecisionService {
                 "decision_id": decision.id,
                 "answered_option_id": input.option_id,
                 "authority_effect": effect.to_string(),
+                "development_capture_finding_id": capture.as_ref().map(|grant| &grant.finding_id),
                 "state": HumanDecisionState::Answered.to_string(),
                 "resumes_request_id": serde_json::from_str::<ResumeBinding>(&decision.resume_binding_json)
                     .ok()
@@ -484,6 +509,7 @@ impl HumanDecisionService {
         let write = HumanDecisionRepo::answer_human_decision(
             &*self.db,
             AnswerHumanDecision {
+                development_capture: capture,
                 id: decision.id.clone(),
                 expected_version: input.expected_version,
                 option_id: input.option_id,

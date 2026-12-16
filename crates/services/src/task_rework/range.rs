@@ -22,6 +22,11 @@ impl TaskReworkService {
         source: CollaborationActorSource,
         input: RequestReworkInput,
     ) -> Result<RangeReworkResult> {
+        if input.idempotency_key.starts_with("human-decision:") {
+            return Err(ServiceError::invalid_operation(
+                "Human decision keys are reserved for the exact decision continuation",
+            ));
+        }
         self.request_manual_range_rework_for_findings(source, input, None, None)
             .await
     }
@@ -526,11 +531,11 @@ impl TaskReworkService {
                 task_id: task.id.clone(),
                 parent_work_unit_id: None,
                 title: format!("{}: {}", input.correction_title, findings[0].1),
-                scope: correction_scope,
                 execution_instructions: Some(format!(
-                    "{paths}\nSource ReviewReport: {}",
+                    "{paths}\nSource ReviewReport: {}\n\n{correction_scope}",
                     report.report_artifact_id
                 )),
+                scope: correction_scope,
                 role: role_name,
                 assigned_actor,
                 requires_integration: true,

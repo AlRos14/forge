@@ -2022,6 +2022,31 @@ impl ExecutionRepo for SqliteDb {
             }
         }
 
+        // Bind a separate development permit at most once, after all ordinary
+        // provider authority checks. Existing attempts return above. Avoid the
+        // range provenance joins entirely on the ordinary Start path.
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM review_development_capture
+             WHERE task_id=? AND execution_id IS NULL)",
+        )
+        .bind(&execution.task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if pending {
+            sqlx::query(
+                "UPDATE review_development_capture SET execution_id=?,issued_at=?
+                 WHERE task_id=? AND execution_id IS NULL AND decision_id IN (
+                   SELECT decision_id FROM review_capture_start WHERE execution_id=?
+                 )",
+            )
+            .bind(execution_id)
+            .bind(&attempt_event.created_at)
+            .bind(&execution.task_id)
+            .bind(execution_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(check_error)?;
+        }
         DomainEventRepo::append_event_in_tx(self, &mut tx, &attempt_event).await?;
         tx.commit().await?;
         Ok(ProviderStartClaim::Claimed)

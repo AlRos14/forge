@@ -323,6 +323,7 @@ fn check_error(error: sqlx::Error) -> DbError {
     }
     if let sqlx::Error::Database(database_error) = &error {
         match database_error.message() {
+            "FORGE_CAPTURE_STALE" => return DbError::VersionConflict,
             "FORGE_COORDINATION_REVIEW_SOURCE_STALE"
             | "FORGE_COORDINATION_REVIEW_DECISION_STALE"
             | "FORGE_COORDINATION_SOURCE_STALE"

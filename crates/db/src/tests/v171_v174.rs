@@ -1829,6 +1829,7 @@ async fn v174_human_decisions_answer_once_and_gate_the_exact_resume_request() {
         .expect("open")
         .decision;
     let answer = |decision: &crate::HumanDecisionRequest, option: &str| AnswerHumanDecision {
+        development_capture: None,
         id: decision.id.clone(),
         expected_version: decision.version,
         option_id: option.to_owned(),

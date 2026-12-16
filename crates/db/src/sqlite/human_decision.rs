@@ -482,6 +482,18 @@ impl HumanDecisionRepo for SqliteDb {
         if updated.rows_affected() != 1 {
             return Err(stale_or_missing(&mut tx, &input.id).await?);
         }
+        if let Some(capture) = input.development_capture {
+            sqlx::query(
+                "INSERT INTO review_development_capture(decision_id,task_id,finding_id,scope)
+                 SELECT id,task_id,?,? FROM human_decision_request WHERE id=?",
+            )
+            .bind(capture.finding_id)
+            .bind(capture.scope)
+            .bind(&input.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(check_error)?;
+        }
         let decision = get_decision_in_tx(&mut tx, &input.id)
             .await?
             .ok_or(DbError::NotFound)?;

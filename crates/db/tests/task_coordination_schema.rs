@@ -1155,6 +1155,7 @@ async fn multirepo_lifecycle_replan_approved_resume_materializes_revision_and_pr
     db::HumanDecisionRepo::answer_human_decision(
         &db,
         db::AnswerHumanDecision {
+            development_capture: None,
             id: decision_id.clone(),
             expected_version: 1,
             option_id: "approve_replan".to_owned(),

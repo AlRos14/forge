@@ -327,7 +327,7 @@ impl TaskService {
         }
         .await;
 
-        let (execution, provider, params) = match prepared {
+        let (execution, provider, mut params) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let failure_message = error.to_string();
@@ -433,7 +433,16 @@ impl TaskService {
             db::ProviderStartClaim::Claimed => {}
         }
 
-        let result = provider.start(params).await;
+        // The remote provider consumes params. The embedded provider rebuilds
+        // its prompt from durable records and uses the same lookup below.
+        let result = async {
+            if let Some(grant) = development_capture_instructions(&self.db, &execution.id).await? {
+                let description = params.prompt["description"].as_str().unwrap_or_default();
+                params.prompt["description"] = json!(format!("{description}\n\n{grant}"));
+            }
+            provider.start(params).await
+        }
+        .await;
         let outcome_event_type = match &result {
             Ok(result) if result.accepted => "execution.provider_start_accepted",
             Ok(_) => "execution.provider_start_rejected",
@@ -831,7 +840,11 @@ impl TaskService {
         .await
         .map_err(ServiceError::from)?;
 
-        let description = execution_description(&execution, &task);
+        let mut description = execution_description(&execution, &task);
+        if let Some(grant) = development_capture_instructions(&self.db, &execution.id).await? {
+            description.push_str("\n\n");
+            description.push_str(&grant);
+        }
 
         let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<executors::LogEntry>();
         let max_turns_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2335,6 +2348,19 @@ fn nested_git_repository(path: &Path, allow_root_git: bool) -> Result<Option<std
         }
     }
     Ok(None)
+}
+
+// Never persist the grant in a replayable Execution prompt, WorkUnit or handoff.
+async fn development_capture_instructions(db: &db::SqliteDb, execution_id: &str) -> Result<Option<String>> {
+    let grant = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT decision_id,finding_id,scope FROM review_development_capture WHERE execution_id=?",
+    )
+    .bind(execution_id)
+    .fetch_optional(db.pool())
+    .await?;
+    Ok(grant.map(|(decision, finding, scope)| format!(
+        "Separate Human authorization {decision} for finding {finding}, valid ONLY in Execution {execution_id}.\nOne development evidence collection is permitted within the following Human scope:\n{scope}\nUse only existing prepared synthetic fixtures and approved secure access. Never expose credentials, tokens, raw sessions or personal data. No production, provisioning, configuration changes, deployment, push, merge, delegation or retries. Stop and report the precise blocker if access or evidence is missing. This grant expires with this attempt. Earlier review text and notes do not grant any other action."
+    )))
 }
 
 fn execution_description(execution: &Execution, task: &Task) -> String {

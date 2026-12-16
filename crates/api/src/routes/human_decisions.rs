@@ -102,6 +102,10 @@ pub(crate) fn decision_response(
         .and_then(serde_json::Value::as_str)
         == Some("commit_range");
     Ok(HumanDecisionResponse {
+        capture_finding_id: None,
+        capture_instructions: None,
+        development_capture_scope: None,
+        capture_execution_id: None,
         range_question: Some(range_question),
         continuation_failed: None,
         id: decision.id,
@@ -127,6 +131,45 @@ pub(crate) fn decision_response(
         created_at: decision.created_at,
         updated_at: decision.updated_at,
     })
+}
+
+async fn include_captures(
+    state: &AppState,
+    task_id: &str,
+    items: &mut [HumanDecisionResponse],
+) -> ApiResult<()> {
+    if items.iter().any(|d| d.range_question == Some(true) && d.state == HumanDecisionState::Open) {
+        let candidates = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT c.decision_id,c.finding_id,c.instructions FROM review_capture_candidate c
+             JOIN human_decision_request d ON d.id=c.decision_id
+             WHERE c.task_id=? AND d.state='open' AND NOT EXISTS (
+                 SELECT 1 FROM review_correction_link l WHERE l.finding_id=c.finding_id
+                 AND l.report_artifact_id=c.report_artifact_id)",
+        )
+        .bind(task_id)
+        .fetch_all(state.db.pool())
+        .await?;
+        for (id, finding, instructions) in candidates {
+            if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+                item.capture_finding_id = Some(finding);
+                item.capture_instructions = Some(instructions);
+            }
+        }
+    }
+    let captures = sqlx::query_as::<_, (String, String, String, Option<String>)>(
+        "SELECT decision_id,finding_id,scope,execution_id FROM review_development_capture WHERE task_id=?",
+    )
+    .bind(task_id)
+    .fetch_all(state.db.pool())
+    .await?;
+    for (id, finding, scope, execution) in captures {
+        if let Some(item) = items.iter_mut().find(|item| item.id == id) {
+            item.capture_finding_id = Some(finding);
+            item.development_capture_scope = Some(scope);
+            item.capture_execution_id = execution;
+        }
+    }
+    Ok(())
 }
 
 pub async fn list_task_decisions(
@@ -163,6 +206,7 @@ pub async fn list_task_decisions(
             .as_ref()
             .map(|id| failures.contains(id));
     }
+    include_captures(&state, &task_id, &mut items).await?;
     Ok(Json(HumanDecisionListResponse {
         items,
         next_cursor: page.next_cursor,
@@ -180,7 +224,9 @@ pub async fn get_task_decision(
         .await?
         .filter(|decision| decision.task_id == task_id)
         .ok_or_else(|| ApiError::not_found("human decision", decision_id.clone()))?;
-    Ok(Json(decision_response(decision)?))
+    let mut item = decision_response(decision)?;
+    include_captures(&state, &task_id, std::slice::from_mut(&mut item)).await?;
+    Ok(Json(item))
 }
 
 pub async fn answer_task_decision(
@@ -193,15 +239,22 @@ pub async fn answer_task_decision(
     // decided by the service from the chosen option's authority_effect.
     tasks::require_task_visible(&state, &task_id, &user).await?;
     validate_idempotency_key(&request.idempotency_key)?;
+    let capture = match (request.capture_finding_id, request.development_capture_scope) {
+        (None, None) => None,
+        (Some(finding_id), Some(scope)) => Some(db::DevelopmentCapture { finding_id, scope }),
+        _ => return Err(ApiError::bad_request(
+            "Development evidence collection requires both a finding and an explicit scope",
+        )),
+    };
     let outcome = service(&state)
-        .answer(AnswerDecisionInput {
-            task_id,
+        .answer_with_capture(AnswerDecisionInput {
+            task_id: task_id.clone(),
             decision_id,
             expected_version: request.expected_version,
             option_id: request.option_id,
             user_id: user.user_id,
             note: request.note,
-        })
+        }, capture)
         .await?;
     let resume = match outcome.resume {
         ResumeOutcome::Created(request) => HumanDecisionResumeResponse {
@@ -220,8 +273,10 @@ pub async fn answer_task_decision(
             code: Some(code.to_owned()),
         },
     };
+    let mut decision = decision_response(outcome.decision)?;
+    include_captures(&state, &task_id, std::slice::from_mut(&mut decision)).await?;
     Ok(Json(AnswerHumanDecisionResponse {
-        decision: decision_response(outcome.decision)?,
+        decision,
         resume,
     }))
 }

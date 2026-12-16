@@ -499,3 +499,13 @@ Automatic plan boundaries use the current integrated delta to avoid repeatedly
 reserving an obsolete head. The scheduler and coordination overview use the
 same chargeable checkpoint view. All original records remain auditable.
 Touched invariants are INV-008, INV-010, INV-016–018, INV-030, INV-033 and INV-038.
+
+### Development evidence authorization
+
+V218 stores a separate Human grant in the answer transaction. The exact
+decision, source triage, finding digest, current review head, team, policy,
+authorization and owner/admin membership are checked at answer and provider
+claim. The first matching worker consumes it with the provider attempt
+receipt, after the normal Actor, WorkUnit and lease checks. Only that execution
+gets the scope in its runtime prompt. A rejected or uncertain Start consumes
+the grant. The Task envelope, review verdict and Gate remain unchanged.

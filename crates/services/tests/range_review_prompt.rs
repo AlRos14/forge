@@ -2017,6 +2017,30 @@ async fn answered_range_decision_routes_and_recovers_exact_resume_without_new_tu
         .unwrap()
         .unwrap();
     let human = HumanDecisionService::new(Arc::clone(&fixture.db), bus);
+    // Even an owner and a valid "correct" answer cannot add a capture
+    // to an ordinary review. The later answer must still succeed at v1.
+    let rejected = human
+        .answer_with_capture(
+            AnswerDecisionInput {
+                task_id: fixture.task_id.clone(),
+                decision_id: decision_id.clone(),
+                expected_version: decision.version,
+                option_id: "correct".to_owned(),
+                user_id: coordination.requested_by.clone().unwrap(),
+                note: None,
+            },
+            Some(db::DevelopmentCapture {
+                finding_id: fixture.finding_id.clone(),
+                scope: "Collect synthetic development evidence".to_owned(),
+            }),
+        )
+        .await;
+    assert!(rejected.is_err());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM review_development_capture")
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
     let answered = human
         .answer(AnswerDecisionInput {
             task_id: fixture.task_id.clone(),

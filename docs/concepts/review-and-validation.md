@@ -583,3 +583,19 @@ The checkpoint policy accepts 1–128 reviews per repository, with a standard
 default of 64. Its owner-controlled allowance remains separate from correction
 rounds and failure retries; increasing it does not accept a report or reset
 consumption.
+
+### One-time development evidence
+
+After an independent evidence search, a Project owner or admin can pair a
+correction with a separate development permit for one exact finding previously
+waiting for evidence. Enter the allowed operation and limits without credentials.
+The proposal, a note, an ordinary correction and a decision to wait confer no
+permission. Other held findings stay open.
+
+Forge delivers the permit only to the first eligible worker attempt on the
+reviewed head. Retries, fallback agents and independent reviewers receive no
+permit. Issuance records delivery to an execution attempt. It cannot certify
+an external operation or its success. The harness must use existing approved
+access and synthetic fixtures, stop on missing prerequisites and return only
+sanitized evidence. Forge provides no credentials or provider-side enforcement.
+The ordinary review, integration and merge requirements remain in force.

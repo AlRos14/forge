@@ -8,6 +8,11 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- An owner or admin can authorize one scoped development evidence collection
+  after an independent evidence search. Ordinary answers confer no permission.
+  Manual range rework now reserves the `human-decision:` idempotency prefix
+  for Forge. Clients using this prefix must choose another key.
+
 - REST and MCP checkpoint reasons now include `evidence_search`. Clients
   with exhaustive matches must handle this value. Automatic teams can
   inspect existing evidence once per open finding within the review budget.
