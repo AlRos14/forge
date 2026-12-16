@@ -334,6 +334,8 @@ export function TaskHumanDecisionCard({
   const answer = useAnswerHumanDecision()
   const [optionId, setOptionId] = useState(decision.recommended_option_id ?? '')
   const [note, setNote] = useState('')
+  const [authorizeCapture, setAuthorizeCapture] = useState(false)
+  const [captureScope, setCaptureScope] = useState('')
   const [message, setMessage] = useState<string | null>(null)
   const coordinationQuery = useTaskCoordinationQuery(task.id)
   const prior = isPriorRangeQuestion(decision, coordinationQuery.data?.authorization_version)
@@ -356,8 +358,24 @@ export function TaskHumanDecisionCard({
           reviewSourceRequest.data.execution_id,
         )
       : null
+  const captureAvailable = Boolean(
+    open &&
+    decision.capture_finding_id &&
+    decision.options.some(
+      (option) => option.id === 'correct' && option.authority_effect === 'scope',
+    ),
+  )
+  const scopeBytes = new TextEncoder().encode(captureScope.trim()).length
   const canSubmit =
-    open && Boolean(selected) && canAnswerDecisionOption(selected!.authority_effect, canAuthority)
+    open &&
+    selected &&
+    canAnswerDecisionOption(selected.authority_effect, canAuthority) &&
+    (!authorizeCapture ||
+      (captureAvailable &&
+        canAuthority &&
+        selected.id === 'correct' &&
+        scopeBytes > 0 &&
+        scopeBytes <= 2048))
 
   async function submit() {
     if (!selected || !canSubmit) return
@@ -369,6 +387,12 @@ export function TaskHumanDecisionCard({
         body: {
           expected_version: decision.version,
           option_id: selected.id,
+          ...(authorizeCapture
+            ? {
+                capture_finding_id: decision.capture_finding_id,
+                development_capture_scope: captureScope.trim(),
+              }
+            : {}),
           note: note.trim() || null,
           idempotency_key: crypto.randomUUID(),
         },
@@ -394,6 +418,46 @@ export function TaskHumanDecisionCard({
 
   const optionsList = (
     <ul className="space-y-2" aria-label="Options">
+      {captureAvailable ? (
+        <li className="space-y-2 rounded-md border p-3 text-sm">
+          <label className="flex items-start gap-2">
+            <input
+              type="radio"
+              name={`decision-${decision.id}`}
+              checked={authorizeCapture}
+              disabled={!canAuthority}
+              className="mt-1"
+              onChange={() => {
+                setOptionId('correct')
+                setAuthorizeCapture(true)
+              }}
+            />
+            <span className="space-y-1">
+              <span className="block font-medium">{progress('captureOption')}</span>
+              <span className="block text-muted-foreground">{progress('captureGuard')}</span>
+              {!canAuthority ? (
+                <span className="block text-destructive">{progress('captureAdmin')}</span>
+              ) : null}
+            </span>
+          </label>
+          {authorizeCapture && canAuthority ? (
+            <label className="block space-y-1 pl-5">
+              <span className="font-medium">{progress('captureScope')}</span>
+              <Textarea
+                value={captureScope}
+                aria-label={progress('captureScope')}
+                onChange={(event) => setCaptureScope(event.target.value)}
+              />
+              <span className="block text-xs text-muted-foreground">{progress('captureHint')}</span>
+              {scopeBytes > 2048 ? (
+                <span role="alert" className="block text-destructive">
+                  {progress('captureLimit')}
+                </span>
+              ) : null}
+            </label>
+          ) : null}
+        </li>
+      ) : null}
       {decision.options.map((option) => {
         const scopeOption =
           open &&
@@ -418,16 +482,23 @@ export function TaskHumanDecisionCard({
                   type="radio"
                   name={`decision-${decision.id}`}
                   value={option.id}
-                  checked={optionId === option.id}
+                  checked={!authorizeCapture && optionId === option.id}
                   disabled={blocked}
-                  onChange={() => setOptionId(option.id)}
+                  onChange={() => {
+                    setAuthorizeCapture(false)
+                    setOptionId(option.id)
+                  }}
                   className="mt-1"
                 />
               ) : null}
               <span className="min-w-0 space-y-1">
                 <span className="flex flex-wrap items-center gap-2">
                   <span className="font-medium">
-                    {scopeOption ? progress(scopeOption) : option.label}
+                    {scopeOption && captureAvailable
+                      ? progress(scopeOption === 'correct' ? 'captureOrdinary' : 'captureHold')
+                      : scopeOption
+                        ? progress(scopeOption)
+                        : option.label}
                   </span>
                   {recommended ? <Badge variant="default">Recommended</Badge> : null}
                   {isChosen && open ? <Badge variant="outline">Chosen</Badge> : null}
@@ -465,16 +536,22 @@ export function TaskHumanDecisionCard({
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
           <p className="break-words text-sm font-medium">
-            {reviewFindingQuestion
-              ? open
-                ? 'Review findings need your decision'
-                : 'Review findings'
-              : decision.question}
+            {captureAvailable
+              ? progress('captureQuestion')
+              : reviewFindingQuestion
+                ? open
+                  ? 'Review findings need your decision'
+                  : 'Review findings'
+                : decision.question}
           </p>
           {reviewFindingQuestion ? (
             <>
               <p className="break-words text-sm text-muted-foreground">
-                {open ? progress('scopeOnly') : 'The findings referenced by this earlier request.'}
+                {captureAvailable
+                  ? progress('captureExplain')
+                  : open
+                    ? progress('scopeOnly')
+                    : 'The findings referenced by this earlier request.'}
                 {open &&
                 reviewFindingQuestion.findingIds.length > 1 &&
                 decision.options.every(
@@ -488,7 +565,7 @@ export function TaskHumanDecisionCard({
               <ReviewFindingSummary
                 taskId={task.id}
                 question={reviewFindingQuestion}
-                triage={reviewFindingTriage}
+                triage={decision.capture_finding_id ? null : reviewFindingTriage}
               />
             </>
           ) : null}
@@ -500,6 +577,12 @@ export function TaskHumanDecisionCard({
 
       {open ? (
         <>
+          {captureAvailable && decision.capture_instructions ? (
+            <div className="space-y-1 rounded-md bg-muted/40 p-3 text-sm">
+              <p className="font-medium">{progress('captureProposal')}</p>
+              <p className="whitespace-pre-wrap break-words">{decision.capture_instructions}</p>
+            </div>
+          ) : null}
           {optionsList}
 
           {decision.recommendation_rationale ? (
@@ -539,7 +622,11 @@ export function TaskHumanDecisionCard({
               disabled={!canSubmit || answer.isPending}
               onClick={() => void submit()}
             >
-              {answer.isPending ? 'Recording…' : 'Record answer'}
+              {answer.isPending
+                ? 'Recording…'
+                : authorizeCapture
+                  ? progress('captureSubmit')
+                  : 'Record answer'}
             </Button>
           </div>
         </>
@@ -570,6 +657,22 @@ export function TaskHumanDecisionCard({
                 </p>
               </>
             )}
+            {decision.development_capture_scope ? (
+              <div className="mt-3 space-y-1 border-t pt-2">
+                <p className="font-medium">{progress('captureSaved')}</p>
+                <p className="whitespace-pre-wrap break-words">
+                  {decision.development_capture_scope}
+                </p>
+                <p className="text-muted-foreground">
+                  {decision.capture_execution_id
+                    ? progress('captureIssued')
+                    : progress('capturePending')}
+                </p>
+                {decision.capture_execution_id ? (
+                  <code className="break-all text-xs">{decision.capture_execution_id}</code>
+                ) : null}
+              </div>
+            ) : null}
             {decision.answered_option_id ? (
               <p className="mt-1 break-words text-xs text-muted-foreground">
                 Answered{decision.answered_at ? ` ${decision.answered_at}` : ''}

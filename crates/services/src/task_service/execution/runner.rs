@@ -2351,7 +2351,10 @@ fn nested_git_repository(path: &Path, allow_root_git: bool) -> Result<Option<std
 }
 
 // Never persist the grant in a replayable Execution prompt, WorkUnit or handoff.
-async fn development_capture_instructions(db: &db::SqliteDb, execution_id: &str) -> Result<Option<String>> {
+async fn development_capture_instructions(
+    db: &db::SqliteDb,
+    execution_id: &str,
+) -> Result<Option<String>> {
     let grant = sqlx::query_as::<_, (String, String, String)>(
         "SELECT decision_id,finding_id,scope FROM review_development_capture WHERE execution_id=?",
     )

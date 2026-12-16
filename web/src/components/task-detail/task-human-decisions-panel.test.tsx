@@ -315,6 +315,85 @@ describe('TaskHumanDecisionCard', () => {
     expect(screen.queryByRole('button', { name: 'Approve and execute' })).toBeNull()
   })
 
+  function captureDecision() {
+    return reviewFindingDecision({
+      capture_finding_id: reviewFindingId,
+      capture_instructions: 'Collect the missing synthetic development trace.',
+      recommended_option_id: null,
+      options: [
+        { ...decision().options[1], id: 'correct', authority_effect: 'scope' },
+        { ...decision().options[1], id: 'keep_open', authority_effect: 'scope' },
+      ],
+    })
+  }
+
+  it('requires explicit scoped consent and issues a single exact request', async () => {
+    answer.mutateAsync.mockResolvedValue({})
+    render(<TaskHumanDecisionCard task={task} decision={captureDecision()} canAuthority />)
+    const radio = screen.getByRole('radio', { name: /Authorize one development capture/ })
+    expect((radio as HTMLInputElement).checked).toBe(false)
+    expect(screen.getByText('Collect the missing synthetic development trace.')).toBeTruthy()
+    fireEvent.click(radio)
+    const submit = screen.getByRole('button', { name: /Authorize once/ })
+    fireEvent.click(submit)
+    const scope = screen.getByLabelText('Allowed operation and limits')
+    fireEvent.change(scope, { target: { value: 'é'.repeat(1025) } })
+    fireEvent.click(submit)
+    expect(answer.mutateAsync).not.toHaveBeenCalled()
+    fireEvent.change(scope, { target: { value: '  Existing synthetic data only  ' } })
+    fireEvent.click(submit)
+    await waitFor(() => expect(answer.mutateAsync).toHaveBeenCalledTimes(1))
+    expect(answer.mutateAsync.mock.calls[0][0].body).toMatchObject({
+      option_id: 'correct',
+      capture_finding_id: reviewFindingId,
+      development_capture_scope: 'Existing synthetic data only',
+      note: null,
+    })
+  })
+
+  it('never sends a permit after switching to an ordinary correction', async () => {
+    answer.mutateAsync.mockResolvedValue({})
+    render(<TaskHumanDecisionCard task={task} decision={captureDecision()} canAuthority />)
+    fireEvent.click(screen.getByRole('radio', { name: /Authorize one development capture/ }))
+    fireEvent.change(screen.getByLabelText('Allowed operation and limits'), {
+      target: { value: 'Do not submit' },
+    })
+    fireEvent.click(screen.getByRole('radio', { name: /Correct using available evidence/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Record answer' }))
+    await waitFor(() => expect(answer.mutateAsync).toHaveBeenCalledTimes(1))
+    const { body } = answer.mutateAsync.mock.calls[0][0]
+    expect(body.option_id).toBe('correct')
+    expect(body).not.toHaveProperty('development_capture_scope')
+    expect(body).not.toHaveProperty('capture_finding_id')
+  })
+
+  it('blocks non-admin consent and shows issuance as historical evidence', () => {
+    const { rerender } = render(
+      <TaskHumanDecisionCard task={task} decision={captureDecision()} canAuthority={false} />,
+    )
+    expect(
+      (screen.getByRole('radio', { name: /Authorize one development capture/ }) as HTMLInputElement)
+        .disabled,
+    ).toBe(true)
+    rerender(
+      <TaskHumanDecisionCard
+        task={task}
+        decision={{
+          ...captureDecision(),
+          state: 'answered',
+          answered_option_id: 'correct',
+          development_capture_scope: 'Single dev trace',
+          capture_execution_id: 'attempt-42',
+        }}
+        canAuthority
+      />,
+    )
+    expect(screen.queryByRole('radio')).toBeNull()
+    expect(screen.getByText('Single dev trace')).toBeTruthy()
+    expect(screen.getByText('attempt-42')).toBeTruthy()
+    expect(screen.getByText(/Issued to one execution/)).toBeTruthy()
+  })
+
   it('gives review-finding questions a readable heading and exact loaded findings', () => {
     answer.findings = [
       reviewFinding(),

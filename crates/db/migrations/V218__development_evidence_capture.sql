@@ -29,6 +29,9 @@ WHERE d.source_kind='coordination_request' AND d.state IN ('open','answered')
              AND w.task_id=d.task_id AND w.authorization_version=d.authorization_version
              AND w.disposition='wait_for_evidence' AND w.created_at<a.created_at)
  AND NOT EXISTS (SELECT 1 FROM review_finding_resolution x WHERE x.finding_id=f.id)
+ AND (d.state='answered' OR NOT EXISTS (
+     SELECT 1 FROM review_correction_ownership o WHERE o.task_id=f.task_id
+     AND o.finding_id=f.id AND o.pending_owner=1))
  AND EXISTS (SELECT 1 FROM task_dispatch x WHERE x.task_id=d.task_id AND x.state='running');
 
 CREATE TABLE review_development_capture (
@@ -51,6 +54,8 @@ WHEN NEW.execution_id IS NOT NULL OR NOT EXISTS (
       AND m.role IN ('owner','admin')
     WHERE c.decision_id=NEW.decision_id AND c.task_id=NEW.task_id AND c.finding_id=NEW.finding_id
       AND d.state='answered' AND d.answered_option_id='correct'
+      AND NOT EXISTS (SELECT 1 FROM review_correction_ownership o
+                      WHERE o.task_id=c.task_id AND o.finding_id=c.finding_id AND o.pending_owner=1)
       AND NOT EXISTS (SELECT 1 FROM review_correction_link l
                       WHERE l.finding_id=c.finding_id AND l.report_artifact_id=c.report_artifact_id)
 )
@@ -63,7 +68,11 @@ SELECT g.decision_id,e.id AS execution_id,e.task_id
 FROM review_development_capture g
 JOIN human_decision_request d ON d.id=g.decision_id AND d.task_id=g.task_id
  AND d.state='answered' AND d.answered_option_id='correct'
-JOIN review_capture_candidate c ON c.decision_id=d.id AND c.finding_id=g.finding_id
+-- Keep the expensive current-source proof outside the provider join plan.
+-- LIMIT -1 prevents SQLite from flattening the two large view trees.
+JOIN (SELECT * FROM review_capture_candidate WHERE decision_id IN (
+         SELECT decision_id FROM review_development_capture WHERE execution_id IS NULL
+      ) LIMIT -1) c ON c.decision_id=d.id AND c.finding_id=g.finding_id
 JOIN project_member m ON m.project_id=c.project_id AND m.user_id=d.answered_by_user_id
  AND m.role IN ('owner','admin')
 JOIN review_correction_link l ON l.task_id=c.task_id AND l.finding_id=c.finding_id
