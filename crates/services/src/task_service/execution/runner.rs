@@ -3,6 +3,29 @@ use std::path::Path;
 
 const EXECUTION_LOG_BATCH_MAX_ENTRIES: usize = 50;
 const EXECUTION_LOG_BATCH_MAX_WAIT: Duration = Duration::from_millis(500);
+const ACTIVITY_WRITE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Coalesce noisy logs, but also persist the last observation in a burst
+/// if the process then goes quiet. Never manufacture activity on a timer.
+struct ExecutionActivity {
+    pending: Option<String>,
+    deadline: tokio::time::Instant,
+}
+
+impl ExecutionActivity {
+    fn new() -> Self {
+        Self { pending: None, deadline: tokio::time::Instant::now() }
+    }
+
+    async fn flush(&mut self, db: &SqliteDb, id: &str) {
+        let Some(timestamp) = self.pending.take() else { return; };
+        if let Err(error) = ExecutionRepo::update_last_activity_at(db, id, &timestamp).await {
+            tracing::warn!(execution_id = %id, %error, "failed to update execution activity timestamp");
+            self.pending = Some(timestamp);
+        }
+        self.deadline = tokio::time::Instant::now() + ACTIVITY_WRITE_INTERVAL;
+    }
+}
 
 /// Merge the Execution Git identity into `runtime_env`. Existing identity
 /// keys are replaced so Agent-authored configuration cannot supply a human
@@ -872,7 +895,7 @@ impl TaskService {
         let log_max_turns_exceeded = Arc::clone(&max_turns_exceeded);
         let log_assistant_turn_count = Arc::clone(&assistant_turn_count);
         tokio::spawn(async move {
-            let mut last_db_update: Option<std::time::Instant> = None;
+            let mut activity = ExecutionActivity::new();
             let mut last_usage_persist: Option<std::time::Instant> = None;
             let mut assistant_turn_count = 0_u32;
             let mut pending_batch: Vec<executors::LogEntry> = Vec::new();
@@ -905,44 +928,26 @@ impl TaskService {
             };
 
             loop {
-                let next_entry = if let Some(deadline) = flush_deadline {
-                    tokio::select! {
-                        biased;
-                        maybe_entry = log_rx.recv() => maybe_entry,
-                        _ = tokio::time::sleep_until(deadline) => {
-                            flush_batch(&mut pending_batch);
-                            flush_deadline = None;
-                            continue;
-                        }
+                let next_entry = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(activity.deadline), if activity.pending.is_some() => {
+                        activity.flush(&activity_db, &sse_execution_id).await;
+                        continue;
                     }
-                } else {
-                    log_rx.recv().await
+                    _ = tokio::time::sleep_until(flush_deadline.unwrap_or(activity.deadline)), if flush_deadline.is_some() => {
+                        flush_batch(&mut pending_batch);
+                        flush_deadline = None;
+                        continue;
+                    }
+                    maybe_entry = log_rx.recv() => maybe_entry,
                 };
 
                 let Some(entry) = next_entry else {
                     flush_batch(&mut pending_batch);
+                    activity.flush(&activity_db, &sse_execution_id).await;
                     break;
                 };
-
-                if last_db_update
-                    .map(|instant| instant.elapsed() >= Duration::from_secs(30))
-                    .unwrap_or(true)
-                {
-                    if let Err(error) = ExecutionRepo::update_last_activity_at(
-                        activity_db.as_ref(),
-                        &sse_execution_id,
-                        &entry.timestamp,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            execution_id = %sse_execution_id,
-                            %error,
-                            "failed to update execution activity timestamp"
-                        );
-                    }
-                    last_db_update = Some(std::time::Instant::now());
-                }
+                activity.pending = Some(entry.timestamp.clone());
                 if let Some(account_usage) = super::account_usage_from_log_entry(&entry) {
                     let should_persist = last_usage_persist
                         .map(|instant| instant.elapsed() >= Duration::from_secs(5))
@@ -2474,6 +2479,31 @@ impl TaskService {
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quiet_execution_flush_persists_last_observation_and_respects_terminal_state() {
+        let db = SqliteDb::new(db::create_sqlite_pool("sqlite::memory:").await.unwrap());
+        sqlx::raw_sql(
+            "CREATE TABLE execution (id TEXT, status TEXT, last_activity_at TEXT, updated_at TEXT);
+             INSERT INTO execution VALUES ('run','running',NULL,NULL);"
+        ).execute(db.pool()).await.unwrap();
+        let mut activity = ExecutionActivity::new();
+        let observed = "2026-01-02T03:04:05+00:00";
+        activity.pending = Some(observed.to_owned());
+        activity.flush(&db, "run").await;
+        assert!(activity.pending.is_none());
+        assert!(activity.deadline > tokio::time::Instant::now());
+        activity.pending = Some("2026-01-02T03:04:26+00:00".to_owned());
+        activity.flush(&db, "run").await;
+        activity.flush(&db, "run").await;
+        sqlx::query("UPDATE execution SET status='completed',updated_at='final'").execute(db.pool()).await.unwrap();
+        activity.pending = Some("late".to_owned());
+        activity.flush(&db, "run").await;
+        let (stamp, updated): (String,String) = sqlx::query_as("SELECT last_activity_at,updated_at FROM execution WHERE id='run'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(stamp,"2026-01-02T03:04:26+00:00");
+        assert_eq!(updated,"final");
+    }
 
     #[test]
     fn usage_provider_and_model_come_from_execution_snapshot() {

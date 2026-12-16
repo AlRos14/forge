@@ -18,6 +18,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 const DEFAULT_MAX_OUTPUT_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_SUMMARY_CHARS: usize = 500;
+// The service still applies its normal stall timeout after the final heartbeat.
+// A live but wedged CLI must not be able to renew its own grace period.
+const OPENCODE_QUIET_WINDOW: Duration = Duration::from_secs(10 * 60);
 const MODEL_DISCOVERY_TIMEOUT_SECONDS: u64 = 10;
 const OPENCODE_COPILOT_AGENT: &str = "forge-project-copilot";
 const PROJECT_COPILOT_TOKEN_ENV: &str = "FORGE_COPILOT_MCP_TOKEN";
@@ -30,6 +33,25 @@ pub struct OpencodeAdapter {
 struct RunningExecution {
     child: Arc<AsyncMutex<ProcessGroupChild>>,
     cancelled: Arc<AtomicBool>,
+}
+
+impl RunningExecution {
+    async fn quiet_heartbeat(&self, quiet_for: Duration, writer: &mut LogWriter) -> std::io::Result<bool> {
+        if quiet_for >= OPENCODE_QUIET_WINDOW || self.cancelled.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        // An inherited open pipe does not establish that the leader is alive.
+        let exited = self.child.lock().await.try_wait_leader()?.is_some();
+        if exited || self.cancelled.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        writer.write(
+            LogKind::System,
+            LogStream::Heartbeat,
+            serde_json::json!({"type":"opencode_process_heartbeat","quiet_seconds":quiet_for.as_secs()}),
+        ).await?;
+        Ok(true)
+    }
 }
 
 struct ProjectCopilotServer {
@@ -503,13 +525,11 @@ impl HarnessAdapter for OpencodeAdapter {
 
         // Record the process before the first await. If generation retirement
         // races this setup, its cancellation reaches the child handle directly.
-        if let Err(registration_error) = self.insert_execution(
-            ctx.execution_id.clone(),
-            RunningExecution {
-                child: child_arc.clone(),
-                cancelled: cancelled.clone(),
-            },
-        ) {
+        let running = RunningExecution {
+            child: child_arc.clone(),
+            cancelled: cancelled.clone(),
+        };
+        if let Err(registration_error) = self.insert_execution(ctx.execution_id.clone(), running.clone()) {
             let cleanup_result = {
                 let mut child = child_arc.lock().await;
                 crate::command::kill_group_and_wait(&mut child).await
@@ -545,7 +565,11 @@ impl HarnessAdapter for OpencodeAdapter {
             )
             .await?;
 
-        let stream_result = stream_run_output(stdout, stderr, &mut writer).await;
+        let stream_result = stream_run_output(
+            stdout, stderr, &mut writer, &running,
+            Duration::from_secs(ctx.heartbeat_interval_seconds.clamp(1, 60)),
+            !project_copilot && !ctx.availability_probe,
+        ).await;
         let status_result = {
             let mut child = child_arc.lock().await;
             crate::command::kill_group_and_wait(&mut child).await
@@ -883,6 +907,9 @@ async fn stream_run_output(
     stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
     writer: &mut LogWriter,
+    running: &RunningExecution,
+    period: Duration,
+    supervise: bool,
 ) -> Result<RunStreamResult, ExecutorError> {
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut stderr_lines = BufReader::new(stderr).lines();
@@ -894,8 +921,16 @@ async fn stream_run_output(
     let mut error = None;
     let mut stderr_tail = String::new();
 
+    let mut last_output = tokio::time::Instant::now();
+    let mut next_heartbeat = last_output + period;
+    let mut heartbeat_enabled = supervise;
     while !stdout_done || !stderr_done {
         tokio::select! {
+            _ = tokio::time::sleep_until(next_heartbeat), if heartbeat_enabled => {
+                heartbeat_enabled = running.quiet_heartbeat(last_output.elapsed(), writer).await?;
+                next_heartbeat = tokio::time::Instant::now() + period;
+                continue;
+            }
             line = stdout_lines.next_line(), if !stdout_done => {
                 match line? {
                     Some(line) => {
@@ -922,7 +957,10 @@ async fn stream_run_output(
                                 .await?;
                         }
                     }
-                    None => stdout_done = true,
+                    None => {
+                        stdout_done = true;
+                        continue;
+                    }
                 }
             }
             line = stderr_lines.next_line(), if !stderr_done => {
@@ -938,10 +976,18 @@ async fn stream_run_output(
                             )
                             .await?;
                     }
-                    None => stderr_done = true,
+                    None => {
+                        stderr_done = true;
+                        continue;
+                    }
                 }
             }
         }
+        // Only a line from the process starts a fresh window. Neither our
+        // own system events nor EOF may keep a silent process alive.
+        last_output = tokio::time::Instant::now();
+        next_heartbeat = last_output + period;
+        heartbeat_enabled = supervise;
     }
 
     Ok(RunStreamResult {
@@ -2112,6 +2158,70 @@ mod tests {
             normalize_opencode_model_id("openai/gpt-5.2"),
             "openai/gpt-5.2"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quiet_opencode_stream_heartbeats_until_output_without_creating_a_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new("sh");
+        command
+            .current_dir(dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .arg("-c")
+            .arg(r#"while [ ! -f done ]; do sleep 0.05; done
+printf '%s\n' '{"type":"text","sessionID":"ses_quiet","part":{"type":"text","text":"done"}}'"#);
+        let mut child = ProcessGroupChild::spawn(&mut command).unwrap();
+        let stdout = child.inner().stdout.take().unwrap();
+        let stderr = child.inner().stderr.take().unwrap();
+        let running = RunningExecution {
+            child: Arc::new(AsyncMutex::new(child)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut writer = LogWriter::new(dir.path().join("stream.jsonl"), "unit".into(), 4096);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        writer.set_log_sender(tx);
+        let progress = async {
+            let first = rx.recv().await.unwrap();
+            assert_eq!(first.execution_id, "unit");
+            assert_eq!(first.stream, LogStream::Heartbeat);
+            assert_eq!(first.kind, LogKind::System);
+            assert_eq!(first.payload["type"], "opencode_process_heartbeat");
+            assert!(first.payload.get("text").is_none());
+            std::fs::write(dir.path().join("done"), b"").unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                stream_run_output(stdout, stderr, &mut writer, &running, Duration::from_millis(50), true),
+                progress
+            )
+        }).await.expect("quiet CLI has a heartbeat and resumes output");
+        let result = result.unwrap();
+        assert_eq!(result.assistant_output.as_deref(), Some("done"));
+        assert_eq!(result.agent_session_id.as_deref(), Some("ses_quiet"));
+        assert!(running.child.lock().await.wait_leader().await.unwrap().success());
+        running.child.lock().await.kill_and_wait().await.unwrap();
+        assert!(!running.quiet_heartbeat(Duration::from_secs(1), &mut writer).await.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quiet_opencode_live_child_cannot_renew_its_own_deadline_or_ignore_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = tokio::process::Command::new("sleep");
+        command.arg("60");
+        let running = RunningExecution {
+            child: Arc::new(AsyncMutex::new(ProcessGroupChild::spawn(&mut command).unwrap())),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let mut writer = LogWriter::new(dir.path().join("stream.jsonl"), "unit".into(), 4096);
+        assert!(running.quiet_heartbeat(Duration::from_secs(330), &mut writer).await.unwrap());
+        assert!(!running.quiet_heartbeat(OPENCODE_QUIET_WINDOW, &mut writer).await.unwrap());
+        running.cancelled.store(true, Ordering::SeqCst);
+        assert!(!running.quiet_heartbeat(Duration::from_secs(30), &mut writer).await.unwrap());
+        assert_eq!(writer.sequence(), 1);
+        running.child.lock().await.kill_and_wait().await.unwrap();
     }
 
     #[tokio::test]

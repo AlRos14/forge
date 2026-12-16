@@ -84,6 +84,14 @@ jobs:
             forge-linux-x86_64.tar.gz
             forge-linux-x86_64.tar.gz.sha256
           retention-days: 7
+      - name: Quiet execution and stall recovery
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p cli-adapters --lib opencode::tests::
+          cargo test --locked -p services --lib quiet_execution_flush
+          cargo test --locked -p services --lib rotated_logs_keep_execution_alive
+          cargo test --locked -p services --lib heartbeat_monitor_
       - name: Acceptance checks and validation runner
         env:
           FORGE_SKIP_WEB_BUILD: '1'

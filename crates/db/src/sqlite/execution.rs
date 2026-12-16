@@ -2202,7 +2202,8 @@ impl ExecutionRepo for SqliteDb {
     }
 
     async fn update_last_activity_at(&self, id: &str, timestamp: &str) -> Result<()> {
-        sqlx::query("UPDATE execution SET last_activity_at = ?, updated_at = ? WHERE id = ?")
+        // A delayed log flush must never rewrite a terminal receipt.
+        sqlx::query("UPDATE execution SET last_activity_at = ?, updated_at = ? WHERE id = ? AND status = 'running'")
             .bind(timestamp)
             .bind(timestamp)
             .bind(id)

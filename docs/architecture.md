@@ -266,6 +266,13 @@ A Human Execution has no HarnessSession. An Agent Execution references a Harness
 
 Execution admission and external provider Start are separate durable boundaries. Forge commits the Running Execution, its exact WorkspaceLease when required, the `execution.started` event, and a pending Provider Start receipt together. Before sending Start, it atomically records that one attempt has been claimed. An accepted or rejected result is replayed from the receipt. An uncertain result is exposed as `execution_start_uncertain` and does not authorize another provider Start. Execution updates, exact review-subject freezing, HarnessSession result binding, durable event checkpoints, and Orchestrator attempt reservation acquire the SQLite writer before reading the state they will mutate. This prevents WAL read-to-write upgrade failures while preserving the same authority and version checks.
 
+The [Execution inactivity monitor](concepts/executions.md#quiet-executions)
+uses the persisted activity of the exact attempt. OpenCode can report its
+live process for a bounded quiet interval. This does not claim progress,
+extend authority or change an independent review result. The host, lease and
+provider-start checks remain independent (INV-008, INV-010, INV-016,
+INV-030, INV-033 and INV-034).
+
 ## Workspaces and integration
 
 A repository WorkUnit that requires integration receives its exact isolated Workspace and short-lived WorkspaceLease. Its branch and base commit are tied to that WorkUnit. Completing it does not integrate changes by itself. Integration is a separate serialized Git operation with a durable outcome.
