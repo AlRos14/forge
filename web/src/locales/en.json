@@ -301,6 +301,7 @@
     "reviewDecisions": "Review {{total}} decisions",
     "oneRelatedFinding": "1 finding",
     "relatedFindings": "{{total}} findings",
+    "teamAndYou": "Team and you",
     "workContinues": "Team working · decision pending",
     "sharedScope": "One answer applies to all findings in this request. If evidence is missing, keep them open until it is available. Creating corrections starts new work. It cannot share files or grant permissions.",
     "scopeOnly": "Choose how to handle these findings. Neither option grants external access or closes a finding.",

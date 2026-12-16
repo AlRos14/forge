@@ -235,6 +235,7 @@
     "reviewDecisions": "Revisar {{total}} decisiones",
     "oneRelatedFinding": "1 hallazgo",
     "relatedFindings": "{{total}} hallazgos",
+    "teamAndYou": "Equipo y tú",
     "workContinues": "Equipo trabajando · decisión pendiente",
     "sharedScope": "Una respuesta se aplica a todos los hallazgos de esta solicitud. Si faltan pruebas, mantén los hallazgos abiertos hasta que estén disponibles. Crear correcciones encarga trabajo adicional. No comparte archivos ni concede permisos.",
     "scopeOnly": "Elige cómo tratar estos hallazgos. Ambas opciones mantienen los permisos externos actuales y los hallazgos abiertos.",

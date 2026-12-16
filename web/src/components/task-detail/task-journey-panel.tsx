@@ -338,8 +338,10 @@ export function TaskJourneyPanel({
       : []
   const workingWithDecision =
     openHumanDecisionCount > 0 &&
-    journey.nextOwner === 'Team and You' &&
-    activeWorkers.some((unit) => unit.progress_kind === 'correction') &&
+    coordination.dispatch.state === 'running' &&
+    task.lifecycle.state === 'active' &&
+    !coordination.revoked_at &&
+    activeWorkers.length > 0 &&
     !workerFailed &&
     !interrupted &&
     !transport
@@ -449,24 +451,26 @@ export function TaskJourneyPanel({
       <div
         role="status"
         aria-live="polite"
-        className={`rounded-md border p-3 ${needsIntervention && !waitsLead ? statusClasses.blocked : statusClasses.current}`}
+        className={`rounded-md border p-3 ${needsIntervention && !waitsLead && !workingWithDecision ? statusClasses.blocked : statusClasses.current}`}
       >
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs font-medium uppercase tracking-wide opacity-80">
             {progress('next')} ·{' '}
-            {showSearch
-              ? text('waitTeam')
-              : waitsLead
-                ? needsDesign
-                  ? progress('you')
-                  : text('waitTeam')
-                : interrupted
-                  ? progress('you')
-                  : transport
-                    ? 'Forge'
-                    : journey.nextOwner === 'You'
-                      ? progress('you')
-                      : journey.nextOwner}
+            {workingWithDecision
+              ? progress('teamAndYou')
+              : showSearch
+                ? text('waitTeam')
+                : waitsLead
+                  ? needsDesign
+                    ? progress('you')
+                    : text('waitTeam')
+                  : interrupted
+                    ? progress('you')
+                    : transport
+                      ? 'Forge'
+                      : journey.nextOwner === 'You'
+                        ? progress('you')
+                        : journey.nextOwner}
           </p>
           {waitsLead ? (
             <Badge variant="outline">

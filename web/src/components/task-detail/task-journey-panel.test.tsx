@@ -578,6 +578,26 @@ describe('TaskJourneyPanel', () => {
     ).toBe('#task-human-decisions')
   })
 
+  it('keeps ongoing independent review visible while a separate answer is open', () => {
+    data.decisions.push(decision('open'))
+    renderPanel({
+      coordination: overview({ dispatch: { ...overview().dispatch, state: 'running' } }),
+      workUnits: [
+        {
+          id: 'review-unit',
+          role: 'reviewer',
+          progress_kind: 'review',
+          status: 'open',
+          title: 'Review existing records',
+          readiness: { active_execution_ids: ['attempt'] },
+        } as unknown as WorkUnitResponse,
+      ],
+    })
+    expect(screen.getByText('Team working · decision pending')).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Review 1 decision' })).toBeTruthy()
+    expect(screen.queryByText('Blocked · needs intervention')).toBeNull()
+  })
+
   it('does not treat an answered decision as an open Human decision', () => {
     data.decisions.push(decision('answered'))
     renderPanel()
