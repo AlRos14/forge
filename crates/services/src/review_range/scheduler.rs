@@ -989,9 +989,16 @@ impl ReviewScheduler {
         // One independent lookup can cover all outstanding evidence on this
         // head. The activation transaction rechecks authority and exact IDs.
         if frontier == latest_head
-            && self.db.evidence_search_due(
-                task_id, repo_id, latest_head, policy.revision, &coverage.open_finding_ids,
-            ).await?
+            && self
+                .db
+                .evidence_search_due(
+                    task_id,
+                    repo_id,
+                    latest_head,
+                    policy.revision,
+                    &coverage.open_finding_ids,
+                )
+                .await?
         {
             return Ok(Some((
                 ReviewCheckpointReason::EvidenceSearch,
@@ -1227,12 +1234,23 @@ impl ReviewScheduler {
             None
         };
         let evidence_search = reason == ReviewCheckpointReason::EvidenceSearch;
-        if evidence_search && (!at_frontier || !self.db.evidence_search_due(
-            task_id, repo_id, head, policy.revision, &coverage.open_finding_ids,
-        ).await?) {
+        if evidence_search
+            && (!at_frontier
+                || !self
+                    .db
+                    .evidence_search_due(
+                        task_id,
+                        repo_id,
+                        head,
+                        policy.revision,
+                        &coverage.open_finding_ids,
+                    )
+                    .await?)
+        {
             return Ok(None);
         }
-        let refresh = evidence_search || expected_context_revision.is_some()
+        let refresh = evidence_search
+            || expected_context_revision.is_some()
             || (at_frontier
                 && self
                     .needs_policy_refresh(task_id, repo_id, head, policy.revision, &rows)

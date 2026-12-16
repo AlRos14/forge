@@ -2,6 +2,7 @@ import { useInfiniteQuery } from '@tanstack/react-query'
 import { useOperabilityText } from '@/lib/operability-copy'
 import { openTaskControl } from '@/components/task-detail/saved-triage-recovery-panel'
 import { TaskRetryExhaustionsPanel } from '@/components/task-detail/task-retry-exhaustions-panel'
+import { useReviewContext } from '@/api/review-context'
 import { TaskReviewContextPanel } from '@/components/task-detail/task-review-context-panel'
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link } from '@tanstack/react-router'
@@ -296,6 +297,16 @@ export function TaskDetailPage({
   )
   const canManageAutonomy = (membersQuery.data ?? []).some(
     (member) => member.user_id === userId && ['owner', 'admin'].includes(member.role),
+  )
+  const designInputs = useReviewContext(
+    taskId,
+    activeTab === 'overview' &&
+      canManageAutonomy &&
+      Boolean(
+        openFindingsQuery.data?.items.some(
+          (item) => item.open && item.disposition === 'wait_for_design',
+        ),
+      ),
   )
   const onlyCancelledWorkUnitHistory =
     workUnits.length > 0 && !workUnits.some((unit) => unit.status !== 'cancelled')
@@ -870,6 +881,10 @@ export function TaskDetailPage({
               <TaskJourneyPanel
                 key={task.id}
                 canManageReviewInputs={canManageAutonomy}
+                reviewContext={
+                  canManageAutonomy && !designInputs.isError ? designInputs.data : undefined
+                }
+                reviewContextError={designInputs.isError}
                 reviewFindingsQuery={openFindingsQuery}
                 task={task}
                 executions={executions}

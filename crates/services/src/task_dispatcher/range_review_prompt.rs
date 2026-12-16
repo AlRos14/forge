@@ -124,7 +124,10 @@ pub(super) async fn range_review_context(
         diffstat: &diffstat,
         findings: &findings,
     });
-    if checkpoint.reasons.contains(&db::ReviewCheckpointReason::EvidenceSearch) {
+    if checkpoint
+        .reasons
+        .contains(&db::ReviewCheckpointReason::EvidenceSearch)
+    {
         let conditions = sqlx::query_as::<_, (String, String)>(
             "SELECT w.finding_id,w.instructions FROM review_finding_wait w
              JOIN work_unit_review_range subject ON subject.task_id=w.task_id

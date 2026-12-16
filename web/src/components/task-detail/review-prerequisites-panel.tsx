@@ -19,6 +19,8 @@ type Props = {
   checkpoints: ReviewCheckpointResponse[]
   stale?: boolean
   checking?: boolean
+  savedDesigns?: ReadonlySet<string>
+  checkingDesign?: boolean
   canManage: boolean
   canRequest: boolean
   onOpenFinding?: (id: string) => void
@@ -60,6 +62,8 @@ function RepositoryWaits({
   repoId,
   waits,
   canManage,
+  savedDesigns,
+  checkingDesign,
   stale,
   checking,
   canRequest,
@@ -76,16 +80,33 @@ function RepositoryWaits({
   const activeId =
     repo?.active_checkpoint_id ??
     checkpoints.find(
-      (c) => c.repo_id === repoId && ['queued', 'in_review', 'pending'].includes(c.state),
+      (c) =>
+        c.repo_id === repoId &&
+        (!repo?.candidate_commit || !c.head_commit || c.head_commit === repo.candidate_commit) &&
+        ['queued', 'in_review', 'pending'].includes(c.state),
     )?.id
-  const hasDesign = waits.some((w) => w.disposition === 'wait_for_design')
+  const active = checkpoints.find((c) => c.id === activeId && c.repo_id === repoId)
+  const search = active?.reasons?.includes('evidence_search')
+  const hasDesign = waits.some(
+    (w) => w.disposition === 'wait_for_design' && !savedDesigns?.has(w.id),
+  )
+  const recorded = waits.some((w) => savedDesigns?.has(w.id))
+  const needsDesign = hasDesign && !checkingDesign
   const hasEvidence = waits.some((w) => w.disposition === 'wait_for_evidence')
   const editorId = 'review-inputs-' + repoId
   const open = expanded && canManage
   const openLabel =
-    hasDesign && hasEvidence ? 'waitAction' : hasDesign ? 'waitActionDesign' : 'waitActionEvidence'
+    needsDesign && hasEvidence
+      ? 'waitAction'
+      : needsDesign
+        ? 'waitActionDesign'
+        : recorded || checkingDesign
+          ? 'waitViewInputs'
+          : 'waitActionEvidence'
   return (
-    <div className="min-w-0 rounded-lg border border-amber-400/50 text-sm">
+    <div
+      className={`min-w-0 rounded-lg border text-sm ${needsDesign && canManage ? 'border-amber-400/50' : 'border-border-subtle'}`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-t-lg bg-muted/40 px-3 py-2">
         <strong className="min-w-0 [overflow-wrap:anywhere]">
           <RepositoryIdentity repoId={repoId} />
@@ -94,7 +115,7 @@ function RepositoryWaits({
           <Button
             type="button"
             size="sm"
-            variant={open ? 'outline' : 'default'}
+            variant={open || !needsDesign ? 'outline' : 'default'}
             aria-expanded={open}
             aria-controls={editorId}
             onClick={() => {
@@ -104,13 +125,18 @@ function RepositoryWaits({
           >
             {text(open ? 'waitHide' : openLabel)}
           </Button>
-        ) : (
+        ) : hasDesign ? (
           <span className="text-xs text-muted-foreground">{text('waitReadOnly')}</span>
-        )}
+        ) : null}
       </div>
+      {hasEvidence ? (
+        <p className="border-t bg-muted/20 px-3 py-2 text-sm">{text('waitTeamOwns')}</p>
+      ) : null}
       {activeId ? (
         <p className="border-t p-3 text-xs">
-          {text('waitInReview')}{' '}
+          {search
+            ? text(active?.state === 'in_review' ? 'waitSearchReview' : 'waitSearchQueued')
+            : text('waitInReview')}{' '}
           <button type="button" className="underline" onClick={() => onOpenReview(activeId)}>
             {text('waitCheck')}
           </button>
@@ -122,13 +148,33 @@ function RepositoryWaits({
             <li key={f.id} className="min-w-0 space-y-1 px-3 py-2.5 [overflow-wrap:anywhere]">
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <Badge variant="outline">{f.severity}</Badge>
-                <span className="font-medium text-amber-800 dark:text-amber-300">
-                  {prerequisiteLabel(f.disposition)}
-                </span>
+                {f.disposition === 'wait_for_evidence' ? (
+                  <>
+                    <Badge variant="secondary">{text('waitTeam')}</Badge>
+                    <span>{prerequisiteLabel(f.disposition)}</span>
+                  </>
+                ) : savedDesigns?.has(f.id) ? (
+                  <span className="font-medium text-emerald-800 dark:text-emerald-300">
+                    {text('waitSavedPending')}
+                  </span>
+                ) : (
+                  <span className="font-medium text-amber-800 dark:text-amber-300">
+                    {checkingDesign ? text('waitDesignTopic') : prerequisiteLabel(f.disposition)}
+                  </span>
+                )}
               </div>
               <p className="font-medium">{f.title}</p>
               {f.resume_when ? (
-                <p className="whitespace-pre-wrap text-sm text-muted-foreground">{f.resume_when}</p>
+                savedDesigns?.has(f.id) || f.disposition === 'wait_for_evidence' ? (
+                  <details className="text-sm text-muted-foreground">
+                    <summary className="w-fit cursor-pointer">{text('waitCondition')}</summary>
+                    <p className="mt-1 whitespace-pre-wrap">{f.resume_when}</p>
+                  </details>
+                ) : (
+                  <p className="whitespace-pre-wrap text-sm text-muted-foreground">
+                    {f.resume_when}
+                  </p>
+                )
               ) : null}
               {onOpenFinding ? (
                 <button

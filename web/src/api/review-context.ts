@@ -4,9 +4,10 @@ import { apiFetch } from './client'
 
 export const reviewContextKey = (taskId: string) => ['task-review-context', taskId] as const
 
-export function useReviewContext(taskId: string) {
+export function useReviewContext(taskId: string, enabled = true) {
   return useQuery({
     queryKey: reviewContextKey(taskId),
+    enabled,
     queryFn: ({ signal }) =>
       apiFetch<ReviewContextResponse>(`/tasks/${taskId}/review-context`, { signal }),
   })

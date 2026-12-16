@@ -1,5 +1,5 @@
 import { ReviewPrerequisites } from './review-prerequisites-panel'
-import { reviewPrerequisites } from './review-prerequisites'
+import { priorEntry, reviewPrerequisites } from './review-prerequisites'
 import { needsRecoveryChoice } from './interrupted-work'
 import { TaskProgress } from './task-progress'
 import { useProgressText } from '@/components/work-progress'
@@ -29,6 +29,7 @@ import type {
   ProjectMemberResponse,
   RepoReviewCoverageResponse,
   ReviewCheckpointResponse,
+  ReviewContextResponse,
   ReviewLineResponse,
   Task,
   TaskCoordinationOverviewResponse,
@@ -163,6 +164,8 @@ export function TaskJourneyPanel({
   task,
   executions = [],
   canManageReviewInputs = false,
+  reviewContext,
+  reviewContextError,
   reviewFindingsQuery,
   onOpenFinding,
   coordination,
@@ -188,6 +191,8 @@ export function TaskJourneyPanel({
   task: Task
   executions?: ExecutionResponse[]
   canManageReviewInputs?: boolean
+  reviewContext?: ReviewContextResponse
+  reviewContextError?: boolean
   reviewFindingsQuery: Pick<
     ReturnType<typeof useTaskReviewFindingsQuery>,
     'data' | 'isError' | 'isFetching' | 'refetch'
@@ -345,7 +350,14 @@ export function TaskJourneyPanel({
     coordination.dispatch.state !== 'cancelled'
       ? reviewPrerequisites(reviewFindingItems, humanDecisions, heldIds)
       : []
-  const designCount = waits.filter((f) => f.disposition === 'wait_for_design').length
+  const designs = waits.filter((f) => f.disposition === 'wait_for_design')
+  const savedDesigns = new Set(
+    designs.filter((f) => reviewContext && priorEntry(reviewContext, f)).map((f) => f.id),
+  )
+  const unsavedCount = designs.length - savedDesigns.size
+  const checkingDesign = canManageReviewInputs && designs.length > 0 && !reviewContext
+  const needsDesign = canManageReviewInputs && !checkingDesign && unsavedCount > 0
+  const evidenceCount = waits.length - designs.length
   const waitIds = new Set(waits.map((f) => f.id))
   const running = coordination.dispatch.state === 'running'
   const waitsLead =
@@ -413,13 +425,13 @@ export function TaskJourneyPanel({
       <div
         role="status"
         aria-live="polite"
-        className={`rounded-md border p-3 ${needsIntervention ? statusClasses.blocked : statusClasses.current}`}
+        className={`rounded-md border p-3 ${needsIntervention && !waitsLead ? statusClasses.blocked : statusClasses.current}`}
       >
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs font-medium uppercase tracking-wide opacity-80">
             {progress('next')} ·{' '}
             {waitsLead
-              ? canManageReviewInputs
+              ? needsDesign
                 ? progress('you')
                 : text('waitTeam')
               : interrupted
@@ -432,7 +444,8 @@ export function TaskJourneyPanel({
           </p>
           {waitsLead ? (
             <Badge variant="outline">
-              {text('waitCount')} · {waits.length}
+              {needsDesign ? text('waitDesignCount') : text('waitCount')} ·{' '}
+              {needsDesign ? unsavedCount : waits.length}
             </Badge>
           ) : needsIntervention ? (
             <Badge variant="destructive">
@@ -444,7 +457,15 @@ export function TaskJourneyPanel({
         </div>
         <p className="mt-1 break-words text-base font-semibold sm:text-lg">
           {waitsLead ? (
-            text('waitIdle')
+            checkingDesign ? (
+              text(reviewContextError ? 'waitLoadError' : 'waitLoading')
+            ) : needsDesign ? (
+              text('waitIdle')
+            ) : evidenceCount ? (
+              text('waitTeamIdle')
+            ) : (
+              text(savedDesigns.size ? 'waitSavedIdle' : 'waitDesign')
+            )
           ) : interrupted ? (
             <button
               type="button"
@@ -533,14 +554,19 @@ export function TaskJourneyPanel({
         ) : null}
         {waits.length > 0 ? (
           <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm">
-            {designCount > 0 ? (
+            {unsavedCount > 0 && !checkingDesign ? (
               <span>
-                {text('waitDesignCount')} · <strong>{designCount}</strong>
+                {text('waitDesignCount')} · <strong>{unsavedCount}</strong>
               </span>
             ) : null}
-            {waits.length > designCount ? (
+            {savedDesigns.size > 0 ? (
               <span>
-                {text('waitEvidenceCount')} · <strong>{waits.length - designCount}</strong>
+                {text('waitDesignSaved')} · <strong>{savedDesigns.size}</strong>
+              </span>
+            ) : null}
+            {evidenceCount > 0 ? (
+              <span>
+                {text('waitEvidenceCount')} · <strong>{evidenceCount}</strong>
               </span>
             ) : null}
             <a className="underline underline-offset-4" href="#task-review-inputs">
@@ -550,7 +576,8 @@ export function TaskJourneyPanel({
         ) : null}
         {humanDecisionsState === 'loaded' &&
         reviewFindingsState === 'loaded' &&
-        !waits.length &&
+        !needsDesign &&
+        !checkingDesign &&
         !interrupted &&
         !openHumanDecisionCount &&
         !journey.escalatedToHuman ? (
@@ -581,6 +608,8 @@ export function TaskJourneyPanel({
           checking={reviewCoverageState === 'loading' || reviewCheckpointsState === 'loading'}
           task={task}
           waits={waits}
+          savedDesigns={savedDesigns}
+          checkingDesign={checkingDesign}
           coverage={reviewCoverage}
           checkpoints={reviewCheckpoints}
           canManage={canManageReviewInputs && humanDecisionsState === 'loaded'}

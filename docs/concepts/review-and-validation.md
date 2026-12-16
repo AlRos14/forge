@@ -46,8 +46,8 @@ uses a review checkpoint. An unchanged wait cannot trigger repeated searches.
 The owner can optionally attach material at any time.
 
 In the Task overview, go to **What the review needs**. For the affected
-repository, select **Provide input** (or the specific design or evidence
-action). Review the condition for each finding and enter the
+repository, select **Provide input**, **Add evidence (optional)** or
+**View saved input and review options** as applicable. Review the condition for each finding and enter the
 approved design and its reference or the relevant evidence excerpt. A file
 identifies the source. Its contents are not automatically extracted.
 

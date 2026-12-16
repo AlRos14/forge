@@ -1,3 +1,4 @@
+import { inputTitle, priorEntry } from './review-prerequisites'
 import { useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { apiFetch } from '@/api/client'
@@ -33,20 +34,6 @@ type Props = {
 type Answer = Pick<ReviewContextEntry, 'content' | 'media_asset_id'>
 type Draft = { revision: number; answers: Record<string, Answer> }
 
-// A marker is only a way to find editable inputs in the existing context.
-// Findings, dispositions and closure always come from the server ledger.
-function inputTitle(f: ReviewFindingResponse) {
-  let title = '[' + f.id + ']'
-  const encoder = new TextEncoder()
-  for (const char of ' ' + f.title) {
-    if (encoder.encode(title + char).length > 200) break
-    title += char
-  }
-  return title
-}
-function priorEntry(context: ReviewContextResponse, f: ReviewFindingResponse) {
-  return context.entries.find((e) => e.repo_id === f.repo_id && e.title === inputTitle(f))
-}
 function buildEntries(
   context: ReviewContextResponse,
   waits: ReviewFindingResponse[],
@@ -255,7 +242,9 @@ function InputForm({
             disabled={submit.isPending}
           >
             <p className="text-xs font-medium text-muted-foreground">
-              {f.severity} · {prerequisiteLabel(f.disposition)}
+              {f.severity} ·{' '}
+              {design && saved ? text('waitSavedPending') : prerequisiteLabel(f.disposition)}
+              {!design ? ' · ' + text('waitActionEvidence') : null}
             </p>
             <label className="block font-semibold" htmlFor={inputId}>
               {f.title}

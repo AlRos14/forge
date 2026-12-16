@@ -1475,8 +1475,14 @@ impl ReviewCheckpointRepo for SqliteDb {
         {
             return Err(DbError::VersionConflict);
         }
-        if checkpoint.reasons.contains(&ReviewCheckpointReason::EvidenceSearch) {
-            let ids = input.review_range.input_findings.iter()
+        if checkpoint
+            .reasons
+            .contains(&ReviewCheckpointReason::EvidenceSearch)
+        {
+            let ids = input
+                .review_range
+                .input_findings
+                .iter()
                 .map(|finding| finding.finding_id.clone())
                 .collect::<Vec<_>>();
             if !matches!(&input.work_unit.assigned_actor, Some(ActorRef::Agent(_)))

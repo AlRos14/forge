@@ -9,6 +9,7 @@ import type {
   HumanDecisionResponse,
   RepoReviewCoverageResponse,
   ReviewCheckpointResponse,
+  ReviewContextResponse,
   ReviewFindingResponse,
   Task,
   TaskCoordinationOverviewResponse,
@@ -272,6 +273,7 @@ describe('TaskJourneyPanel', () => {
     )
     renderPanel({
       canManageReviewInputs: true,
+      reviewContext: { entries: [] } as unknown as ReviewContextResponse,
       coordination: overview({
         dispatch: { ...overview().dispatch, state: 'running' },
         review_triage: [
@@ -292,6 +294,55 @@ describe('TaskJourneyPanel', () => {
       '#task-review-inputs',
     )
     expect(screen.getByRole('button', { name: 'Provide input' })).toBeTruthy()
+  })
+
+  it('leaves evidence and recorded design with the team even for an owner', () => {
+    const design = {
+      id: 'design',
+      title: 'Pools',
+      repo_id: 'infra',
+      open: true,
+      severity: 'P2',
+      disposition: 'wait_for_design',
+    }
+    data.findings.push(
+      design,
+      { ...design, id: 'keys', title: 'JWKS', disposition: 'wait_for_evidence' },
+      { ...design, id: 'stack', title: 'Stack', disposition: 'wait_for_evidence' },
+    )
+    renderPanel({
+      canManageReviewInputs: true,
+      reviewContext: {
+        entries: [{ title: '[design] Pools', repo_id: 'infra', content: 'Approved sequence' }],
+      } as ReviewContextResponse,
+      coordination: overview({ dispatch: { ...overview().dispatch, state: 'running' } }),
+    })
+    expect(screen.getByText('Design saved · finding still open')).toBeTruthy()
+    expect(screen.getByText(/team is responsible for the missing evidence/)).toBeTruthy()
+    expect(screen.getByText('No decision requests pending')).toBeTruthy()
+    expect(screen.getByText(/Team evidence ·/).textContent).toContain('2')
+    expect(screen.queryByText(/Next step · You/i)).toBeNull()
+    expect(screen.queryByText('Waiting for a design decision')).toBeNull()
+    expect(screen.getByRole('button', { name: 'View saved input and review options' })).toBeTruthy()
+  })
+
+  it('does not assign evidence to a manager or invent an active agent', () => {
+    data.findings.push({
+      id: 'keys',
+      title: 'JWKS',
+      repo_id: 'infra',
+      open: true,
+      severity: 'P2',
+      disposition: 'wait_for_evidence',
+    })
+    renderPanel({
+      canManageReviewInputs: true,
+      coordination: overview({ dispatch: { ...overview().dispatch, state: 'running' } }),
+    })
+    expect(screen.getByText(/No agents are running/)).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Add evidence (optional)' })).toBeTruthy()
+    expect(screen.queryByText(/Next step · You/i)).toBeNull()
+    expect(screen.queryByText(/search queued/)).toBeNull()
   })
 
   it('keeps the active human decision ahead of unrelated review context', () => {

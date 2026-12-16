@@ -105,6 +105,25 @@ describe('Review inputs', () => {
     expect(screen.queryByRole('button', { name: 'Provide input' })).toBeNull()
     expect(fetch).not.toHaveBeenCalled()
   })
+  it('links a queued evidence search to its actual checkpoint', () => {
+    const onOpenReview = vi.fn()
+    renderInputs({
+      onOpenReview,
+      waits: [waits[1]!],
+      checkpoints: [
+        {
+          id: 'cp',
+          repo_id: 'infra',
+          state: 'pending',
+          reasons: ['evidence_search'],
+        } as import('@/types/generated').ReviewCheckpointResponse,
+      ],
+    })
+    expect(screen.getByText(/Evidence search queued/)).toBeTruthy()
+    fireEvent.click(button('Open review'))
+    expect(onOpenReview).toHaveBeenCalledWith('cp')
+    expect(fetch).not.toHaveBeenCalled()
+  })
   it('saves a single input without starting a review and preserves unrelated context', async () => {
     fetch.mockResolvedValueOnce(context).mockResolvedValueOnce(saved)
     renderInputs()

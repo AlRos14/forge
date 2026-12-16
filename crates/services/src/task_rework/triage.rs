@@ -427,9 +427,14 @@ impl TaskReworkService {
         .await?
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
-        let evidence_search = ReviewCheckpointRepo::get_review_checkpoint(&*self.db, &report.checkpoint_id)
-            .await?
-            .is_some_and(|checkpoint| checkpoint.reasons.contains(&db::ReviewCheckpointReason::EvidenceSearch));
+        let evidence_search =
+            ReviewCheckpointRepo::get_review_checkpoint(&*self.db, &report.checkpoint_id)
+                .await?
+                .is_some_and(|checkpoint| {
+                    checkpoint
+                        .reasons
+                        .contains(&db::ReviewCheckpointReason::EvidenceSearch)
+                });
         let mut waits = std::collections::BTreeMap::new();
         let routes = sqlx::query_as::<_, (String, String, String)>(
             "SELECT w.finding_id,w.disposition,w.instructions FROM review_finding_wait w

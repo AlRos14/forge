@@ -4136,16 +4136,33 @@ async fn wait_context_evidence_search_is_independent_and_deduplicated() {
     .fetch_one(f.db.pool())
     .await
     .unwrap();
-    assert_eq!(frozen_input_finding_ids(&f, &search).await, vec![finding.clone()]);
-    let checkpoint = ReviewCheckpointRepo::get_review_checkpoint(&*f.db, &search).await.unwrap().unwrap();
-    assert!(!f.db.evidence_search_due(&f.task_id, &f.repo_id, &f.boundary_head, checkpoint.policy_revision, &[finding]).await.unwrap());
+    assert_eq!(
+        frozen_input_finding_ids(&f, &search).await,
+        vec![finding.clone()]
+    );
+    let checkpoint = ReviewCheckpointRepo::get_review_checkpoint(&*f.db, &search)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!f
+        .db
+        .evidence_search_due(
+            &f.task_id,
+            &f.repo_id,
+            &f.boundary_head,
+            checkpoint.policy_revision,
+            &[finding]
+        )
+        .await
+        .unwrap());
     assert!(barrier_blocks_dependent(&f).await);
     for table in ["review_correction_link", "human_decision_request"] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE task_id=?"))
-            .bind(&f.task_id)
-            .fetch_one(f.db.pool())
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE task_id=?"))
+                .bind(&f.task_id)
+                .fetch_one(f.db.pool())
+                .await
+                .unwrap();
         assert_eq!(count, 0);
     }
 }
