@@ -559,9 +559,23 @@ describe('TaskJourneyPanel', () => {
     data.decisions.push(decision('open'))
     renderPanel()
 
-    const link = screen.getByRole('link', { name: 'Revisar el asunto pendiente' })
+    const link = screen.getByRole('link', { name: 'Review 1 decision' })
     expect(link.getAttribute('href')).toBe('#task-human-decisions')
     expect(screen.queryByText('Should we continue?')).toBeNull()
+  })
+
+  it('counts one answer for two findings within the same request', () => {
+    const report = '11111111-1111-4111-8111-111111111111'
+    const ids = ['22222222-2222-4222-8222-222222222222', '33333333-3333-4333-8333-333333333333']
+    data.decisions.push({
+      ...decision('open'),
+      question: `Choose how to handle the Human-routed findings in ReviewReport ${report}: ${ids.join(' ')}`,
+      evidence_links: [{ kind: 'review_report', id: report }],
+    })
+    renderPanel()
+    expect(
+      screen.getByRole('link', { name: 'Review 1 decision · 2 findings' }).getAttribute('href'),
+    ).toBe('#task-human-decisions')
   })
 
   it('does not treat an answered decision as an open Human decision', () => {

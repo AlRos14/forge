@@ -154,12 +154,6 @@ function groupBlockers(blockers: JourneyProjection['blockerDetails']): BlockerGr
   return [...groups.values()]
 }
 
-function openHumanDecisionLabel(count: number) {
-  return count === 1
-    ? 'Revisar el asunto pendiente'
-    : `Revisar los ${String(count)} asuntos pendientes`
-}
-
 export function TaskJourneyPanel({
   task,
   executions = [],
@@ -334,14 +328,21 @@ export function TaskJourneyPanel({
   const activeExecutionCount = new Set(
     workUnits.flatMap((unit) => unit.readiness?.active_execution_ids ?? []),
   ).size
-  const openHumanDecisionCount =
-    humanDecisionsState === 'loaded' ? humanDecisionSummary(humanDecisions).actions : 0
+  const decisions = humanDecisionSummary(humanDecisionsState === 'loaded' ? humanDecisions : [])
+  const openHumanDecisionCount = decisions.requests
   const activeWorkers =
     workUnitsState === 'loaded'
       ? workUnits.filter(
           (unit) => unit.status === 'open' && unit.readiness?.active_execution_ids.length,
         )
       : []
+  const workingWithDecision =
+    openHumanDecisionCount > 0 &&
+    journey.nextOwner === 'Team and You' &&
+    activeWorkers.some((unit) => unit.progress_kind === 'correction') &&
+    !workerFailed &&
+    !interrupted &&
+    !transport
   const heldIds =
     coordination.review_triage?.flatMap((triage) => triage.retained_hold_finding_ids ?? []) ?? []
   const waits =
@@ -472,6 +473,8 @@ export function TaskJourneyPanel({
               {needsDesign ? text('waitDesignCount') : text('waitCount')} ·{' '}
               {needsDesign ? unsavedCount : waits.length}
             </Badge>
+          ) : workingWithDecision ? (
+            <Badge variant="outline">{progress('workContinues')}</Badge>
           ) : needsIntervention ? (
             <Badge variant="destructive">
               {workerFailed ? text('technicalStop') : progress('blockedAction')}
@@ -588,7 +591,15 @@ export function TaskJourneyPanel({
             href="#task-human-decisions"
             className="mt-2 inline-block break-words text-sm font-medium underline underline-offset-4 hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            {openHumanDecisionLabel(openHumanDecisionCount)}
+            {progress(openHumanDecisionCount === 1 ? 'reviewOneDecision' : 'reviewDecisions', {
+              total: openHumanDecisionCount,
+            })}
+            {decisions.findings > 0
+              ? ' · ' +
+                progress(decisions.findings === 1 ? 'oneRelatedFinding' : 'relatedFindings', {
+                  total: decisions.findings,
+                })
+              : null}
           </a>
         ) : null}
         {waits.length > 0 ? (

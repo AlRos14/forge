@@ -475,6 +475,15 @@ export function TaskHumanDecisionCard({
             <>
               <p className="break-words text-sm text-muted-foreground">
                 {open ? progress('scopeOnly') : 'The findings referenced by this earlier request.'}
+                {open &&
+                reviewFindingQuestion.findingIds.length > 1 &&
+                decision.options.every(
+                  (option) =>
+                    option.authority_effect === 'scope' &&
+                    ['correct', 'keep_open'].includes(option.id),
+                )
+                  ? ' ' + progress('sharedScope')
+                  : null}
               </p>
               <ReviewFindingSummary
                 taskId={task.id}
@@ -750,9 +759,15 @@ export function TaskHumanDecisionsPanel({
         ))}
       {openItems.length ? (
         <p className="text-sm text-muted-foreground">
-          {summary.findings} hallazgos distintos · {summary.otherQuestions} otras preguntas ·{' '}
-          {summary.requests} solicitudes abiertas. Cada respuesta se aplica a la revisión indicada;
-          las fuentes antiguas conservan su propio historial.
+          {progress(summary.requests === 1 ? 'oneDecision' : 'pendingDecisions', {
+            total: summary.requests,
+          })}
+          {summary.findings > 0
+            ? ' · ' +
+              progress(summary.findings === 1 ? 'oneRelatedFinding' : 'relatedFindings', {
+                total: summary.findings,
+              })
+            : null}
         </p>
       ) : null}
       {groups.map((group) => (
