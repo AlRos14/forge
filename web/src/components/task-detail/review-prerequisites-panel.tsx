@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { RepositoryIdentity } from '@/components/repository-identity'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -15,6 +15,7 @@ import { ReviewInputEditor } from './review-input-editor'
 type Props = {
   task: Task
   waits: ReviewFindingResponse[]
+  renderCapture?: (findingId: string) => ReactNode
   coverage: RepoReviewCoverageResponse[]
   checkpoints: ReviewCheckpointResponse[]
   stale?: boolean
@@ -61,6 +62,7 @@ function RepositoryWaits({
   task,
   repoId,
   waits,
+  renderCapture,
   canManage,
   savedDesigns,
   checkingDesign,
@@ -164,6 +166,7 @@ function RepositoryWaits({
                 )}
               </div>
               <p className="font-medium">{f.title}</p>
+              {renderCapture?.(f.id)}
               {f.resume_when ? (
                 savedDesigns?.has(f.id) || f.disposition === 'wait_for_evidence' ? (
                   <details className="text-sm text-muted-foreground">

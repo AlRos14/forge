@@ -263,8 +263,12 @@ pub async fn capture_preflight(
     Path((task_id, decision_id)): Path<(String, String)>,
     user: AuthenticatedUser,
 ) -> ApiResult<Json<api_types::CapturePreflightResponse>> {
-    tasks::require_task_visible(&state,&task_id,&user).await?;
-    Ok(Json(service(&state).capture_preflight(&task_id,&decision_id,&user.user_id).await?))
+    tasks::require_task_visible(&state, &task_id, &user).await?;
+    Ok(Json(
+        service(&state)
+            .capture_preflight(&task_id, &decision_id, &user.user_id)
+            .await?,
+    ))
 }
 
 pub async fn answer_task_decision(

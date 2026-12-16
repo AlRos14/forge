@@ -14,6 +14,12 @@ import {
   describeDecisionContinuation,
 } from './task-human-decisions-panel'
 
+const probe = vi.hoisted(() => vi.fn())
+vi.mock('./capture-readiness', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./capture-readiness')>()),
+  checkCaptureReadiness: probe,
+}))
+
 const answer = vi.hoisted(() => ({
   mutateAsync: vi.fn(),
   isPending: false,
@@ -327,37 +333,74 @@ describe('TaskHumanDecisionCard', () => {
     })
   }
 
-  it('requires explicit scoped consent and issues a single exact request', async () => {
+  const ready = {
+    status: 'ready',
+    scope: 'Existing synthetic data only',
+    preparation_digest: 'd'.repeat(64),
+  }
+  const captureRadio = /Authorize one development capture/
+  async function checkReady() {
+    probe.mockResolvedValueOnce(ready)
+    fireEvent.click(screen.getByRole('button', { name: /Check capture readiness|Check again/ }))
+    return screen.findByRole('radio', { name: captureRadio })
+  }
+
+  it('requires an exact, successful check and explicit consent', async () => {
     answer.mutateAsync.mockResolvedValue({})
     render(<TaskHumanDecisionCard task={task} decision={captureDecision()} canAuthority />)
-    const radio = screen.getByRole('radio', { name: /Authorize one development capture/ })
+    expect(screen.queryByRole('radio', { name: captureRadio })).toBeNull()
+    const radio = await checkReady()
+    expect(probe).toHaveBeenCalledWith(task.id, 'decision-1')
     expect((radio as HTMLInputElement).checked).toBe(false)
-    expect(screen.getByText('Collect the missing synthetic development trace.')).toBeTruthy()
-    fireEvent.click(radio)
-    const submit = screen.getByRole('button', { name: /Authorize once/ })
-    fireEvent.click(submit)
-    const scope = screen.getByLabelText('Allowed operation and limits')
-    fireEvent.change(scope, { target: { value: 'é'.repeat(1025) } })
-    fireEvent.click(submit)
+    expect(screen.getByText('Existing synthetic data only')).toBeTruthy()
     expect(answer.mutateAsync).not.toHaveBeenCalled()
-    fireEvent.change(scope, { target: { value: '  Existing synthetic data only  ' } })
-    fireEvent.click(submit)
+    fireEvent.click(radio)
+    fireEvent.click(screen.getByRole('button', { name: /Authorize once/ }))
     await waitFor(() => expect(answer.mutateAsync).toHaveBeenCalledTimes(1))
     expect(answer.mutateAsync.mock.calls[0][0].body).toMatchObject({
       option_id: 'correct',
       capture_finding_id: reviewFindingId,
-      development_capture_scope: 'Existing synthetic data only',
+      development_capture_scope: ready.scope,
+      capture_preparation_digest: ready.preparation_digest,
       note: null,
     })
+  })
+
+  it.each([
+    ['access_missing', /prepare secure access to/],
+    ['fixture_missing', /prepare synthetic test data/],
+    ['both_missing', /prepare secure access and synthetic test data/],
+    ['not_configured', /No development adapter/],
+    ['unavailable', /could not verify/],
+    ['ready', /could not verify/],
+  ] as const)(
+    'fails closed for missing or incomplete readiness %s and allows recovery',
+    async (status, label) => {
+      probe.mockResolvedValueOnce({ status })
+      render(<TaskHumanDecisionCard task={task} decision={captureDecision()} canAuthority />)
+      fireEvent.click(screen.getByRole('button', { name: 'Check capture readiness' }))
+      expect(await screen.findByText(label)).toBeTruthy()
+      expect(screen.queryByRole('radio', { name: captureRadio })).toBeNull()
+      expect(answer.mutateAsync).not.toHaveBeenCalled()
+      expect(await checkReady()).toBeTruthy()
+    },
+  )
+
+  it('drops a stale permit and requires another check on conflict', async () => {
+    answer.mutateAsync.mockRejectedValue(new ApiError('changed', 409))
+    render(<TaskHumanDecisionCard task={task} decision={captureDecision()} canAuthority />)
+    fireEvent.click(await checkReady())
+    fireEvent.click(screen.getByRole('button', { name: /Authorize once/ }))
+    await waitFor(() => expect(screen.queryByRole('radio', { name: captureRadio })).toBeNull())
+    expect(
+      (screen.getByRole('button', { name: 'Record answer' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
   })
 
   it('never sends a permit after switching to an ordinary correction', async () => {
     answer.mutateAsync.mockResolvedValue({})
     render(<TaskHumanDecisionCard task={task} decision={captureDecision()} canAuthority />)
-    fireEvent.click(screen.getByRole('radio', { name: /Authorize one development capture/ }))
-    fireEvent.change(screen.getByLabelText('Allowed operation and limits'), {
-      target: { value: 'Do not submit' },
-    })
+    fireEvent.click(await checkReady())
     fireEvent.click(screen.getByRole('radio', { name: /Correct using available evidence/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Record answer' }))
     await waitFor(() => expect(answer.mutateAsync).toHaveBeenCalledTimes(1))
@@ -365,16 +408,14 @@ describe('TaskHumanDecisionCard', () => {
     expect(body.option_id).toBe('correct')
     expect(body).not.toHaveProperty('development_capture_scope')
     expect(body).not.toHaveProperty('capture_finding_id')
+    expect(body).not.toHaveProperty('capture_preparation_digest')
   })
 
-  it('blocks non-admin consent and shows issuance as historical evidence', () => {
+  it('hides the check from non-admins and keeps old permissions unverified', () => {
     const { rerender } = render(
       <TaskHumanDecisionCard task={task} decision={captureDecision()} canAuthority={false} />,
     )
-    expect(
-      (screen.getByRole('radio', { name: /Authorize one development capture/ }) as HTMLInputElement)
-        .disabled,
-    ).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Check capture readiness' })).toBeNull()
     rerender(
       <TaskHumanDecisionCard
         task={task}
@@ -391,7 +432,7 @@ describe('TaskHumanDecisionCard', () => {
     expect(screen.queryByRole('radio')).toBeNull()
     expect(screen.getByText('Single dev trace')).toBeTruthy()
     expect(screen.getByText('attempt-42')).toBeTruthy()
-    expect(screen.getByText(/Issued to one execution/)).toBeTruthy()
+    expect(screen.getByText(/no verified capture receipt/)).toBeTruthy()
   })
 
   it('gives review-finding questions a readable heading and exact loaded findings', () => {

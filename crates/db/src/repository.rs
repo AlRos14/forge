@@ -1345,7 +1345,8 @@ pub trait ExecutionRepo: Send + Sync {
         execution_id: &str,
         attempt_event: CreateDomainEvent,
     ) -> Result<ProviderStartClaim> {
-        self.claim_provider_start_checked(execution_id, attempt_event, None).await
+        self.claim_provider_start_checked(execution_id, attempt_event, None)
+            .await
     }
     async fn claim_provider_start_checked(
         &self,

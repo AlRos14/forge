@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { captureLabel, checkCaptureReadiness } from './capture-readiness'
 import { useProgressText } from '@/components/work-progress'
 import { toast } from 'sonner'
 import {
@@ -15,6 +16,7 @@ import { CopyReferenceButton } from '@/components/ui/copy-reference-button'
 import { Textarea } from '@/components/ui/textarea'
 import { getApiErrorCode, getApiErrorMessage, isApiStatus } from '@/lib/api-error'
 import type {
+  CapturePreflightResponse,
   HumanDecisionResponse,
   ProjectMemberResponse,
   Task,
@@ -335,7 +337,8 @@ export function TaskHumanDecisionCard({
   const [optionId, setOptionId] = useState(decision.recommended_option_id ?? '')
   const [note, setNote] = useState('')
   const [authorizeCapture, setAuthorizeCapture] = useState(false)
-  const [captureScope, setCaptureScope] = useState('')
+  const [preflight, setPreflight] = useState<CapturePreflightResponse>()
+  const [checkingCapture, setCheckingCapture] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const coordinationQuery = useTaskCoordinationQuery(task.id)
   const prior = isPriorRangeQuestion(decision, coordinationQuery.data?.authorization_version)
@@ -365,17 +368,34 @@ export function TaskHumanDecisionCard({
       (option) => option.id === 'correct' && option.authority_effect === 'scope',
     ),
   )
-  const scopeBytes = new TextEncoder().encode(captureScope.trim()).length
+  const ready =
+    captureAvailable &&
+    canAuthority &&
+    preflight?.status === 'ready' &&
+    Boolean(preflight.scope?.trim()) &&
+    Boolean(preflight.preparation_digest?.match(/^[0-9a-f]{64}$/))
+  async function checkCapture() {
+    if (!canAuthority || !captureAvailable || checkingCapture || answer.isPending) return
+    setAuthorizeCapture(false)
+    setOptionId('')
+    setMessage(null)
+    setCheckingCapture(true)
+    setPreflight(undefined)
+    try {
+      const result = await checkCaptureReadiness(task.id, decision.id)
+      setPreflight(result)
+    } catch {
+      setPreflight({ status: 'unavailable', scope: null, preparation_digest: null })
+    } finally {
+      setCheckingCapture(false)
+    }
+  }
   const canSubmit =
     open &&
     selected &&
     canAnswerDecisionOption(selected.authority_effect, canAuthority) &&
-    (!authorizeCapture ||
-      (captureAvailable &&
-        canAuthority &&
-        selected.id === 'correct' &&
-        scopeBytes > 0 &&
-        scopeBytes <= 2048))
+    !checkingCapture &&
+    (!authorizeCapture || (ready && selected.id === 'correct'))
 
   async function submit() {
     if (!selected || !canSubmit) return
@@ -390,7 +410,8 @@ export function TaskHumanDecisionCard({
           ...(authorizeCapture
             ? {
                 capture_finding_id: decision.capture_finding_id,
-                development_capture_scope: captureScope.trim(),
+                development_capture_scope: preflight?.scope ?? undefined,
+                capture_preparation_digest: preflight?.preparation_digest ?? undefined,
               }
             : {}),
           note: note.trim() || null,
@@ -400,6 +421,11 @@ export function TaskHumanDecisionCard({
       toast.success('Decision recorded')
       setNote('')
     } catch (error) {
+      if (authorizeCapture) {
+        setAuthorizeCapture(false)
+        setOptionId('')
+        setPreflight(undefined)
+      }
       if (isApiStatus(error, 409)) {
         // The mutation's onSettled refetches the list; tell the person what happened.
         const code = getApiErrorCode(error)
@@ -418,8 +444,12 @@ export function TaskHumanDecisionCard({
 
   const optionsList = (
     <ul className="space-y-2" aria-label="Options">
-      {captureAvailable ? (
+      {ready && preflight ? (
         <li className="space-y-2 rounded-md border p-3 text-sm">
+          <div className="space-y-1">
+            <p className="font-medium">{progress('captureScope')}</p>
+            <p className="whitespace-pre-wrap break-words">{preflight.scope}</p>
+          </div>
           <label className="flex items-start gap-2">
             <input
               type="radio"
@@ -435,27 +465,8 @@ export function TaskHumanDecisionCard({
             <span className="space-y-1">
               <span className="block font-medium">{progress('captureOption')}</span>
               <span className="block text-muted-foreground">{progress('captureGuard')}</span>
-              {!canAuthority ? (
-                <span className="block text-destructive">{progress('captureAdmin')}</span>
-              ) : null}
             </span>
           </label>
-          {authorizeCapture && canAuthority ? (
-            <label className="block space-y-1 pl-5">
-              <span className="font-medium">{progress('captureScope')}</span>
-              <Textarea
-                value={captureScope}
-                aria-label={progress('captureScope')}
-                onChange={(event) => setCaptureScope(event.target.value)}
-              />
-              <span className="block text-xs text-muted-foreground">{progress('captureHint')}</span>
-              {scopeBytes > 2048 ? (
-                <span role="alert" className="block text-destructive">
-                  {progress('captureLimit')}
-                </span>
-              ) : null}
-            </label>
-          ) : null}
         </li>
       ) : null}
       {decision.options.map((option) => {
@@ -577,10 +588,55 @@ export function TaskHumanDecisionCard({
 
       {open ? (
         <>
-          {captureAvailable && decision.capture_instructions ? (
-            <div className="space-y-1 rounded-md bg-muted/40 p-3 text-sm">
-              <p className="font-medium">{progress('captureProposal')}</p>
-              <p className="whitespace-pre-wrap break-words">{decision.capture_instructions}</p>
+          {captureAvailable ? (
+            <div className="space-y-2 rounded-md bg-muted/40 p-3 text-sm">
+              {decision.capture_instructions ? (
+                <details>
+                  <summary className="cursor-pointer font-medium">
+                    {progress('captureProposal')}
+                  </summary>
+                  <p className="whitespace-pre-wrap break-words">{decision.capture_instructions}</p>
+                </details>
+              ) : null}
+              {canAuthority ? (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    disabled={checkingCapture || answer.isPending}
+                    onClick={() => void checkCapture()}
+                  >
+                    {progress(
+                      checkingCapture
+                        ? 'captureChecking'
+                        : preflight
+                          ? 'captureRecheck'
+                          : 'captureCheck',
+                    )}
+                  </Button>
+                  {preflight ? (
+                    <p role="status" className="break-words font-medium">
+                      {progress(
+                        captureLabel(
+                          !ready && preflight.status === 'ready' ? 'unavailable' : preflight.status,
+                        ),
+                      )}
+                    </p>
+                  ) : null}
+                  {!ready && preflight ? (
+                    <details>
+                      <summary className="cursor-pointer underline">
+                        {progress('captureSetup')}
+                      </summary>
+                      <p className="mt-1 break-words">{progress('captureSetupHelp')}</p>
+                    </details>
+                  ) : null}
+                </>
+              ) : (
+                <p>{progress('captureAdmin')}</p>
+              )}
+              <p className="text-xs text-muted-foreground">{progress('captureNoSecrets')}</p>
             </div>
           ) : null}
           {optionsList}
@@ -664,9 +720,7 @@ export function TaskHumanDecisionCard({
                   {decision.development_capture_scope}
                 </p>
                 <p className="text-muted-foreground">
-                  {decision.capture_execution_id
-                    ? progress('captureIssued')
-                    : progress('capturePending')}
+                  {progress(captureLabel(decision.capture_status))}
                 </p>
                 {decision.capture_execution_id ? (
                   <code className="break-all text-xs">{decision.capture_execution_id}</code>

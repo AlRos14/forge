@@ -356,7 +356,9 @@ impl TaskService {
             &*self.db,
             &execution.id,
             provider_start_receipt_event(&execution, "execution.provider_start_attempted"),
-            capture.as_ref().map(crate::development_capture::Prepared::check),
+            capture
+                .as_ref()
+                .map(crate::development_capture::Prepared::check),
         )
         .await;
         let claim = match claim {
@@ -441,7 +443,9 @@ impl TaskService {
             if let Some(prepared) = capture {
                 crate::development_capture::collect(&self.db, &execution.id, prepared).await?;
             }
-            if let Some(grant) = crate::development_capture::instructions(&self.db, &execution.id).await? {
+            if let Some(grant) =
+                crate::development_capture::instructions(&self.db, &execution.id).await?
+            {
                 let description = params.prompt["description"].as_str().unwrap_or_default();
                 params.prompt["description"] = json!(format!("{description}\n\n{grant}"));
             }
@@ -846,7 +850,9 @@ impl TaskService {
         .map_err(ServiceError::from)?;
 
         let mut description = execution_description(&execution, &task);
-        if let Some(grant) = crate::development_capture::instructions(&self.db, &execution.id).await? {
+        if let Some(grant) =
+            crate::development_capture::instructions(&self.db, &execution.id).await?
+        {
             description.push_str("\n\n");
             description.push_str(&grant);
         }

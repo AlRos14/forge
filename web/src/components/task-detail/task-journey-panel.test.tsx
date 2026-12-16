@@ -555,6 +555,57 @@ describe('TaskJourneyPanel', () => {
     expect(onOpenReview).toHaveBeenCalledWith(null, 'review-findings-title')
   })
 
+  it('shows a capture once inside the matching evidence wait and preserves the editor', () => {
+    data.findings.push({
+      id: 'proof',
+      title: 'One dev trace',
+      severity: 'P2',
+      repo_id: 'infra',
+      open: true,
+      disposition: 'wait_for_evidence',
+    })
+    data.decisions.push({
+      ...decision('answered'),
+      capture_title: 'One dev trace',
+      capture_finding_id: 'proof',
+      development_capture_scope: 'dev',
+      capture_status: 'unverified',
+    })
+    renderPanel({ canManageReviewInputs: true })
+    expect(screen.getByText('One dev trace')).toBeTruthy()
+    expect(screen.getByTestId('capture-status').closest('#task-review-inputs')).toBeTruthy()
+    expect(screen.getByText('What the review needs · 1')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /add sanitized evidence/i })).toBeTruthy()
+  })
+
+  it('shows missing evidence on the overview separately from completed work and human actions', () => {
+    const onOpenFinding = vi.fn()
+    const onOpenResults = vi.fn()
+    data.decisions.push({
+      ...decision('answered'),
+      capture_title: 'One dev trace',
+      capture_finding_id: 'finding',
+      development_capture_scope: 'dev',
+      capture_status: 'unverified',
+    })
+    data.decisions.push({
+      ...decision('answered'),
+      id: 'resolved',
+      capture_finding_id: 'done',
+      development_capture_scope: 'dev',
+      capture_status: 'fixed',
+    })
+    renderPanel({ onOpenFinding, onOpenResults })
+    const status = within(screen.getByTestId('capture-status'))
+    expect(status.getByText('One dev trace')).toBeTruthy()
+    expect(status.getByText(/no verified capture receipt/)).toBeTruthy()
+    fireEvent.click(status.getByRole('button', { name: 'Open finding' }))
+    expect(onOpenFinding).toHaveBeenCalledWith('finding')
+    fireEvent.click(status.getByRole('button', { name: /add sanitized evidence/ }))
+    expect(onOpenResults).toHaveBeenCalledOnce()
+    expect(screen.queryByText('Review 1 decision')).toBeNull()
+  })
+
   it('links to the open Human decision without repeating its question', () => {
     data.decisions.push(decision('open'))
     renderPanel()

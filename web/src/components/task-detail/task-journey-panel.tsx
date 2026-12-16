@@ -1,3 +1,4 @@
+import { captureLabel } from './capture-readiness'
 import { ReviewPrerequisites } from './review-prerequisites-panel'
 import { priorEntry, reviewPrerequisites } from './review-prerequisites'
 import { needsRecoveryChoice } from './interrupted-work'
@@ -271,6 +272,52 @@ export function TaskJourneyPanel({
     humanDecisions,
     humanDecisionsState,
   })
+  const pendingCaptures = humanDecisions.filter(
+    (decision) =>
+      decision.state === 'answered' &&
+      decision.capture_finding_id &&
+      decision.development_capture_scope &&
+      !['closed', 'fixed'].includes(decision.capture_status ?? '') &&
+      !['done', 'cancelled', 'merging'].includes(task.lifecycle.state),
+  )
+  function renderCapture(decision: (typeof pendingCaptures)[number], inline: boolean) {
+    const unit = workUnits.find((item) => item.id === decision.capture_work_unit_id)
+    return (
+      <section
+        key={decision.id}
+        className="min-w-0 space-y-2 rounded-md border border-amber-400/50 bg-amber-50/40 p-3 text-sm dark:bg-amber-950/10"
+        data-testid="capture-status"
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="font-semibold">{progress('captureAwaitingProof')}</h3>
+          {unit?.status === 'completed' ? (
+            <Badge variant="outline">{progress('captureWorkComplete')}</Badge>
+          ) : null}
+        </div>
+        {!inline ? <p className="break-words">{decision.capture_title ?? unit?.title}</p> : null}
+        <p>{progress(captureLabel(decision.capture_status))}</p>
+        <div className="flex flex-wrap gap-x-4 gap-y-2">
+          {!inline && onOpenFinding && decision.capture_finding_id ? (
+            <button
+              type="button"
+              className="underline"
+              onClick={() => onOpenFinding(decision.capture_finding_id!)}
+            >
+              {progress('captureViewFinding')}
+            </button>
+          ) : null}
+          {unit && onOpenWorkUnit ? (
+            <button type="button" className="underline" onClick={() => onOpenWorkUnit(unit.id)}>
+              {progress('captureViewWork')}
+            </button>
+          ) : null}
+          <button type="button" className="underline" onClick={onOpenResults}>
+            {progress('captureViewEvidence')}
+          </button>
+        </div>
+      </section>
+    )
+  }
   const currentRequest = coordination.latest_request
   const requestKindLabel = coordinationRequestKindLabel(currentRequest)
   const typedRequest = deriveTypedCoordinationProjection(coordination, currentRequest)
@@ -639,6 +686,9 @@ export function TaskJourneyPanel({
         ) : null}
       </div>
 
+      {pendingCaptures.map((decision) =>
+        waitIds.has(decision.capture_finding_id!) ? null : renderCapture(decision, false),
+      )}
       {reviewFindingsState === 'error' ? (
         <div
           role="alert"
@@ -662,6 +712,10 @@ export function TaskJourneyPanel({
           checking={reviewCoverageState === 'loading' || reviewCheckpointsState === 'loading'}
           task={task}
           waits={waits}
+          renderCapture={(id) => {
+            const decision = pendingCaptures.find((entry) => entry.capture_finding_id === id)
+            return decision ? renderCapture(decision, true) : null
+          }}
           savedDesigns={savedDesigns}
           checkingDesign={checkingDesign}
           coverage={reviewCoverage}
