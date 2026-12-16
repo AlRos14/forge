@@ -17,12 +17,29 @@ const mocks = vi.hoisted(() => ({
     workUnits: [] as WorkUnitResponse[],
     workUnitsState: 'loaded' as 'loaded' | 'loading' | 'error',
   },
+  authorize: vi.fn(),
   execute: vi.fn(),
   intervention: vi.fn(),
 }))
 
 vi.mock('@/api/hooks', () => ({
-  useProjectValidationChecksQuery: () => ({ data: { items: [] } }),
+  useProjectValidationChecksQuery: () => ({
+    data: {
+      items: [
+        {
+          project_id: 'project-1',
+          repo_id: 'a',
+          state: 'active',
+          id: 'version-1',
+          version: 1,
+          check_key: 'test-proof',
+          definition_digest: '1'.repeat(64),
+          command: 'run-test',
+          timeout_seconds: 30,
+        },
+      ],
+    },
+  }),
   useTaskCoordinationQuery: () => ({
     data: mocks.state.overview,
     isLoading: false,
@@ -60,7 +77,7 @@ vi.mock('@/api/hooks', () => ({
     data: { items: [] },
     isError: false,
   }),
-  useAuthorizeTaskCoordination: () => ({ isPending: false, mutateAsync: vi.fn() }),
+  useAuthorizeTaskCoordination: () => ({ isPending: false, mutateAsync: mocks.authorize }),
   useRequestTaskCoordinationTurn: () => ({ isPending: false, mutateAsync: vi.fn() }),
   useCreateTaskIntervention: () => ({
     isPending: false,
@@ -142,6 +159,7 @@ vi.mock('./task-validation-panel', () => ({
   TaskValidationPanel: () => <section>Validation</section>,
 }))
 
+import { openTaskControl } from './saved-triage-recovery-panel'
 import { TaskCoordinationPanel } from './task-coordination-panel'
 
 function task(): Task {
@@ -721,6 +739,71 @@ describe('Task coordination plan execution', () => {
     expect(mocks.execute).not.toHaveBeenCalled()
     expect(screen.getByText(/The Project batch owns this plan/)).toBeTruthy()
   })
+  it('opens the exact check editor inside collapsed controls and saves only an explicit criterion', async () => {
+    mocks.state.plan = plan()
+    mocks.state.request = request()
+    mocks.state.overview = overview({
+      can_authorize: true,
+      latest_plan: mocks.state.plan,
+      latest_request: mocks.state.request,
+      envelope: { schema_version: 2, allow_coordinator_replan: true },
+    })
+    mocks.authorize.mockResolvedValue(mocks.state.overview)
+    render(
+      <TaskCoordinationPanel
+        task={{ ...task(), repo_id: 'a' }}
+        agents={[]}
+        members={[
+          {
+            id: 'm',
+            user_id: 'user-1',
+            role: 'owner',
+            display_name: null,
+            email: 'owner@example.test',
+            created_at: '',
+          },
+        ]}
+        daemons={[]}
+        onOpenAdvancedWork={vi.fn()}
+      />,
+    )
+    const editor = document.getElementById('task-check-editor')!
+    const section = editor.closest('details')!
+    expect(section.open).toBe(false)
+    editor.scrollIntoView = vi.fn()
+    openTaskControl(editor.id)
+    expect(section.open).toBe(true)
+    fireEvent.change(editor.querySelector('select')!, { target: { value: 'version-1' } })
+    expect(editor.textContent).toContain('run-test')
+    const save = screen.getByRole('button', { name: 'Save authorization' })
+    expect(save.hasAttribute('disabled')).toBe(true)
+    fireEvent.change(editor.querySelector('input')!, { target: { value: 'Reject expired tokens' } })
+    expect(mocks.authorize).not.toHaveBeenCalled()
+    fireEvent.click(save)
+    await waitFor(() =>
+      expect(mocks.authorize).toHaveBeenCalledWith(
+        expect.objectContaining({
+          body: expect.objectContaining({
+            envelope: {
+              schema_version: 2,
+              allow_coordinator_replan: true,
+              validation_checks: [
+                {
+                  check_key: 'test-proof',
+                  definition_id: 'version-1',
+                  definition_digest: '1'.repeat(64),
+                  criterion: 'Reject expired tokens',
+                  before_review: true,
+                  trigger: 'after_integration',
+                },
+              ],
+            },
+          }),
+        }),
+      ),
+    )
+  })
+
   it('takes a stale team warning directly to the authorization controls', () => {
     mocks.state.overview = overview({
       can_authorize: true,

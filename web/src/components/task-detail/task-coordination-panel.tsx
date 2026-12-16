@@ -142,14 +142,26 @@ function shortDigest(value: string) {
 
 function AdvancedOrInline({
   advanced,
+  addressable = false,
   title,
   children,
 }: {
   advanced: boolean
+  addressable?: boolean
   title: string
   children: ReactNode
 }) {
   if (!advanced) return <>{children}</>
+  // openTaskControl walks parent details to reveal the exact control.
+  if (addressable)
+    return (
+      <details className="space-y-3 border-t pt-3">
+        <summary className="cursor-pointer text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+          {title}
+        </summary>
+        {children}
+      </details>
+    )
   return (
     <CollapsibleSection title={title} className="border-t pt-3">
       {children}
@@ -1099,6 +1111,7 @@ export function TaskCoordinationPanel({
       {canEditCoordinationAuthorization ? (
         <AdvancedOrInline
           advanced={advancedFlowExists && !authorizationNeedsAttention}
+          addressable={canEditChecks}
           title="Advanced authorization controls"
         >
           <div
