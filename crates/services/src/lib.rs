@@ -8,6 +8,7 @@ pub mod collaboration_service;
 pub mod coordinator_outputs;
 pub mod copilot_mcp;
 pub mod credential_service;
+mod development_capture;
 pub mod daemon_monitor;
 pub mod daemon_service;
 pub mod daemon_transport;

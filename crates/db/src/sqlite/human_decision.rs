@@ -484,11 +484,12 @@ impl HumanDecisionRepo for SqliteDb {
         }
         if let Some(capture) = input.development_capture {
             sqlx::query(
-                "INSERT INTO review_development_capture(decision_id,task_id,finding_id,scope)
-                 SELECT id,task_id,?,? FROM human_decision_request WHERE id=?",
+                "INSERT INTO review_development_capture(decision_id,task_id,finding_id,scope,preparation_digest)
+                 SELECT id,task_id,?,?,? FROM human_decision_request WHERE id=?",
             )
             .bind(capture.finding_id)
             .bind(capture.scope)
+            .bind(capture.preparation_digest)
             .bind(&input.id)
             .execute(&mut *tx)
             .await

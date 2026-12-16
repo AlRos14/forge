@@ -544,6 +544,10 @@ pub fn api_router(state: AppState) -> Router {
             get(routes::human_decisions::get_task_decision),
         )
         .route(
+            "/api/v1/tasks/{id}/human-decisions/{decision_id}/capture-preflight",
+            post(routes::human_decisions::capture_preflight),
+        )
+        .route(
             "/api/v1/tasks/{id}/human-decisions/{decision_id}/answer",
             post(routes::human_decisions::answer_task_decision),
         )

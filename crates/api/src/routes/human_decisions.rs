@@ -102,6 +102,9 @@ pub(crate) fn decision_response(
         .and_then(serde_json::Value::as_str)
         == Some("commit_range");
     Ok(HumanDecisionResponse {
+        capture_status: None,
+        capture_title: None,
+        capture_work_unit_id: None,
         capture_finding_id: None,
         capture_instructions: None,
         development_capture_scope: None,
@@ -159,17 +162,40 @@ async fn include_captures(
             }
         }
     }
-    let captures = sqlx::query_as::<_, (String, String, String, Option<String>)>(
-        "SELECT decision_id,finding_id,scope,execution_id FROM review_development_capture WHERE task_id=?",
+    let captures = sqlx::query_as::<_, (String, String, String, Option<String>, String, String, Option<String>)>(
+        "SELECT g.decision_id,g.finding_id,g.scope,g.execution_id,f.title,
+          CASE
+            WHEN EXISTS (SELECT 1 FROM review_finding_resolution x WHERE x.finding_id=g.finding_id
+              AND x.outcome='fixed') THEN 'fixed'
+            WHEN EXISTS (SELECT 1 FROM review_finding_resolution x WHERE x.finding_id=g.finding_id) THEN 'closed'
+            WHEN g.preparation_digest IS NULL THEN 'unverified'
+            WHEN r.state IS NOT NULL THEN r.state
+            WHEN g.execution_id IS NOT NULL AND e.status='running' THEN 'collecting'
+            WHEN g.execution_id IS NOT NULL THEN 'uncertain'
+            WHEN EXISTS (SELECT 1 FROM execution x WHERE x.work_unit_id=l.correction_work_unit_id
+              AND x.status NOT IN ('running','pending')) THEN 'not_issued'
+            ELSE 'pending' END,
+          l.correction_work_unit_id
+         FROM review_development_capture g
+         JOIN review_finding f ON f.id=g.finding_id
+         JOIN human_decision_request d ON d.id=g.decision_id
+         LEFT JOIN execution e ON e.id=g.execution_id
+         LEFT JOIN review_capture_receipt r ON r.decision_id=g.decision_id
+         LEFT JOIN review_correction_link l ON l.task_id=g.task_id AND l.finding_id=g.finding_id
+          AND l.report_artifact_id=json_extract(d.resume_binding_json,'$.source_subject.review_report_artifact_id')
+         WHERE g.task_id=?",
     )
     .bind(task_id)
     .fetch_all(state.db.pool())
     .await?;
-    for (id, finding, scope, execution) in captures {
+    for (id, finding, scope, execution, title, status, unit) in captures {
         if let Some(item) = items.iter_mut().find(|item| item.id == id) {
             item.capture_finding_id = Some(finding);
             item.development_capture_scope = Some(scope);
             item.capture_execution_id = execution;
+            item.capture_title = Some(title);
+            item.capture_status = Some(status);
+            item.capture_work_unit_id = unit;
         }
     }
     Ok(())
@@ -232,6 +258,15 @@ pub async fn get_task_decision(
     Ok(Json(item))
 }
 
+pub async fn capture_preflight(
+    State(state): State<AppState>,
+    Path((task_id, decision_id)): Path<(String, String)>,
+    user: AuthenticatedUser,
+) -> ApiResult<Json<api_types::CapturePreflightResponse>> {
+    tasks::require_task_visible(&state,&task_id,&user).await?;
+    Ok(Json(service(&state).capture_preflight(&task_id,&decision_id,&user.user_id).await?))
+}
+
 pub async fn answer_task_decision(
     State(state): State<AppState>,
     Path((task_id, decision_id)): Path<(String, String)>,
@@ -245,12 +280,13 @@ pub async fn answer_task_decision(
     let capture = match (
         request.capture_finding_id,
         request.development_capture_scope,
+        request.capture_preparation_digest,
     ) {
-        (None, None) => None,
-        (Some(finding_id), Some(scope)) => Some(db::DevelopmentCapture { finding_id, scope }),
+        (None, None, None) => None,
+        (Some(finding_id), Some(scope), Some(preparation_digest)) => Some(db::DevelopmentCapture { finding_id, scope, preparation_digest }),
         _ => {
             return Err(ApiError::bad_request(
-                "Development evidence collection requires both a finding and an explicit scope",
+                "Development evidence collection requires an exact finding, scope and verified preparation",
             ))
         }
     };

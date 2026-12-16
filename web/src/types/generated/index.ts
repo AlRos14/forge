@@ -163,6 +163,7 @@ export type { HumanDecisionSourceKind } from './bindings/HumanDecisionSourceKind
 export type { AuthorityEffect } from './bindings/AuthorityEffect'
 export type { HumanDecisionOptionResponse } from './bindings/HumanDecisionOptionResponse'
 export type { HumanDecisionEvidenceLink } from './bindings/HumanDecisionEvidenceLink'
+export type { CapturePreflightResponse } from './bindings/CapturePreflightResponse'
 export type { HumanDecisionResponse } from './bindings/HumanDecisionResponse'
 export type { HumanDecisionListResponse } from './bindings/HumanDecisionListResponse'
 export type { AnswerHumanDecisionRequest } from './bindings/AnswerHumanDecisionRequest'

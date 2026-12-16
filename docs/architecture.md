@@ -506,6 +506,8 @@ V218 stores a separate Human grant in the answer transaction. The exact
 decision, source triage, finding digest, current review head, team, policy,
 authorization and owner/admin membership are checked at answer and provider
 claim. The first matching worker consumes it with the provider attempt
-receipt, after the normal Actor, WorkUnit and lease checks. Only that execution
-gets the scope in its runtime prompt. A rejected or uncertain Start consumes
-the grant. The Task envelope, review verdict and Gate remain unchanged.
+receipt, after the normal Actor, WorkUnit and lease checks. V219 requires a fresh local adapter preflight before owner consent and
+again before claim. Missing readiness never issues the permit. The authorized
+adapter handles collection once after claim. The first worker and the exact
+contributing range reviewer receive bounded evidence, never authority to run
+the collection themselves. Failure after issuance is never replayed. The Task envelope, review verdict and Gate remain unchanged.

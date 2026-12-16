@@ -1292,10 +1292,11 @@ impl ExecutionRepo for SqliteDb {
         ))
     }
 
-    async fn claim_provider_start(
+    async fn claim_provider_start_checked(
         &self,
         execution_id: &str,
         attempt_event: CreateDomainEvent,
+        capture: Option<crate::CaptureStartCheck>,
     ) -> Result<ProviderStartClaim> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let execution = sqlx::query("SELECT * FROM execution WHERE id = ?")
@@ -2022,30 +2023,43 @@ impl ExecutionRepo for SqliteDb {
             }
         }
 
-        // Bind a separate development permit at most once, after all ordinary
-        // provider authority checks. Existing attempts return above. Avoid the
-        // range provenance joins entirely on the ordinary Start path.
-        let pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM review_development_capture
-             WHERE task_id=? AND execution_id IS NULL)",
-        )
-        .bind(&execution.task_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if pending {
-            sqlx::query(
-                "UPDATE review_development_capture SET execution_id=?,issued_at=?
-                 WHERE task_id=? AND execution_id IS NULL AND decision_id IN (
-                   SELECT decision_id FROM review_capture_start WHERE execution_id=?
-                 )",
-            )
-            .bind(execution_id)
-            .bind(&attempt_event.created_at)
-            .bind(&execution.task_id)
-            .bind(execution_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(check_error)?;
+        // A missing check never consumes a permit. The live provider check
+        // happens before this writer transaction. All pins and the first
+        // attempt are revalidated here, after the normal Start guards.
+        if let Some(check) = capture {
+            if let Some(reason) = check.blocked_reason {
+                sqlx::query(
+                    "INSERT INTO review_capture_receipt(decision_id,execution_id,state,created_at)
+                     SELECT g.decision_id,s.execution_id,?,? FROM review_development_capture g
+                     JOIN review_capture_start s ON s.decision_id=g.decision_id
+                     WHERE g.decision_id=? AND g.preparation_digest=? AND s.execution_id=?",
+                )
+                .bind(reason)
+                .bind(&attempt_event.created_at)
+                .bind(&check.decision_id)
+                .bind(&check.preparation_digest)
+                .bind(execution_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(check_error)?;
+            } else {
+                sqlx::query(
+                    "UPDATE review_development_capture SET execution_id=?,issued_at=?
+                     WHERE task_id=? AND decision_id=? AND preparation_digest=?
+                       AND execution_id IS NULL AND decision_id IN (
+                         SELECT decision_id FROM review_capture_start WHERE execution_id=?
+                       )",
+                )
+                .bind(execution_id)
+                .bind(&attempt_event.created_at)
+                .bind(&execution.task_id)
+                .bind(&check.decision_id)
+                .bind(&check.preparation_digest)
+                .bind(execution_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(check_error)?;
+            }
         }
         DomainEventRepo::append_event_in_tx(self, &mut tx, &attempt_event).await?;
         tx.commit().await?;

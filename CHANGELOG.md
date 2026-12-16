@@ -8,6 +8,11 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Breaking change for development capture clients. Check readiness first and
+  submit the matching preparation digest and exact scope. Forge requires an
+  operator-configured adapter. Older issued permissions remain unverified
+  without evidence. Ordinary decisions and local corrections are unaffected.
+
 - An owner or admin can authorize one scoped development evidence collection
   after an independent evidence search. Ordinary answers confer no permission.
   Manual range rework now reserves the `human-decision:` idempotency prefix

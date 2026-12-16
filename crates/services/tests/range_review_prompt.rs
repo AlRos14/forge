@@ -2030,6 +2030,7 @@ async fn answered_range_decision_routes_and_recovers_exact_resume_without_new_tu
                 note: None,
             },
             Some(db::DevelopmentCapture {
+                preparation_digest: "0".repeat(64),
                 finding_id: fixture.finding_id.clone(),
                 scope: "Collect synthetic development evidence".to_owned(),
             }),

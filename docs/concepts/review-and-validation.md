@@ -586,16 +586,23 @@ consumption.
 
 ### One-time development evidence
 
-After an independent evidence search, a Project owner or admin can pair a
-correction with a separate development permit for one exact finding previously
-waiting for evidence. Enter the allowed operation and limits without credentials.
-The proposal, a note, an ordinary correction and a decision to wait confer no
-permission. Other held findings stay open.
+After an independent evidence search, a Project owner or admin can **check
+readiness** for a single eligible finding. This is a local check. The operator
+prepares a development adapter with secure access and a synthetic fixture on
+the server. See [adapter setup](../deployment.md#development-evidence-adapter).
+If either prerequisite is missing, the UI shows what the team needs. The owner
+can check again, provide existing sanitized material in Review inputs, request
+only local changes or keep the finding open.
 
-Forge delivers the permit only to the first eligible worker attempt on the
-reviewed head. Retries, fallback agents and independent reviewers receive no
-permit. Issuance records delivery to an execution attempt. It cannot certify
-an external operation or its success. The harness must use existing approved
-access and synthetic fixtures, stop on missing prerequisites and return only
-sanitized evidence. Forge provides no credentials or provider-side enforcement.
-The ordinary review, integration and merge requirements remain in force.
+A successful check shows the exact scope. Explicit approval binds one
+collection and its correction to the same decision. Forge checks again on
+answer and provider Start. A changed or unavailable setup at Start permits
+only local corrections and leaves the authorization unissued. A later worker
+cannot inherit it. The adapter handles access. Workers receive only sanitized
+observations and must never repeat collection.
+
+The overview and decision history distinguish an unavailable prerequisite,
+an uncertain attempt, reported observations and an independent resolution.
+A missing receipt, including historical worker instructions from V218, leaves
+collection unverified. No automatic replay is allowed. Existing holds, review
+requirements, integration checks and merge authority remain in force.

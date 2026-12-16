@@ -383,6 +383,9 @@ impl ProjectRepo for SqliteDb {
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM task_coordination_receipt WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_capture_receipt WHERE decision_id IN
+                 (SELECT c.decision_id FROM review_development_capture c JOIN task t
+                  ON t.id=c.task_id WHERE t.project_id=?)",
             "DELETE FROM review_development_capture WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_correction_batch WHERE task_id IN

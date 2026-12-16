@@ -58,6 +58,15 @@ pub struct HumanDecisionEvidenceLink {
 pub struct HumanDecisionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub capture_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_work_unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub capture_finding_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -115,6 +124,9 @@ pub struct HumanDecisionListResponse {
 pub struct AnswerHumanDecisionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub capture_preparation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub capture_finding_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -150,4 +162,12 @@ pub struct HumanDecisionResumeResponse {
 pub struct AnswerHumanDecisionResponse {
     pub decision: HumanDecisionResponse,
     pub resume: HumanDecisionResumeResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[ts(export)]
+pub struct CapturePreflightResponse {
+    pub status: String,
+    pub preparation_digest: Option<String>,
+    pub scope: Option<String>,
 }

@@ -444,6 +444,14 @@ impl HumanDecisionService {
         self.answer_with_capture(input, None).await
     }
 
+    pub async fn capture_preflight(&self, task_id:&str, decision_id:&str, user_id:&str) -> Result<api_types::CapturePreflightResponse> {
+        self.ensure_answer_authority(task_id,user_id,AuthorityEffect::Authority).await?;
+        let decision=self.get(decision_id).await?.filter(|d| d.task_id==task_id && d.state==HumanDecisionState::Open)
+            .ok_or_else(|| ServiceError::conflict("Development capture decision is no longer open"))?;
+        chosen_option_effect(&decision,"correct")?;
+        crate::development_capture::preflight(&self.db,task_id,decision_id).await
+    }
+
     /// The separate development grant cannot be inferred from option text or a note.
     pub async fn answer_with_capture(
         &self,
@@ -485,6 +493,9 @@ impl HumanDecisionService {
         }
         self.ensure_answer_authority(&decision.task_id, &input.user_id, effect)
             .await?;
+        if let Some(grant)=&capture {
+            crate::development_capture::verify_answer(&self.db,&decision.task_id,&decision.id,grant).await?;
+        }
 
         let now = now_rfc3339();
         let event = self.event(

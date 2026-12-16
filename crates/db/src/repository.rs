@@ -1344,6 +1344,14 @@ pub trait ExecutionRepo: Send + Sync {
         &self,
         execution_id: &str,
         attempt_event: CreateDomainEvent,
+    ) -> Result<ProviderStartClaim> {
+        self.claim_provider_start_checked(execution_id, attempt_event, None).await
+    }
+    async fn claim_provider_start_checked(
+        &self,
+        execution_id: &str,
+        attempt_event: CreateDomainEvent,
+        capture: Option<CaptureStartCheck>,
     ) -> Result<ProviderStartClaim>;
     /// Persist the provider's observed accepted/rejected result, or record an
     /// uncertain outcome after the request was attempted.

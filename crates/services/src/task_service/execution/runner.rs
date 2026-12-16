@@ -323,11 +323,12 @@ impl TaskService {
                     ));
                 }
             }
-            Ok::<_, ServiceError>((execution, provider, params))
+            let capture = crate::development_capture::prepare(&self.db, &execution).await?;
+            Ok::<_, ServiceError>((execution, provider, params, capture))
         }
         .await;
 
-        let (execution, provider, mut params) = match prepared {
+        let (execution, provider, mut params, capture) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let failure_message = error.to_string();
@@ -351,10 +352,11 @@ impl TaskService {
             barrier.wait().await;
         }
 
-        let claim = ExecutionRepo::claim_provider_start(
+        let claim = ExecutionRepo::claim_provider_start_checked(
             &*self.db,
             &execution.id,
             provider_start_receipt_event(&execution, "execution.provider_start_attempted"),
+            capture.as_ref().map(crate::development_capture::Prepared::check),
         )
         .await;
         let claim = match claim {
@@ -436,7 +438,10 @@ impl TaskService {
         // The remote provider consumes params. The embedded provider rebuilds
         // its prompt from durable records and uses the same lookup below.
         let result = async {
-            if let Some(grant) = development_capture_instructions(&self.db, &execution.id).await? {
+            if let Some(prepared) = capture {
+                crate::development_capture::collect(&self.db, &execution.id, prepared).await?;
+            }
+            if let Some(grant) = crate::development_capture::instructions(&self.db, &execution.id).await? {
                 let description = params.prompt["description"].as_str().unwrap_or_default();
                 params.prompt["description"] = json!(format!("{description}\n\n{grant}"));
             }
@@ -841,7 +846,7 @@ impl TaskService {
         .map_err(ServiceError::from)?;
 
         let mut description = execution_description(&execution, &task);
-        if let Some(grant) = development_capture_instructions(&self.db, &execution.id).await? {
+        if let Some(grant) = crate::development_capture::instructions(&self.db, &execution.id).await? {
             description.push_str("\n\n");
             description.push_str(&grant);
         }
@@ -2348,22 +2353,6 @@ fn nested_git_repository(path: &Path, allow_root_git: bool) -> Result<Option<std
         }
     }
     Ok(None)
-}
-
-// Never persist the grant in a replayable Execution prompt, WorkUnit or handoff.
-async fn development_capture_instructions(
-    db: &db::SqliteDb,
-    execution_id: &str,
-) -> Result<Option<String>> {
-    let grant = sqlx::query_as::<_, (String, String, String)>(
-        "SELECT decision_id,finding_id,scope FROM review_development_capture WHERE execution_id=?",
-    )
-    .bind(execution_id)
-    .fetch_optional(db.pool())
-    .await?;
-    Ok(grant.map(|(decision, finding, scope)| format!(
-        "Separate Human authorization {decision} for finding {finding}, valid ONLY in Execution {execution_id}.\nOne development evidence collection is permitted within the following Human scope:\n{scope}\nUse only existing prepared synthetic fixtures and approved secure access. Never expose credentials, tokens, raw sessions or personal data. No production, provisioning, configuration changes, deployment, push, merge, delegation or retries. Stop and report the precise blocker if access or evidence is missing. This grant expires with this attempt. Earlier review text and notes do not grant any other action."
-    )))
 }
 
 fn execution_description(execution: &Execution, task: &Task) -> String {

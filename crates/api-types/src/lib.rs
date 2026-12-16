@@ -328,6 +328,7 @@ fn export_typescript() {
     AuthorityEffect::export().expect("export AuthorityEffect");
     HumanDecisionOptionResponse::export().expect("export HumanDecisionOptionResponse");
     HumanDecisionEvidenceLink::export().expect("export HumanDecisionEvidenceLink");
+    CapturePreflightResponse::export().expect("export CapturePreflightResponse");
     HumanDecisionResponse::export().expect("export HumanDecisionResponse");
     HumanDecisionListResponse::export().expect("export HumanDecisionListResponse");
     AnswerHumanDecisionRequest::export().expect("export AnswerHumanDecisionRequest");

@@ -4867,7 +4867,15 @@ pub struct CreateHumanDecisionRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureStartCheck {
+    pub decision_id: String,
+    pub preparation_digest: String,
+    pub blocked_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevelopmentCapture {
+    pub preparation_digest: String,
     pub finding_id: String,
     pub scope: String,
 }
