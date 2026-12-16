@@ -252,6 +252,13 @@ impl ReviewScheduler {
                                 })
                             };
                             if let Some((reason, head, existing_checkpoint)) = trigger {
+                                if head == latest_head && !crate::validation_post_integration::ready_for_automatic_review(
+                                    &self.db, self.event_bus.as_deref(), &task, &repository.repo_id,
+                                    &latest.target_workspace_id, &head,
+                                ).await? {
+                                    self.emit_coverage_changed(task_id, &repository.repo_id).await?;
+                                    continue;
+                                }
                                 if self.checkpoint_count(task_id, &repository.repo_id).await?
                                     >= i64::from(policy.policy.max_checkpoints_per_repo)
                                     && existing_checkpoint.is_none()

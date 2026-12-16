@@ -162,6 +162,28 @@ schema fails closed.
 Passing validation does not imply review passed. Validation may run without a
 review and review may be required even when no validation command exists.
 
+### Executable acceptance criteria
+
+A Project owner or admin publishes a trusted check in Project settings and
+chooses an exact version in Task authorization. Define the expected behaviour,
+a negative case, the verifier and any separate operational proof. Commands
+execute on the Forge host under its account. The catalog forwards only PATH,
+LANG, LC_ALL and TZ. This is not a sandbox. Use isolated environments for
+untrusted repositories. Keep credentials, deployment and provisioning out of
+checks. Pin distinct keys when selecting checks for different repositories.
+An affected repository can have its own check. Context repositories cannot.
+
+With the optional before-review setting, the scheduler waits for a successful
+catalog run on the exact integrated commit and workspace before spending an
+automatic review checkpoint. This includes the current candidate if a review
+is due when the authorization is saved. Missing notifications can be recovered
+from the same subject. A failed check follows the validation findings route.
+Retirement, unavailable tools and stale permissions need a corrected check
+or authorization. On-request checks and manual reviews remain separate.
+This scheduling rule grants no merge authority, cannot establish provider
+evidence and does not replace independent review or required Gate checks.
+Changing a definition creates a new version that needs explicit selection.
+
 ## Mixed findings and retained Human decisions
 
 A commit-range triage applies each finding's disposition independently. Findings

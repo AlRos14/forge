@@ -120,6 +120,7 @@ use std::{
 // V217 identifies untouched, independently fixed range corrections.
 // V218 binds development evidence capture to one Human answer and provider Start.
 // V219 separates local readiness, single issuance and sanitized evidence receipts.
+// V220 scopes pinned checks to exact writable repositories and live authority.
 static MIGRATIONS_DIR: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/migrations");
 
 #[derive(Debug, Clone, PartialEq, Eq)]

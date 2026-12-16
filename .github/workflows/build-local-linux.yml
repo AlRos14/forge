@@ -84,6 +84,10 @@ jobs:
             forge-linux-x86_64.tar.gz
             forge-linux-x86_64.tar.gz.sha256
           retention-days: 7
+      - name: Acceptance checks and validation runner
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: cargo test --locked -p services --lib validation_check_runner_
       - name: Resolved correction queue, autonomy and retry receipts
         env:
           FORGE_SKIP_WEB_BUILD: '1'

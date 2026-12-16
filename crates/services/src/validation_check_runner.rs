@@ -212,6 +212,15 @@ pub async fn enqueue_check_request(
     event_bus: &EventBus,
     input: EnqueueCheckRequest,
 ) -> Result<ValidationCheckRequestWrite> {
+    enqueue_bound_check(db, event_bus, input, None).await
+}
+
+pub(crate) async fn enqueue_bound_check(
+    db: &SqliteDb,
+    event_bus: &EventBus,
+    input: EnqueueCheckRequest,
+    expected_integration: Option<(i64, &str, &str)>,
+) -> Result<ValidationCheckRequestWrite> {
     if input
         .reason
         .as_deref()
@@ -258,14 +267,17 @@ pub async fn enqueue_check_request(
         .iter()
         .find(|pin| pin.check_key == input.check_key && pin.trigger == envelope_trigger)
         .ok_or_else(not_authorized)?;
-    let definition = resolve_pin(
-        db,
-        &task.project_id,
-        Some(&input.repo_id),
-        &pin.check_key,
-        &pin.definition_digest,
-    )
-    .await?;
+    let definition = if let Some(id) = &pin.definition_id {
+        ValidationCatalogRepo::get_validation_check_definition(db, id)
+            .await?
+            .filter(|d| d.project_id == task.project_id && d.check_key == pin.check_key
+                && d.definition_digest == pin.definition_digest
+                && d.state == db::ValidationCheckState::Active
+                && d.repo_id.as_ref().is_none_or(|repo| repo == &input.repo_id))
+            .ok_or_else(|| validation_error("validation.check_stale_pin", "Check version or repository changed"))?
+    } else {
+        resolve_pin(db, &task.project_id, Some(&input.repo_id), &pin.check_key, &pin.definition_digest).await?
+    };
     let subject = resolve_subject(
         db,
         &task,
@@ -275,6 +287,11 @@ pub async fn enqueue_check_request(
         &input.repo_id,
     )
     .await?;
+    if let Some((version, workspace, head)) = expected_integration {
+        if coordination.authorization_version != version || subject.workspace.id != workspace || subject.commit_sha != head {
+            return Err(validation_error("validation.subject_stale","The approved integration changed"));
+        }
+    }
     let idempotency_key = digest_json(&(
         "validation_check_request:v2",
         &task.id,
@@ -520,6 +537,13 @@ impl ValidationCheckRunner {
         }
 
         let workspace_guard = self.workspace_locks.acquire(&workspace.id).await;
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM current_validation_check_request WHERE id=?)",
+        ).bind(&request.id).fetch_one(self.db.pool()).await?;
+        if !current {
+            drop(workspace_guard);
+            return self.finish(&request, &task, ValidationCheckRequestState::FailedToStart, None, Some("validation.authorization_changed")).await;
+        }
         if request.state == ValidationCheckRequestState::Queued {
             let baseline_commit_sha = if request.baseline {
                 match workspace.before_sha.clone() {
@@ -714,6 +738,12 @@ impl ValidationCheckRunner {
             tokio::fs::create_dir_all(parent).await.map_err(|error| {
                 ServiceError::invalid_operation(format!("baseline directory failed: {error}"))
             })?;
+        }
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM current_validation_check_request WHERE id=?)",
+        ).bind(&request.id).fetch_one(self.db.pool()).await?;
+        if !current {
+            return Err(validation_error("validation.check_not_authorized", "Baseline authorization changed"));
         }
         add_baseline_worktree(&workspace.worktree_path, &directory_text, &base_commit).await?;
         let execution = run_baseline_command(
@@ -1414,6 +1444,42 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("recovered request did not complete");
+    }
+
+    #[tokio::test]
+    async fn validation_check_runner_exact_criterion_separates_pass_failure_and_retirement() {
+        use crate::validation_post_integration::ready_for_automatic_review;
+        for (command, passes) in [("true", true), ("false", false)] {
+            let f = make_fixture(command, "after_integration").await;
+            let bus = EventBus::new(8);
+            let db = &*f.seed.db;
+            let head = read_head(&f.workspace.worktree_path).await.unwrap();
+            let ready = || ready_for_automatic_review(db,Some(&bus),&f.task,&f.seed.repo_id,&f.workspace.id,&head);
+            assert!(ready().await.unwrap(), "unselected checks keep their trigger");
+            sqlx::query("UPDATE task_coordination SET envelope_json=json_set(envelope_json,
+                '$.validation_checks[0].definition_id',?,
+                '$.validation_checks[0].criterion','Example',
+                '$.validation_checks[0].before_review',json('true')) WHERE task_id=?")
+                .bind(&f.definition.id).bind(&f.task.id).execute(db.pool()).await.unwrap();
+            assert!(!ready().await.unwrap());
+            assert!(!ready().await.unwrap());
+            let queued = ValidationCheckRequestRepo::list_validation_check_requests_by_state(db,ValidationCheckRequestState::Queued,10).await.unwrap();
+            assert_eq!(queued.len(),1);
+            f.runner.process_request(&queued[0].id).await.unwrap();
+            assert_eq!(ready().await.unwrap(),passes);
+            ValidationCatalogService::new(Arc::clone(&f.seed.db)).retire(&f.seed.project_id,&f.seed.owner_id,&f.definition.id).await.unwrap();
+            assert!(!ready().await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn validation_check_runner_rechecks_retirement_before_start() {
+        let f = make_fixture("true","after_integration").await;
+        let queued = f.runner.enqueue_check_request(after_integration(&f,false)).await.unwrap();
+        ValidationCatalogService::new(Arc::clone(&f.seed.db)).retire(&f.seed.project_id,&f.seed.owner_id,&f.definition.id).await.unwrap();
+        let result = f.runner.process_request(&queued.request.id).await.unwrap();
+        assert_eq!(result.state,ValidationCheckRequestState::FailedToStart);
+        assert!(result.candidate_run_id.is_none());
     }
 
     #[tokio::test]

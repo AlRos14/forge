@@ -215,7 +215,11 @@ impl ValidationService {
         }
 
         let initial_commit = read_head(&workspace.worktree_path).await?;
-        let environment = capture_environment()?;
+        let environment = if catalog.is_some() {
+            catalog_environment()
+        } else {
+            capture_environment()?
+        };
         let initial_snapshot_digest = workspace_snapshot_digest(&workspace.worktree_path).await?;
         let environment_digest = digest_json(
             &environment
@@ -240,6 +244,9 @@ impl ValidationService {
             "timeout_seconds": timeout_seconds,
         });
         if let Some(catalog) = catalog.as_ref() {
+            // Exact requests remain idempotent. A different authorization or
+            // trigger cannot accidentally reuse another request's terminal run.
+            config_summary["check_request_id"] = serde_json::Value::String(catalog.check_request_id.clone());
             config_summary["definition_digest"] =
                 serde_json::Value::String(catalog.definition_digest.clone());
         }
@@ -603,7 +610,7 @@ pub(crate) async fn run_baseline_command(
     command: &str,
     timeout_seconds: u64,
 ) -> Result<BaselineExecution> {
-    let environment = capture_environment()?;
+    let environment = catalog_environment();
     let initial_commit = read_head(worktree_path).await?;
     let initial_snapshot = workspace_snapshot_digest(worktree_path).await?;
     let execution = run_bounded_command(
@@ -757,6 +764,15 @@ where
         }
     }
     Ok((String::from_utf8_lossy(&tail).into_owned(), total))
+}
+
+// Do not forward the Forge server environment to commands in a repository.
+// These commands still run as the operator account, not inside a sandbox.
+fn catalog_environment() -> Vec<(String, String)> {
+    ["LANG", "LC_ALL", "PATH", "TZ"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| (name.to_owned(),value)))
+        .collect()
 }
 
 pub(crate) fn capture_environment() -> Result<Vec<(String, String)>> {

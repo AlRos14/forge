@@ -1094,11 +1094,17 @@ mod rt_tests {
         };
         envelope.validation_checks = vec![
             EnvelopeValidationCheck {
+                definition_id: None,
+                criterion: None,
+                before_review: false,
                 check_key: "unit".to_owned(),
                 definition_digest: "b".repeat(64),
                 trigger: db::EnvelopeCheckTrigger::OnRequest,
             },
             EnvelopeValidationCheck {
+                definition_id: None,
+                criterion: None,
+                before_review: false,
                 check_key: "post".to_owned(),
                 definition_digest: "c".repeat(64),
                 trigger: db::EnvelopeCheckTrigger::AfterIntegration,
@@ -1114,6 +1120,9 @@ mod rt_tests {
         let envelope = CoordinationEnvelope {
             schema_version: 2,
             validation_checks: vec![EnvelopeValidationCheck {
+                definition_id: None,
+                criterion: None,
+                before_review: false,
                 check_key: "unit".to_owned(),
                 definition_digest: "b".repeat(64),
                 trigger: db::EnvelopeCheckTrigger::OnRequest,

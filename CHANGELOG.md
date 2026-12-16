@@ -8,6 +8,14 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Task validation pins can bind a catalog definition ID and an acceptance
+  criterion. Owners can opt into checking the integrated revision before
+  automatic review. A failed check leaves review and merge authority intact.
+- Breaking change for catalog commands. The runner now passes only PATH,
+  LANG, LC_ALL and TZ from the server to candidate and baseline commands.
+  Review commands that depended on other variables before enabling them.
+  Retired or superseded authorizations cannot start queued checks.
+
 - Breaking change for development capture clients. Check readiness first and
   submit the matching preparation digest and exact scope. Forge requires an
   operator-configured adapter. Older issued permissions remain unverified

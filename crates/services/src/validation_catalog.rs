@@ -605,6 +605,9 @@ mod tests {
         let envelope = CoordinationEnvelope {
             schema_version: 2,
             validation_checks: vec![EnvelopeValidationCheck {
+                definition_id: None,
+                criterion: None,
+                before_review: false,
                 check_key: "tests".to_owned(),
                 definition_digest: definition.definition_digest.clone(),
                 trigger: db::EnvelopeCheckTrigger::OnRequest,
@@ -613,6 +616,7 @@ mod tests {
         };
         envelope.validate().expect("structure");
         let ctx = EnvelopePinContext {
+            task_id: "legacy",
             db: &seed.db,
             project_id: &seed.project_id,
             repo_id: Some(&seed.repo_id),
