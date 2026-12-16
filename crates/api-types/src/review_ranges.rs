@@ -76,6 +76,7 @@ pub enum ReviewCheckpointReason {
     Baseline,
     Delta,
     AfterWorkUnit,
+    EvidenceSearch,
     SizeThreshold,
     Requested,
     Final,

@@ -4056,6 +4056,7 @@ async fn wait_context_allows_human_review_once_after_new_input_on_a_covered_head
             key,
         )
     };
+    assert_eq!(scheduler.reconcile_task(&f.task_id).await.unwrap(), 0);
     assert!(request("unchanged").await.is_err());
     let snapshot = services::review_context::update(
         Arc::clone(&f.db),
@@ -4096,4 +4097,55 @@ async fn wait_context_allows_human_review_once_after_new_input_on_a_covered_head
     .unwrap();
     assert_eq!(pin, snapshot.revision);
     assert!(barrier_blocks_dependent(&f).await);
+}
+
+#[tokio::test]
+async fn wait_context_evidence_search_is_independent_and_deduplicated() {
+    let f = fixture().await;
+    let (report, digest, _) = publish_range_review(
+        &f,
+        &f.base_commit,
+        &f.boundary_head,
+        &f.boundary_integration_id,
+        ReviewVerdict::RequestChanges,
+        Some(("R1", ReviewFindingSeverity::P2)),
+        &[],
+    )
+    .await;
+    let finding: String =
+        sqlx::query_scalar("SELECT id FROM review_finding WHERE report_artifact_id=?")
+            .bind(&report)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+    record_range_route(&f, &report, &digest, &finding, "wait_for_evidence").await;
+    assert_eq!(
+        coverage_status_at(&f, &f.boundary_head).await,
+        ReviewCoverageStatus::Satisfied
+    );
+    let scheduler = ReviewScheduler::new(Arc::clone(&f.db), f.workspace_root.path().to_path_buf());
+
+    assert_eq!(scheduler.reconcile_task(&f.task_id).await.unwrap(), 1);
+    assert_eq!(scheduler.reconcile_task(&f.task_id).await.unwrap(), 0);
+    let search: String = sqlx::query_scalar(
+        "SELECT id FROM review_checkpoint WHERE task_id=? AND repo_id=? AND state='pending'
+         AND EXISTS (SELECT 1 FROM json_each(reasons_json) WHERE value='evidence_search')",
+    )
+    .bind(&f.task_id)
+    .bind(&f.repo_id)
+    .fetch_one(f.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(frozen_input_finding_ids(&f, &search).await, vec![finding.clone()]);
+    let checkpoint = ReviewCheckpointRepo::get_review_checkpoint(&*f.db, &search).await.unwrap().unwrap();
+    assert!(!f.db.evidence_search_due(&f.task_id, &f.repo_id, &f.boundary_head, checkpoint.policy_revision, &[finding]).await.unwrap());
+    assert!(barrier_blocks_dependent(&f).await);
+    for table in ["review_correction_link", "human_decision_request"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table} WHERE task_id=?"))
+            .bind(&f.task_id)
+            .fetch_one(f.db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 }

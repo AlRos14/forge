@@ -36,6 +36,15 @@ resolved against fresh proof. If still open, its prerequisite is retained
 under the same authorization, policy and pinned review context. Changing
 those inputs requires reassessment and never implies acceptance.
 
+The team owns evidence collection. With automatic review and current
+prepare-and-execute authority, Forge groups missing proof into one independent
+search of existing recordings on the integrated revision. The reviewer
+reports sources checked, provenance and gaps. The coordinator receives the
+same pinned input, can assign a bounded implementation change under the
+approved design and can request a specific missing permission. Each search
+uses a review checkpoint. An unchanged wait cannot trigger repeated searches.
+The owner can optionally attach material at any time.
+
 In the Task overview, go to **What the review needs**. For the affected
 repository, select **Provide input** (or the specific design or evidence
 action). Review the condition for each finding and enter the

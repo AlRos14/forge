@@ -152,6 +152,7 @@ fn checkpoint_reason(reason: DbCheckpointReason) -> ReviewCheckpointReason {
         DbCheckpointReason::Baseline => ReviewCheckpointReason::Baseline,
         DbCheckpointReason::Delta => ReviewCheckpointReason::Delta,
         DbCheckpointReason::AfterWorkUnit => ReviewCheckpointReason::AfterWorkUnit,
+        DbCheckpointReason::EvidenceSearch => ReviewCheckpointReason::EvidenceSearch,
         DbCheckpointReason::SizeThreshold => ReviewCheckpointReason::SizeThreshold,
         DbCheckpointReason::Requested => ReviewCheckpointReason::Requested,
         DbCheckpointReason::Final => ReviewCheckpointReason::Final,

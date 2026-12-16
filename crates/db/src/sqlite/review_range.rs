@@ -1475,6 +1475,24 @@ impl ReviewCheckpointRepo for SqliteDb {
         {
             return Err(DbError::VersionConflict);
         }
+        if checkpoint.reasons.contains(&ReviewCheckpointReason::EvidenceSearch) {
+            let ids = input.review_range.input_findings.iter()
+                .map(|finding| finding.finding_id.clone())
+                .collect::<Vec<_>>();
+            if !matches!(&input.work_unit.assigned_actor, Some(ActorRef::Agent(_)))
+                || !evidence_search_due(
+                    &mut tx,
+                    &checkpoint.task_id,
+                    &checkpoint.repo_id,
+                    &checkpoint.head_commit,
+                    checkpoint.policy_revision,
+                    &ids,
+                )
+                .await?
+            {
+                return Err(DbError::VersionConflict);
+            }
+        }
         if let Some(expected) = input.expected_context_revision {
             let current: Option<i64> =
                 sqlx::query_scalar("SELECT MAX(revision) FROM task_review_context WHERE task_id=?")
@@ -3473,7 +3491,48 @@ impl ReviewLedgerRepo for SqliteDb {
     }
 }
 
+async fn evidence_search_due(
+    connection: &mut SqliteConnection,
+    task_id: &str,
+    repo_id: &str,
+    head: &str,
+    policy_revision: i64,
+    finding_ids: &[String],
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(include_str!("evidence_search_due.sql"))
+        .bind(task_id)
+        .bind(repo_id)
+        .bind(head)
+        .bind(policy_revision)
+        .bind(to_json(&finding_ids)?)
+        .fetch_one(connection)
+        .await?)
+}
+
 impl SqliteDb {
+    pub async fn evidence_search_due(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        head: &str,
+        policy_revision: i64,
+        finding_ids: &[String],
+    ) -> Result<bool> {
+        if finding_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut connection = self.pool.acquire().await?;
+        evidence_search_due(
+            &mut connection,
+            task_id,
+            repo_id,
+            head,
+            policy_revision,
+            finding_ids,
+        )
+        .await
+    }
+
     pub async fn task_frozen_reviews(&self, task_id: &str) -> Result<Vec<WorkUnitReviewRange>> {
         sqlx::query("SELECT * FROM work_unit_review_range WHERE task_id=?")
             .bind(task_id)

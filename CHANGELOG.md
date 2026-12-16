@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- REST and MCP checkpoint reasons now include `evidence_search`. Clients
+  with exhaustive matches must handle this value. Automatic teams can
+  inspect existing evidence once per open finding within the review budget.
+
 - Forge skips untouched queued corrections after independent review confirms
   every linked finding is fixed on the integrated revision or its ancestors.
   Task history distinguishes these from other cancellations.
@@ -16,7 +20,7 @@ source version is 0.9.3.
 
 - Range triage adds `wait_for_evidence` and `wait_for_design`. Clients matching
   every disposition must handle both values. These prerequisites retain open
-  findings without scheduling work or asking the owner to approve a correction.
+  findings without issuing a correction or asking for approval.
   Comparable earlier reports can focus the independent review on changes and
   affected invariants. The exact subject and acceptance rules are unchanged.
 

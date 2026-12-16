@@ -427,6 +427,9 @@ impl TaskReworkService {
         .await?
         .into_iter()
         .collect::<std::collections::BTreeSet<_>>();
+        let evidence_search = ReviewCheckpointRepo::get_review_checkpoint(&*self.db, &report.checkpoint_id)
+            .await?
+            .is_some_and(|checkpoint| checkpoint.reasons.contains(&db::ReviewCheckpointReason::EvidenceSearch));
         let mut waits = std::collections::BTreeMap::new();
         let routes = sqlx::query_as::<_, (String, String, String)>(
             "SELECT w.finding_id,w.disposition,w.instructions FROM review_finding_wait w
@@ -456,6 +459,7 @@ impl TaskReworkService {
             waits.entry(id).or_insert_with(|| {
                 serde_json::json!({
                     "disposition": disposition, "resume_when": condition,
+                    "searched": evidence_search && disposition == "wait_for_evidence",
                 })
             });
         }
@@ -556,8 +560,17 @@ impl TaskReworkService {
                 },
             }));
         }
+        let pinned_context = crate::review_context::reviewer_instructions(
+            &self.db,
+            &report.review_work_unit_id,
+            &request.task_id,
+            &report.repo_id,
+        )
+        .await?;
         let context = serde_json::json!({
             "kind": "commit_range",
+            "evidence_search": evidence_search,
+            "pinned_review_context": pinned_context,
             "report_artifact_id": report_id,
             "report_digest": report_digest,
             "report": report_content,

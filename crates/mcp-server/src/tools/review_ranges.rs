@@ -156,6 +156,7 @@ fn checkpoint_reason(reason: db::ReviewCheckpointReason) -> &'static str {
         db::ReviewCheckpointReason::Baseline => "baseline",
         db::ReviewCheckpointReason::Delta => "delta",
         db::ReviewCheckpointReason::AfterWorkUnit => "after_work_unit",
+        db::ReviewCheckpointReason::EvidenceSearch => "evidence_search",
         db::ReviewCheckpointReason::SizeThreshold => "size_threshold",
         db::ReviewCheckpointReason::Requested => "requested",
         db::ReviewCheckpointReason::Final => "final",

@@ -1152,6 +1152,18 @@ and `resume_when` for open waits (absent or null otherwise). The existing
 `review.findings_triaged` event adds counts for both dispositions. No
 review resolution, authority, correction link or decision is implied.
 
+The REST and MCP checkpoint reason `evidence_search` identifies an independent
+read-only search of available recordings on a covered head. Automatic review
+and current prepare-and-execute authority with findings triage, a permitted
+Agent reviewer, running dispatch and available budgets are required. The
+scheduler groups evidence waits on the latest reviewed head. A frozen search
+consumes one ordinary checkpoint and prevents further automatic searches for
+those same finding IDs across subsequent reports. The source must still be
+current at activation. A design wait alone never starts a search. The
+coordinator sees the same pinned repository context as the reviewer and can
+route a specific permission gap to the owner. Proof, decisions, holds and
+external access remain subject to their existing rules.
+
 An explicit Human checkpoint request can revisit an already covered head
 when the latest reviewed report at that head has an open design or evidence
 wait under the current policy and authorization. A new review-context

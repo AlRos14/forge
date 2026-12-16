@@ -986,6 +986,19 @@ impl ReviewScheduler {
             )));
         }
 
+        // One independent lookup can cover all outstanding evidence on this
+        // head. The activation transaction rechecks authority and exact IDs.
+        if frontier == latest_head
+            && self.db.evidence_search_due(
+                task_id, repo_id, latest_head, policy.revision, &coverage.open_finding_ids,
+            ).await?
+        {
+            return Ok(Some((
+                ReviewCheckpointReason::EvidenceSearch,
+                latest_head.to_owned(),
+            )));
+        }
+
         let plan_checkpoints = self.db.list_active_review_plan_checkpoints(task_id).await?;
         if !plan_checkpoints.is_empty() {
             for checkpoint in plan_checkpoints {
@@ -1213,7 +1226,13 @@ impl ReviewScheduler {
         } else {
             None
         };
-        let refresh = expected_context_revision.is_some()
+        let evidence_search = reason == ReviewCheckpointReason::EvidenceSearch;
+        if evidence_search && (!at_frontier || !self.db.evidence_search_due(
+            task_id, repo_id, head, policy.revision, &coverage.open_finding_ids,
+        ).await?) {
+            return Ok(None);
+        }
+        let refresh = evidence_search || expected_context_revision.is_some()
             || (at_frontier
                 && self
                     .needs_policy_refresh(task_id, repo_id, head, policy.revision, &rows)
@@ -1303,6 +1322,11 @@ impl ReviewScheduler {
                 .reviewer_assignment(task_id, repo_id, &policy.policy, &facts.contributors)
                 .await?
             {
+                Ok(actor) if evidence_search && !matches!(actor, Some(ActorRef::Agent(_))) => {
+                    blocked_code = Some(REVIEWER_UNAVAILABLE.to_owned());
+                    blocked_detail_json = None;
+                    None
+                }
                 Ok(actor) => {
                     assigned_actor = actor;
                     Some(policy.policy.reviewer_role.clone())
@@ -1650,7 +1674,11 @@ impl ReviewScheduler {
             id: reviewer_wu_id.clone(),
             task_id: task_id.to_owned(),
             parent_work_unit_id: None,
-            title: format!("Review {}..{}", short_sha(&base_commit), short_sha(head)),
+            title: if evidence_search {
+                format!("Find and verify existing evidence at {}", short_sha(head))
+            } else {
+                format!("Review {}..{}", short_sha(&base_commit), short_sha(head))
+            },
             scope: "Review this exact integrated repository range for findings and resolutions."
                 .to_owned(),
             execution_instructions: None,

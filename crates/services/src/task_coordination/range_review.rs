@@ -77,6 +77,11 @@ fn retain_range_prerequisite(decision: &mut RangeFindingDecisionV3, finding: &Va
             "The existing Human decision to keep this finding open still applies.".to_owned();
         decision.instructions.clear();
     } else if let Some(wait) = finding.get("waiting").filter(|w| !w.is_null()) {
+        // An independent search may establish a specific missing permission.
+        // Asking for that authority never grants it or schedules a correction.
+        if wait["searched"] == true && decision.disposition == Route::Human {
+            return Ok(());
+        }
         decision.disposition = match wait["disposition"].as_str() {
             Some("wait_for_evidence") => Route::WaitForEvidence,
             Some("wait_for_design") => Route::WaitForDesign,
@@ -1792,6 +1797,16 @@ mod prerequisite_tests {
         retain_range_prerequisite(&mut decision, &prior).unwrap();
         assert_eq!(decision.disposition, Route::WaitForEvidence);
         assert_eq!(decision.instructions, "A signed recording is attached.");
+        let mut searched = prior.clone();
+        searched["waiting"]["searched"] = json!(true);
+        decision.disposition = Route::Human;
+        retain_range_prerequisite(&mut decision, &searched).unwrap();
+        assert_eq!(decision.disposition, Route::Human);
+        retain_range_prerequisite(&mut decision, &prior).unwrap();
+        assert_eq!(decision.disposition, Route::WaitForEvidence);
+        decision.disposition = Route::Correct;
+        retain_range_prerequisite(&mut decision, &searched).unwrap();
+        assert_eq!(decision.disposition, Route::WaitForEvidence);
         for bad in [" ".to_owned(), "x".repeat(1025)] {
             decision.instructions = bad;
             assert!(retain_range_prerequisite(&mut decision, &json!({})).is_err());
