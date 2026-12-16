@@ -607,6 +607,7 @@
     "waitSavedPending": "Design saved · finding still open",
     "waitDesignTopic": "Design",
     "waitTeamOwns": "The team checks existing records. You can share evidence if you have it. Any permission request will appear under human decisions.",
+    "waitSearchActive": "The reviewer is checking existing evidence.",
     "waitSearchQueued": "Evidence search queued.",
     "waitSearchReview": "Independent review of existing evidence.",
     "waitViewInputs": "View saved input and review options",

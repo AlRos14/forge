@@ -360,6 +360,29 @@ export function TaskJourneyPanel({
   const evidenceCount = waits.length - designs.length
   const waitIds = new Set(waits.map((f) => f.id))
   const running = coordination.dispatch.state === 'running'
+  const evidenceCheckpoint = reviewCheckpoints.find(
+    (checkpoint) =>
+      checkpoint.reasons?.includes('evidence_search') &&
+      ['pending', 'in_review', 'queued'].includes(checkpoint.state) &&
+      reviewCoverage.some(
+        (repo) =>
+          repo.repo_id === checkpoint.repo_id && repo.active_checkpoint_id === checkpoint.id,
+      ),
+  )
+  const showSearch =
+    evidenceCheckpoint &&
+    running &&
+    !openHumanDecisionCount &&
+    !journey.escalatedToHuman &&
+    !needsIntervention &&
+    !transport &&
+    !coordination.revoked_at &&
+    humanDecisionsState === 'loaded' &&
+    reviewCheckpointsState === 'loaded' &&
+    reviewCoverageState === 'loaded'
+  const searchRunning =
+    evidenceCheckpoint?.state === 'in_review' &&
+    activeWorkers.some((unit) => evidenceCheckpoint.review_work_unit_ids.includes(unit.id))
   const waitsLead =
     waits.length > 0 &&
     reviewFindingsState === 'loaded' &&
@@ -430,17 +453,19 @@ export function TaskJourneyPanel({
         <div className="flex flex-wrap items-center gap-2">
           <p className="text-xs font-medium uppercase tracking-wide opacity-80">
             {progress('next')} ·{' '}
-            {waitsLead
-              ? needsDesign
-                ? progress('you')
-                : text('waitTeam')
-              : interrupted
-                ? progress('you')
-                : transport
-                  ? 'Forge'
-                  : journey.nextOwner === 'You'
-                    ? progress('you')
-                    : journey.nextOwner}
+            {showSearch
+              ? text('waitTeam')
+              : waitsLead
+                ? needsDesign
+                  ? progress('you')
+                  : text('waitTeam')
+                : interrupted
+                  ? progress('you')
+                  : transport
+                    ? 'Forge'
+                    : journey.nextOwner === 'You'
+                      ? progress('you')
+                      : journey.nextOwner}
           </p>
           {waitsLead ? (
             <Badge variant="outline">
@@ -456,7 +481,21 @@ export function TaskJourneyPanel({
           ) : null}
         </div>
         <p className="mt-1 break-words text-base font-semibold sm:text-lg">
-          {waitsLead ? (
+          {showSearch ? (
+            <button
+              type="button"
+              className="text-left underline underline-offset-4"
+              onClick={() => onOpenReview(evidenceCheckpoint.id)}
+            >
+              {text(
+                searchRunning
+                  ? 'waitSearchActive'
+                  : evidenceCheckpoint.state === 'in_review'
+                    ? 'waitSearchReview'
+                    : 'waitSearchQueued',
+              )}
+            </button>
+          ) : waitsLead ? (
             checkingDesign ? (
               text(reviewContextError ? 'waitLoadError' : 'waitLoading')
             ) : needsDesign ? (

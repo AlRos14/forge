@@ -345,6 +345,46 @@ describe('TaskJourneyPanel', () => {
     expect(screen.queryByText(/search queued/)).toBeNull()
   })
 
+  it('links the headline to the active evidence search and checks its exact worker', () => {
+    const onOpenReview = vi.fn()
+    renderPanel({
+      onOpenReview,
+      coordination: overview({ dispatch: { ...overview().dispatch, state: 'running' } }),
+      reviewCheckpoints: [
+        {
+          id: 'cp',
+          repo_id: 'infra',
+          state: 'in_review',
+          reasons: ['evidence_search'],
+          review_work_unit_ids: ['review-unit'],
+        } as ReviewCheckpointResponse,
+      ],
+      reviewCoverage: [
+        {
+          repo_id: 'infra',
+          active_checkpoint_id: 'cp',
+          status: 'in_review',
+          open_findings: { p0: 0, p1: 0, p2: 2, p3: 0 },
+          ranges: [],
+          open_finding_ids: [],
+        } as unknown as RepoReviewCoverageResponse,
+      ],
+      workUnits: [
+        {
+          id: 'review-unit',
+          role: 'reviewer',
+          status: 'open',
+          title: 'Review existing records',
+          readiness: { active_execution_ids: ['attempt'] },
+        } as unknown as WorkUnitResponse,
+      ],
+    })
+    fireEvent.click(
+      screen.getByRole('button', { name: 'The reviewer is checking existing evidence.' }),
+    )
+    expect(onOpenReview).toHaveBeenCalledWith('cp')
+  })
+
   it('keeps the active human decision ahead of unrelated review context', () => {
     data.decisions.push(decision())
     data.findings.push({

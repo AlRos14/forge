@@ -355,6 +355,7 @@
     "waitSavedPending": "Diseño registrado · hallazgo abierto",
     "waitDesignTopic": "Diseño",
     "waitTeamOwns": "El equipo comprueba los registros disponibles. Puedes aportar pruebas si las tienes. Si hace falta un permiso, aparecerá en decisiones humanas.",
+    "waitSearchActive": "El revisor está comprobando las evidencias disponibles.",
     "waitSearchQueued": "Búsqueda de evidencias en cola.",
     "waitSearchReview": "Revisión independiente de las evidencias disponibles.",
     "waitViewInputs": "Ver aportaciones y opciones de revisión",
