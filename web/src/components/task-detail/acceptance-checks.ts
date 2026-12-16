@@ -12,15 +12,47 @@ export type CheckPin = {
   definition_id?: string
   criterion?: string
   before_review?: boolean
+  required_tools?: string[]
+  required_fixtures?: string[]
   trigger: 'on_request' | 'after_integration'
 }
 export type CheckDraft = { base: string; pins: CheckPin[] }
 function object(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v)
 }
+function stringList(value: unknown) {
+  return (
+    value === undefined || (Array.isArray(value) && value.every((item) => typeof item === 'string'))
+  )
+}
+export function validInputs(pin: CheckPin) {
+  const tools = pin.required_tools ?? []
+  const files = pin.required_fixtures ?? []
+  const unique = (items: string[]) => items.length <= 8 && new Set(items).size === items.length
+  const segment = (item: string) => /^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(item)
+  return (
+    (pin.before_review || (!tools.length && !files.length)) &&
+    unique(tools) &&
+    unique(files) &&
+    tools.every((item) => item.length <= 64 && segment(item)) &&
+    files.every((item) => item.length <= 240 && item.split('/').every(segment))
+  )
+}
+export function prerequisiteIssues(overview: Overview) {
+  return overview.blockers.filter((b) =>
+    [
+      'validation.missing_tool',
+      'validation.missing_fixture',
+      'validation.workspace_pending',
+      'validation.check_authority',
+    ].includes(b.code),
+  )
+}
 function isPin(v: unknown): v is CheckPin {
   return (
     object(v) &&
+    stringList(v.required_tools) &&
+    stringList(v.required_fixtures) &&
     typeof v.check_key === 'string' &&
     typeof v.definition_digest === 'string' &&
     (v.trigger === 'on_request' || v.trigger === 'after_integration') &&
@@ -92,6 +124,7 @@ export function draftState(
     pins.length > 8 ||
     pins.some(
       (p) =>
+        !validInputs(p) ||
         !exactCheck(task, eligible, p) ||
         (p.before_review &&
           (!p.definition_id || !p.criterion?.trim() || p.trigger !== 'after_integration')) ||

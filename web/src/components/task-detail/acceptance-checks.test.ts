@@ -13,6 +13,7 @@ import {
   currentChecks,
   draftState,
   readPins,
+  prerequisiteIssues,
 } from './acceptance-checks'
 
 const task = {
@@ -51,6 +52,53 @@ const pin: CheckPin = {
 const draft = { base: checkBase(overview), pins: [pin] }
 
 describe('executable acceptance', () => {
+  it('keeps bounded pre-existing inputs only on before-review pins', () => {
+    const inputs = {
+      ...pin,
+      required_tools: ['git', 'python3.12'],
+      required_fixtures: ['tests/inputs/control.json'],
+    }
+    const invalid = (p: CheckPin) =>
+      draftState(task, overview, [def], { ...draft, pins: [p] }).invalid
+    expect(invalid(inputs)).toBe(false)
+    expect(readPins(buildEnvelope(overview, [inputs], true))).toEqual([inputs])
+    expect(readPins({ validation_checks: [{ ...pin, required_tools: 'git' }] })).toBeNull()
+    expect(invalid({ ...inputs, before_review: false })).toBe(true)
+    for (const required_tools of [
+      ['git', 'git'],
+      ['git add'],
+      ['/usr/bin/test'],
+      ['a'.repeat(65)],
+      Array.from({ length: 9 }, (_, i) => 't' + i),
+    ]) {
+      expect(invalid({ ...inputs, required_tools })).toBe(true)
+    }
+    for (const file of [
+      '../test',
+      'a/.env',
+      '/etc/passwd',
+      'x//file',
+      'tests/file*',
+      'a'.repeat(241),
+    ]) {
+      expect(invalid({ ...inputs, required_fixtures: [file] })).toBe(true)
+    }
+  })
+  it('keeps the affected repository and excludes unrelated blockers from prerequisites', () => {
+    const b = {
+      repo_id: 'b',
+      code: 'validation.missing_tool',
+      message: 'git',
+      task_role_id: null,
+      actor_ref: null,
+    }
+    expect(
+      prerequisiteIssues({
+        ...overview,
+        blockers: [b, { ...b, code: 'review.checkpoint.pending' }],
+      }),
+    ).toEqual([b])
+  })
   it('selects only the exact definition from a writable repository', () => {
     const selected = draftState(task, overview, [def, { ...def, id: 'other', repo_id: 'c' }], draft)
     expect(selected.eligible).toEqual([def])

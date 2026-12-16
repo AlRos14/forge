@@ -95,8 +95,13 @@ fn retain_range_prerequisite(decision: &mut RangeFindingDecisionV3, finding: &Va
         if wait["unchanged_inputs"] == true {
             decision.rationale = crate::task_rework::recurrence::UNCHANGED.to_owned();
         }
-    } else if (decision.disposition == Route::Recheck && finding["recurrence"]["rechecked_unchanged"] == true)
-        || (decision.disposition == Route::Correct && finding["recurrence"]["unchanged_corrections"].as_u64().unwrap_or(0) >= 2)
+    } else if (decision.disposition == Route::Recheck
+        && finding["recurrence"]["rechecked_unchanged"] == true)
+        || (decision.disposition == Route::Correct
+            && finding["recurrence"]["unchanged_corrections"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 2)
     {
         decision.disposition = Route::WaitForEvidence;
         decision.rationale = crate::task_rework::recurrence::UNCHANGED.to_owned();
@@ -613,9 +618,15 @@ impl TaskCoordinationService {
             .iter()
             .any(|(_, decision)| decision.disposition.is_wait());
         let held = required.iter().any(|finding| finding["keep_open"] == true);
-        if waiting && ordered.iter().any(|(_,d)| d.disposition.is_wait() && d.rationale == crate::task_rework::recurrence::UNCHANGED) {
-            outputs.retain(|output| !matches!(output, CoordinatorOutput::RequestRangeReview(r)
-                if Some(r.repo_id.as_str()) == context["range"]["repo_id"].as_str()));
+        if waiting
+            && ordered.iter().any(|(_, d)| {
+                d.disposition.is_wait() && d.rationale == crate::task_rework::recurrence::UNCHANGED
+            })
+        {
+            outputs.retain(|output| {
+                !matches!(output, CoordinatorOutput::RequestRangeReview(r)
+                if Some(r.repo_id.as_str()) == context["range"]["repo_id"].as_str())
+            });
         }
         if (waiting || held)
             && outputs
@@ -1537,7 +1548,10 @@ impl TaskCoordinationService {
                 .collect::<Vec<_>>()
                 .join(", ");
             let mut instructions = decision.instructions.clone();
-            if let Some(count) = finding["recurrence"]["integrated_corrections"].as_u64().filter(|n| *n>0) {
+            if let Some(count) = finding["recurrence"]["integrated_corrections"]
+                .as_u64()
+                .filter(|n| *n > 0)
+            {
                 instructions.push_str(&format!("\nRecurrence review ({count} earlier related integrations). Verify the common cause in the authorized scope. Where related, repair the shared boundary and prove the invariant with a failing regression and a valid control through the actual validation path. Report the evidence or exact missing input. Never substitute simulated external proof."));
             }
             group.findings.push((
@@ -1804,22 +1818,25 @@ mod prerequisite_tests {
     fn p0_only_exact_unchanged_actions_wait_and_human_holds_win() {
         let signal = json!({"recurrence":{"integrated_corrections":8,"unchanged_corrections":0,"rechecked_unchanged":false}});
         let mut decision = RangeFindingDecisionV3 {
-            finding_id:"one".into(), disposition:Route::Correct, rationale:"repair".into(), instructions:"verify".into()
+            finding_id: "one".into(),
+            disposition: Route::Correct,
+            rationale: "repair".into(),
+            instructions: "verify".into(),
         };
-        retain_range_prerequisite(&mut decision,&signal).unwrap();
-        assert_eq!(decision.disposition,Route::Correct);
-        let same=json!({"recurrence":{"unchanged_corrections":2,"rechecked_unchanged":true}});
-        for route in [Route::Correct,Route::Recheck] {
-            decision.disposition=route;
-            retain_range_prerequisite(&mut decision,&same).unwrap();
-            assert_eq!(decision.disposition,Route::WaitForEvidence);
+        retain_range_prerequisite(&mut decision, &signal).unwrap();
+        assert_eq!(decision.disposition, Route::Correct);
+        let same = json!({"recurrence":{"unchanged_corrections":2,"rechecked_unchanged":true}});
+        for route in [Route::Correct, Route::Recheck] {
+            decision.disposition = route;
+            retain_range_prerequisite(&mut decision, &same).unwrap();
+            assert_eq!(decision.disposition, Route::WaitForEvidence);
             assert!(decision.instructions.contains("changed integrated range"));
         }
-        let mut held=same;
-        held["keep_open"]=json!(true);
-        decision.disposition=Route::Recheck;
-        retain_range_prerequisite(&mut decision,&held).unwrap();
-        assert_eq!(decision.disposition,Route::Human);
+        let mut held = same;
+        held["keep_open"] = json!(true);
+        decision.disposition = Route::Recheck;
+        retain_range_prerequisite(&mut decision, &held).unwrap();
+        assert_eq!(decision.disposition, Route::Human);
     }
 
     #[test]

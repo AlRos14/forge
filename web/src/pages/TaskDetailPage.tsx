@@ -958,6 +958,8 @@ export function TaskDetailPage({
           {task.repo_id && coordination ? (
             <AcceptanceSummary
               key={task.id}
+              refresh={() => void coordinationQuery.refetch()}
+              refreshing={coordinationQuery.isFetching}
               task={task}
               overview={coordination}
               canManage={canManageAutonomy}

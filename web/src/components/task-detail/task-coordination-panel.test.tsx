@@ -739,7 +739,7 @@ describe('Task coordination plan execution', () => {
     expect(mocks.execute).not.toHaveBeenCalled()
     expect(screen.getByText(/The Project batch owns this plan/)).toBeTruthy()
   })
-  it('opens the exact check editor inside collapsed controls and saves only an explicit criterion', async () => {
+  it('checks prerequisites in the nested editor before saving the exact authorization', async () => {
     mocks.state.plan = plan()
     mocks.state.request = request()
     mocks.state.overview = overview({
@@ -778,6 +778,13 @@ describe('Task coordination plan execution', () => {
     const save = screen.getByRole('button', { name: 'Save authorization' })
     expect(save.hasAttribute('disabled')).toBe(true)
     fireEvent.change(editor.querySelector('input')!, { target: { value: 'Reject expired tokens' } })
+    const tools = screen.getByPlaceholderText('git,python3')
+    const files = screen.getByPlaceholderText('tests/fixtures/example.json')
+    fireEvent.change(tools, { target: { value: 'git, python3' } })
+    fireEvent.change(files, { target: { value: '../unsafe' } })
+    expect(save.hasAttribute('disabled')).toBe(true)
+    fireEvent.change(files, { target: { value: 'tests/fixture.json' } })
+    expect(save.hasAttribute('disabled')).toBe(false)
     expect(mocks.authorize).not.toHaveBeenCalled()
     fireEvent.click(save)
     await waitFor(() =>
@@ -793,6 +800,8 @@ describe('Task coordination plan execution', () => {
                   definition_id: 'version-1',
                   definition_digest: '1'.repeat(64),
                   criterion: 'Reject expired tokens',
+                  required_tools: ['git', 'python3'],
+                  required_fixtures: ['tests/fixture.json'],
                   before_review: true,
                   trigger: 'after_integration',
                 },

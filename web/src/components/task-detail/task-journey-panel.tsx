@@ -1,3 +1,4 @@
+import { prerequisiteIssues } from './acceptance-checks'
 import { captureLabel } from './capture-readiness'
 import { ReviewPrerequisites } from './review-prerequisites-panel'
 import { priorEntry, reviewPrerequisites } from './review-prerequisites'
@@ -332,6 +333,7 @@ export function TaskJourneyPanel({
     reviewCheckpoints,
     reviewCoverage,
   )
+  const missingInputs = prerequisiteIssues(coordination)
   const pendingReviews = coordination.blockers.filter(
     (blocker) => blocker.code === 'review.checkpoint.pending',
   )
@@ -494,6 +496,15 @@ export function TaskJourneyPanel({
       </div>
 
       <CoordinatorAvailabilityRecoveryPanel key={task.id} taskId={task.id} />
+      {missingInputs.length ? (
+        <button
+          type="button"
+          onClick={() => openTaskControl('task-acceptance')}
+          className="block rounded-md border border-amber-500/60 bg-amber-500/5 p-3 text-left text-sm underline underline-offset-4"
+        >
+          {progress('inputsWaiting')} · {progress('inputsSee')} ({missingInputs.length}) ↓
+        </button>
+      ) : null}
 
       <div
         role="status"

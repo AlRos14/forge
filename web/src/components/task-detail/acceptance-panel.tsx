@@ -17,6 +17,8 @@ import {
   exactCheck,
   readPins,
   writableIds,
+  validInputs,
+  prerequisiteIssues,
 } from './acceptance-checks'
 import { canEditTaskCoordinationAuthorization } from './task-coordination-status'
 
@@ -110,6 +112,8 @@ export function AcceptanceEditor({
                           trigger:
                             e.target.value === 'checksAsk' ? 'on_request' : 'after_integration',
                           before_review: e.target.value === 'checksBefore',
+                          required_tools: undefined,
+                          required_fixtures: undefined,
                           definition_id: def.id,
                         })
                       }
@@ -142,6 +146,41 @@ export function AcceptanceEditor({
                         }
                       />
                     </label>
+                    {p.before_review ? (
+                      <fieldset className="space-y-2 border-t pt-2">
+                        <legend className="text-xs font-medium">{t('inputsTitle')}</legend>
+                        <p className="text-xs text-muted-foreground">{t('inputsHelp')}</p>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          {(['required_tools', 'required_fixtures'] as const).map((key) => (
+                            <label key={key} className="min-w-0 text-xs">
+                              {t(key === 'required_tools' ? 'inputsTools' : 'inputsFiles')}
+                              <input
+                                className={field}
+                                autoCapitalize="none"
+                                spellCheck={false}
+                                placeholder={
+                                  key === 'required_tools'
+                                    ? 'git,python3'
+                                    : 'tests/fixtures/example.json'
+                                }
+                                value={p[key]?.join(',') ?? ''}
+                                onChange={(event) => {
+                                  const raw = event.currentTarget.value
+                                  edit({
+                                    [key]: raw ? raw.split(',').map((s) => s.trim()) : undefined,
+                                  })
+                                }}
+                              />
+                            </label>
+                          ))}
+                        </div>
+                        {!validInputs(p) ? (
+                          <p role="alert" className="text-xs text-destructive">
+                            {t('inputsInvalid')}
+                          </p>
+                        ) : null}
+                      </fieldset>
+                    ) : null}
                   </>
                 ) : (
                   <p className="text-destructive">{t('checksMissing')}</p>
@@ -228,6 +267,16 @@ function Evidence({ task, overview, pins }: Context & { pins: CheckPin[] }) {
               {p.check_key}
               {def ? ' · v' + def.version : ''} · {t(when(p))}
             </p>
+            {p.required_tools?.length ? (
+              <p className="break-all text-xs">
+                {t('inputsTools')} · {p.required_tools.join(', ')}
+              </p>
+            ) : null}
+            {p.required_fixtures?.length ? (
+              <p className="break-all text-xs">
+                {t('inputsFiles')} · {p.required_fixtures.join(', ')}
+              </p>
+            ) : null}
             {!def ? (
               <p className="text-destructive">{t('checksMissing')}</p>
             ) : (
@@ -299,8 +348,11 @@ export function AcceptanceSummary({
   overview,
   canManage,
   onEdit,
-}: Context & { canManage: boolean; onEdit: () => void }) {
+  refresh,
+  refreshing,
+}: Context & { canManage: boolean; onEdit: () => void; refresh: () => void; refreshing: boolean }) {
   const t = useProgressText()
+  const issues = prerequisiteIssues(overview)
   const pins = readPins(overview.envelope)
   const inactive =
     overview.revoked_at ||
@@ -308,6 +360,8 @@ export function AcceptanceSummary({
     overview.blockers.some((b) => b.code === 'coordination.authorization_stale')
   return (
     <section
+      id="task-acceptance"
+      tabIndex={-1}
       data-testid="task-acceptance"
       className="min-w-0 space-y-2 rounded-lg border p-4 text-sm lg:col-span-2"
     >
@@ -327,6 +381,31 @@ export function AcceptanceSummary({
           </div>
         ) : null}
       </div>
+      {issues.length ? (
+        <div
+          role="status"
+          className="space-y-2 rounded-md border border-amber-500/60 bg-amber-500/5 p-3"
+        >
+          <h4 className="font-medium">{t('inputsWaiting')}</h4>
+          <ul className="space-y-1">
+            {issues.map((b) => (
+              <li className="break-words text-sm" key={[b.repo_id, b.code, b.message].join('/')}>
+                {b.repo_id ? <RepositoryIdentity repoId={b.repo_id} /> : null} · {b.message}
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs">
+            {t(
+              issues.some((b) => b.code === 'validation.check_authority')
+                ? 'inputsOwner'
+                : 'inputsResume',
+            )}
+          </p>
+          <Button type="button" size="sm" variant="outline" disabled={refreshing} onClick={refresh}>
+            {t(refreshing ? 'inputsRefreshing' : 'inputsRefresh')}
+          </Button>
+        </div>
+      ) : null}
       {!pins ? (
         <p role="alert">{t('checksError')}</p>
       ) : !pins.length ? (

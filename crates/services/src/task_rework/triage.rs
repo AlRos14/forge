@@ -471,7 +471,9 @@ impl TaskReworkService {
                 })
             });
         }
-        let history = super::recurrence::History::load(&self.db, report_id, request.authorization_version).await?;
+        let history =
+            super::recurrence::History::load(&self.db, report_id, request.authorization_version)
+                .await?;
         let mut findings = Vec::with_capacity(finding_ids.len());
         for finding_id in finding_ids {
             let finding = coverage_rows
@@ -612,13 +614,20 @@ impl TaskReworkService {
             if let Some(entries) = context["findings"].as_array_mut() {
                 for entry in entries {
                     if entry["recurrence"]["rechecked_unchanged"] != true
-                        && entry["recurrence"]["unchanged_corrections"].as_u64().unwrap_or(0) < 2
+                        && entry["recurrence"]["unchanged_corrections"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            < 2
                     {
-                        if let Some(object) = entry.as_object_mut() { object.remove("recurrence"); }
+                        if let Some(object) = entry.as_object_mut() {
+                            object.remove("recurrence");
+                        }
                     }
                 }
             }
-            if context.to_string().len() <= 256 * 1024 { return Ok(context); }
+            if context.to_string().len() <= 256 * 1024 {
+                return Ok(context);
+            }
             return Err(ServiceError::invalid_operation(
                 "range ReviewFindings context exceeds 256 KiB",
             ));

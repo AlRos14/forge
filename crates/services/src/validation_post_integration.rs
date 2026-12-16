@@ -56,7 +56,10 @@ pub(crate) async fn enqueue_after_integration(
     let missing = crate::validation_prerequisites::inspect(db, task_id).await?;
     let mut enqueued = 0;
     for pin in pins {
-        if missing.iter().any(|m| m.repo_id == repo_id && m.key == pin.check_key) {
+        if missing
+            .iter()
+            .any(|m| m.repo_id == repo_id && m.key == pin.check_key)
+        {
             continue;
         }
         if let Some(id) = &pin.definition_id {
@@ -128,7 +131,10 @@ pub(crate) async fn ready_for_automatic_review(
         .iter()
         .filter(|pin| pin.before_review)
     {
-        if missing.iter().any(|m| m.repo_id == repo_id && m.key == pin.check_key) {
+        if missing
+            .iter()
+            .any(|m| m.repo_id == repo_id && m.key == pin.check_key)
+        {
             ready = false;
             continue;
         }

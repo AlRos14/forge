@@ -561,12 +561,20 @@ impl TaskLifecycleService {
             }
             // The dispatcher reevaluates dependencies. Do not pause other repositories,
             // interrupt an execution, or turn a temporary wait into a Task-wide failure.
-            let (state, reason) = if state == "ready" && unit.requires_integration && !missing.is_empty() {
-                let selected = WorkUnitRepo::list_repository_ids(&*self.db, &unit.id).await?;
-                if let Some(issue) = missing.iter().find(|m| selected.is_empty() || selected.contains(&m.repo_id)) {
-                    ("waiting_dependency", Some(issue.message.clone()))
-                } else { (state, reason) }
-            } else { (state, reason) };
+            let (state, reason) =
+                if state == "ready" && unit.requires_integration && !missing.is_empty() {
+                    let selected = WorkUnitRepo::list_repository_ids(&*self.db, &unit.id).await?;
+                    if let Some(issue) = missing
+                        .iter()
+                        .find(|m| selected.is_empty() || selected.contains(&m.repo_id))
+                    {
+                        ("waiting_dependency", Some(issue.message.clone()))
+                    } else {
+                        (state, reason)
+                    }
+                } else {
+                    (state, reason)
+                };
             units.push(api_types::WorkUnitDispatchResponse {
                 work_unit_id: unit.id.clone(),
                 title: unit.title,

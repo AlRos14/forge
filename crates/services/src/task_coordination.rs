@@ -1364,8 +1364,12 @@ impl TaskCoordinationService {
             }
             for issue in crate::validation_prerequisites::inspect(&self.db, &task.id).await? {
                 blockers.push(CoordinationBlocker {
-                    work_unit_id: None, repo_id: Some(issue.repo_id), code: issue.code.to_owned(),
-                    message: issue.message, task_role_id: None, actor_ref: None,
+                    work_unit_id: None,
+                    repo_id: Some(issue.repo_id),
+                    code: issue.code.to_owned(),
+                    message: issue.message,
+                    task_role_id: None,
+                    actor_ref: None,
                 });
             }
             blockers.extend(self.pending_integration_blockers(&task.id).await?);
