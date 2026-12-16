@@ -9,6 +9,7 @@ import type {
   HumanDecisionResponse,
   RepoReviewCoverageResponse,
   ReviewCheckpointResponse,
+  ReviewFindingResponse,
   Task,
   TaskCoordinationOverviewResponse,
   TaskCoordinationRequestResponse,
@@ -43,12 +44,6 @@ vi.mock('@/api/hooks', () => ({
   useTaskReworkAutomationQuery: () => ({
     data: data.automationError ? undefined : { items: data.automation },
     isError: data.automationError,
-    isFetching: false,
-    refetch: vi.fn(),
-  }),
-  useTaskReviewFindingsQuery: () => ({
-    data: data.findingsError || data.findingsLoading ? undefined : { items: data.findings },
-    isError: data.findingsError,
     isFetching: false,
     refetch: vi.fn(),
   }),
@@ -212,6 +207,15 @@ function renderPanel(overrides: Partial<ComponentProps<typeof TaskJourneyPanel>>
   return render(
     <TaskJourneyPanel
       task={task()}
+      reviewFindingsQuery={{
+        data:
+          data.findingsError || data.findingsLoading
+            ? undefined
+            : { items: data.findings as ReviewFindingResponse[], next_cursor: null },
+        isError: data.findingsError,
+        isFetching: false,
+        refetch: vi.fn(),
+      }}
       coordination={overview()}
       dispatch={undefined}
       workUnits={[]}
@@ -378,15 +382,42 @@ describe('TaskJourneyPanel', () => {
       frontier_commit: 'base',
       unreviewed_commits: 0,
       ranges: [],
-      open_findings: { p0, p1: 1, p2: 0, p3: 0 },
+      open_findings: { p0, p1: 1, p2: p0 ? 3 : 0, p3: 0 },
       open_finding_ids: p0 ? ['critical', 'second'] : ['first'],
       active_checkpoint_id: null,
       snapshot_digest: 'digest',
     })
     renderPanel({ reviewCoverage: [coverage('one', 0), coverage('two', 1)] })
-    expect(screen.getByText('Open · P0 × 1 · P1 × 2')).toBeTruthy()
+    expect(screen.getByText('Open · P0 × 1 · P1 × 2 · P2 × 3')).toBeTruthy()
     expect(screen.getByText(/Loading review findings/)).toBeTruthy()
     expect(screen.queryByRole('button', { name: /Open findings/ })).toBeNull()
+  })
+
+  it('keeps the recorded total even when only open details are loaded', () => {
+    renderPanel({
+      reviewFindingsQuery: {
+        data: {
+          items: [{ id: 'one', severity: 'P2', open: true } as ReviewFindingResponse],
+          next_cursor: null,
+          total_findings: 218,
+        },
+        isError: false,
+        isFetching: false,
+        refetch: vi.fn(),
+      },
+    })
+    expect(screen.getByRole('button', { name: /Open findings · 1 of 218/ })).toBeTruthy()
+  })
+
+  it('offers an immediate retry on failure without declaring that there are no pending answers', () => {
+    const refetch = vi.fn()
+    renderPanel({
+      reviewFindingsQuery: { data: undefined, isError: true, isFetching: false, refetch },
+    })
+    expect(screen.getByRole('alert').textContent).toMatch(/could not load open findings/)
+    expect(screen.queryByText('No decision requests pending')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry open findings' }))
+    expect(refetch).toHaveBeenCalledTimes(1)
   })
 
   it('keeps the entire plan visible when the last plan was a recovery and opens exact work', () => {

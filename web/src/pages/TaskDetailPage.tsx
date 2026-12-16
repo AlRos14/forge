@@ -23,6 +23,7 @@ import {
   useTaskLifecycleTransitionsQuery,
   useTaskReviewCheckpointsQuery,
   useTaskReviewCoverageQuery,
+  useTaskReviewFindingsQuery,
   useTaskReviewPolicyQuery,
   useTaskReviewLinesQuery,
   useTaskQuery,
@@ -205,6 +206,11 @@ export function TaskDetailPage({
   const [focusedCheckpointId, setFocusedCheckpointId] = useState<string | null>(null)
   const text = useOperabilityText()
   const taskQuery = useTaskQuery(taskId)
+  // Start the owner's action list before the heavier coverage and coordination reads.
+  const openFindingsQuery = useTaskReviewFindingsQuery(
+    activeTab === 'overview' ? taskId : '',
+    'open',
+  )
   const transitionsQuery = useTaskLifecycleTransitionsQuery(taskId)
   const executionsQuery = useExecutionsQuery(taskId)
   const reviewsQuery = useReviewsQuery(taskId)
@@ -864,6 +870,7 @@ export function TaskDetailPage({
               <TaskJourneyPanel
                 key={task.id}
                 canManageReviewInputs={canManageAutonomy}
+                reviewFindingsQuery={openFindingsQuery}
                 task={task}
                 executions={executions}
                 onOpenFinding={(id) => {

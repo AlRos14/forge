@@ -15,7 +15,7 @@ import {
   useTaskHumanDecisionsQuery,
   useTaskInterventionsQuery,
   useTaskQualityRequestsQuery,
-  useTaskReviewFindingsQuery,
+  type useTaskReviewFindingsQuery,
   useTaskReworkAutomationQuery,
 } from '@/api/hooks'
 import { Badge } from '@/components/ui/badge'
@@ -163,6 +163,7 @@ export function TaskJourneyPanel({
   task,
   executions = [],
   canManageReviewInputs = false,
+  reviewFindingsQuery,
   onOpenFinding,
   coordination,
   dispatch,
@@ -187,6 +188,10 @@ export function TaskJourneyPanel({
   task: Task
   executions?: ExecutionResponse[]
   canManageReviewInputs?: boolean
+  reviewFindingsQuery: Pick<
+    ReturnType<typeof useTaskReviewFindingsQuery>,
+    'data' | 'isError' | 'isFetching' | 'refetch'
+  >
   onOpenFinding?: (id: string) => void
   coordination: TaskCoordinationOverviewResponse
   dispatch: TaskLaunchPreflightResponse | undefined
@@ -213,7 +218,6 @@ export function TaskJourneyPanel({
   const qualityQuery = useTaskQualityRequestsQuery(task.id)
   const interventionsQuery = useTaskInterventionsQuery(task.id)
   const reworkAutomationQuery = useTaskReworkAutomationQuery(task.id)
-  const reviewFindingsQuery = useTaskReviewFindingsQuery(task.id)
   const humanDecisionsQuery = useTaskHumanDecisionsQuery(task.id)
   const automationIntents = reworkAutomationQuery.data?.items ?? []
   const automationIntentsState: ReviewFindingsDataState = reworkAutomationQuery.isError
@@ -336,7 +340,7 @@ export function TaskJourneyPanel({
   const heldIds =
     coordination.review_triage?.flatMap((triage) => triage.retained_hold_finding_ids ?? []) ?? []
   const waits =
-    reviewFindingsState === 'loaded' &&
+    reviewFindingsQuery.data !== undefined &&
     !['done', 'cancelled', 'merging', 'ready_to_merge'].includes(task.lifecycle.state) &&
     coordination.dispatch.state !== 'cancelled'
       ? reviewPrerequisites(reviewFindingItems, humanDecisions, heldIds)
@@ -346,6 +350,7 @@ export function TaskJourneyPanel({
   const running = coordination.dispatch.state === 'running'
   const waitsLead =
     waits.length > 0 &&
+    reviewFindingsState === 'loaded' &&
     running &&
     workUnitsState === 'loaded' &&
     humanDecisionsState === 'loaded' &&
@@ -364,7 +369,6 @@ export function TaskJourneyPanel({
   const continuationError =
     automationIntentsState === 'error' ||
     workUnitsState === 'error' ||
-    reviewFindingsState === 'error' ||
     humanDecisionsState === 'error'
   const requestReferenceRows: ReferenceRow[] = currentRequest
     ? [
@@ -554,8 +558,27 @@ export function TaskJourneyPanel({
         ) : null}
       </div>
 
+      {reviewFindingsState === 'error' ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 p-3 text-sm"
+        >
+          <span>{progress(reviewFindingsQuery.data ? 'findingsStale' : 'findingsFailed')}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={reviewFindingsQuery.isFetching}
+            onClick={() => void reviewFindingsQuery.refetch()}
+          >
+            {progress('retryFindings')}
+          </Button>
+        </div>
+      ) : null}
       {waits.length ? (
         <ReviewPrerequisites
+          stale={reviewFindingsState !== 'loaded'}
+          checking={reviewCoverageState === 'loading' || reviewCheckpointsState === 'loading'}
           task={task}
           waits={waits}
           coverage={reviewCoverage}
@@ -577,6 +600,7 @@ export function TaskJourneyPanel({
         state={workUnitsState}
         dispatch={dispatch?.work_units}
         findings={reviewFindingItems}
+        totalFindings={reviewFindingsQuery.data?.total_findings}
         findingsState={reviewFindingsState}
         pendingRisks={
           reviewFindingsState !== 'loaded' && reviewCoverageState === 'loaded'
@@ -584,8 +608,10 @@ export function TaskJourneyPanel({
                 (total, repo) => ({
                   p0: total.p0 + (repo.open_findings?.p0 ?? 0),
                   p1: total.p1 + (repo.open_findings?.p1 ?? 0),
+                  p2: total.p2 + (repo.open_findings?.p2 ?? 0),
+                  p3: total.p3 + (repo.open_findings?.p3 ?? 0),
                 }),
-                { p0: 0, p1: 0 },
+                { p0: 0, p1: 0, p2: 0, p3: 0 },
               )
             : undefined
         }
@@ -777,15 +803,10 @@ export function TaskJourneyPanel({
           <Button
             size="sm"
             variant="outline"
-            disabled={
-              reworkAutomationQuery.isFetching ||
-              reviewFindingsQuery.isFetching ||
-              humanDecisionsQuery.isFetching
-            }
+            disabled={reworkAutomationQuery.isFetching || humanDecisionsQuery.isFetching}
             onClick={() => {
               if (automationIntentsState === 'error') void reworkAutomationQuery.refetch()
               if (workUnitsState === 'error') onRetryWorkUnits()
-              if (reviewFindingsState === 'error') void reviewFindingsQuery.refetch()
               if (humanDecisionsState === 'error') void humanDecisionsQuery.refetch()
             }}
           >

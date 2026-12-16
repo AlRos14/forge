@@ -17,6 +17,8 @@ type Props = {
   waits: ReviewFindingResponse[]
   coverage: RepoReviewCoverageResponse[]
   checkpoints: ReviewCheckpointResponse[]
+  stale?: boolean
+  checking?: boolean
   canManage: boolean
   canRequest: boolean
   onOpenFinding?: (id: string) => void
@@ -58,6 +60,8 @@ function RepositoryWaits({
   repoId,
   waits,
   canManage,
+  stale,
+  checking,
   canRequest,
   onOpenFinding,
   onOpenReview,
@@ -140,9 +144,10 @@ function RepositoryWaits({
           ))}
         </ul>
       ) : null}
-      <div id={editorId} hidden={!open}>
+      <fieldset className="min-w-0" id={editorId} hidden={!open} disabled={stale}>
         {visited && canManage ? (
           <ReviewInputEditor
+            checking={checking}
             task={task}
             repoId={repoId}
             waits={waits}
@@ -153,7 +158,7 @@ function RepositoryWaits({
             onOpenResults={onOpenResults}
           />
         ) : null}
-      </div>
+      </fieldset>
     </div>
   )
 }

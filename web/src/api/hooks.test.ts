@@ -97,6 +97,46 @@ describe('execution log API helpers', () => {
     queryClient.clear()
   })
 
+  it('isolates open findings from history and keeps the open filter on subsequent pages', async () => {
+    const pages = [
+      { items: [{ id: 'wait' }], total_findings: 218, next_cursor: 'after' },
+      { items: [{ id: 'held' }], total_findings: 218, next_cursor: null },
+    ]
+    const fetchMock = vi
+      .spyOn(window, 'fetch')
+      .mockImplementation(async () => new Response(JSON.stringify(pages.shift())))
+    const client = new QueryClient()
+    const history = { items: [{ id: 'closed' }], next_cursor: null }
+    client.setQueryData(qk.reviewFindings('task-1'), history)
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children)
+    const { result } = renderHook(() => useTaskReviewFindingsQuery('task-1', 'open'), { wrapper })
+    await waitFor(() => expect(result.current.data?.total_findings).toBe(218))
+    expect(result.current.data?.items.map((f) => f.id)).toEqual(['wait', 'held'])
+    expect(fetchMock.mock.calls.map(([url]) => (url as URL).searchParams.get('open'))).toEqual([
+      'true',
+      'true',
+    ])
+    expect(client.getQueryData(qk.reviewFindings('task-1'))).toEqual(history)
+    client.clear()
+  })
+
+  it('does not silently publish a partial open list or retry a repeating cursor', async () => {
+    const fetchMock = vi
+      .spyOn(window, 'fetch')
+      .mockImplementation(
+        async () => new Response(JSON.stringify({ items: [{ id: 'one' }], next_cursor: 'again' })),
+      )
+    const client = new QueryClient()
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children)
+    const { result } = renderHook(() => useTaskReviewFindingsQuery('task-1', 'open'), { wrapper })
+    await waitFor(() => expect(result.current.isError).toBe(true))
+    expect(result.current.data).toBeUndefined()
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    client.clear()
+  })
+
   it('cancels a paginated ledger read when the last viewer leaves', async () => {
     let finish!: (response: Response) => void
     const fetchMock = vi.spyOn(window, 'fetch').mockImplementation(

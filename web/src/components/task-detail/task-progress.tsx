@@ -52,6 +52,7 @@ export function TaskProgress({
   dispatch,
   findings,
   findingsState,
+  totalFindings,
   pendingRisks,
   onOpen,
   onReview,
@@ -63,7 +64,8 @@ export function TaskProgress({
   dispatch?: WorkUnitDispatchResponse[]
   findings: ReviewFindingResponse[]
   findingsState: ReviewFindingsDataState
-  pendingRisks?: { p0: number; p1: number }
+  totalFindings?: number
+  pendingRisks?: { p0: number; p1: number; p2: number; p3: number }
   onOpen: (id: string) => void
   onReview: () => void
 }) {
@@ -87,7 +89,7 @@ export function TaskProgress({
     groups.get(category)!.push(unit)
   }
   const openCount = new Set(findings.filter((f) => f.open).map((f) => f.id)).size
-  const findingCount = new Set(findings.map((f) => f.id)).size
+  const findingCount = totalFindings ?? new Set(findings.map((f) => f.id)).size
   const selectedUnits = selected ? groups.get(selected)! : []
   const visible = selectedUnits
     .filter(
@@ -271,15 +273,19 @@ export function TaskProgress({
           </div>
         </>
       )}
-      {findingsState !== 'loaded' && (
+      {findingsState === 'loading' && (
         <p
           aria-live="polite"
           className="border-t bg-muted/20 px-3 py-2 text-sm text-muted-foreground"
         >
-          {pendingRisks && (pendingRisks.p0 > 0 || pendingRisks.p1 > 0) && (
-            <strong className="mr-2 text-foreground">{text('riskCounts', pendingRisks)}</strong>
+          {pendingRisks && Object.values(pendingRisks).some((n) => n > 0) && (
+            <strong className="mr-2 text-foreground">
+              {text('riskCounts', pendingRisks)}
+              {pendingRisks.p2 > 0 && ' · P2 × ' + pendingRisks.p2}
+              {pendingRisks.p3 > 0 && ' · P3 × ' + pendingRisks.p3}
+            </strong>
           )}
-          {text(findingsState === 'loading' ? 'findingsLoading' : 'findingsFailed')}
+          {text('findingsLoading')}
         </p>
       )}
       {findingsState === 'loaded' && findingCount > 0 && (

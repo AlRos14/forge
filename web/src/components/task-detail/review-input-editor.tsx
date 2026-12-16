@@ -23,6 +23,7 @@ type Props = {
   task: Task
   repoId: string
   waits: ReviewFindingResponse[]
+  checking?: boolean
   canRequest: boolean
   activeId?: string | null
   checkpoints: ReviewCheckpointResponse[]
@@ -95,6 +96,7 @@ function InputForm({
   repoId,
   waits,
   canRequest,
+  checking,
   activeId,
   checkpoints,
   onOpenReview,
@@ -143,13 +145,13 @@ function InputForm({
     })
   }
   const refresh = () => {
+    void client.invalidateQueries({ queryKey: qk.reviewFindings(task.id) })
     for (const key of [
       qk.reviewCheckpoints(task.id),
       qk.reviewCoverage(task.id),
       qk.taskCoordination(task.id),
       qk.workUnits(task.id),
       qk.taskDispatch(task.id),
-      qk.reviewFindings(task.id),
     ]) {
       void client.invalidateQueries({ queryKey: key, exact: true })
     }
@@ -359,7 +361,7 @@ function InputForm({
         </p>
       ) : null}
       {emptyEdit ? <p role="alert">{text('waitMissingExcerpt')}</p> : null}
-      {!canRequest && !activeId ? <p>{text('waitReady')}</p> : null}
+      {!canRequest && !activeId ? <p>{text(checking ? 'waitChecking' : 'waitReady')}</p> : null}
       {feedback ? (
         <p role={feedback.error ? 'alert' : 'status'} className="break-words">
           {feedback.message}

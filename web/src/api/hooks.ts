@@ -734,22 +734,28 @@ export function useTaskReviewCheckpointsQuery(taskId: string) {
   })
 }
 
+type FindingScope = 'all' | 'open'
+
 async function fetchAllTaskReviewFindings(
   taskId: string,
+  scope: FindingScope,
   signal: AbortSignal,
 ): Promise<ListReviewFindingsResponse> {
   const items: ListReviewFindingsResponse['items'] = []
   const seenCursors = new Set<string>()
   let cursor: string | null = null
+  let total: number | undefined
+  const params = new URLSearchParams({ limit: '100' })
+  if (scope === 'open') params.set('open', 'true')
 
   do {
-    const params = new URLSearchParams({ limit: '100' })
     if (cursor) params.set('cursor', cursor)
     signal.throwIfAborted()
     const page = await apiFetch<ListReviewFindingsResponse>(
       `/tasks/${taskId}/review-findings?${params.toString()}`,
-      { signal },
+      { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]) },
     )
+    total = page.total_findings
     items.push(...page.items)
     cursor = page.next_cursor
     if (cursor) {
@@ -760,20 +766,21 @@ async function fetchAllTaskReviewFindings(
     }
   } while (cursor)
 
-  return { items, next_cursor: null }
+  return { items, next_cursor: null, total_findings: total }
 }
 
-export function useTaskReviewFindingsQuery(taskId: string) {
+export function useTaskReviewFindingsQuery(taskId: string, scope: FindingScope = 'all') {
+  const key = qk.reviewFindings(taskId)
   return useQuery({
-    queryKey: qk.reviewFindings(taskId),
-    // Follow the server's keyset cursor so an older or carried-forward finding
-    // beyond the first page is never silently omitted from decision details.
-    queryFn: ({ signal }) => fetchAllTaskReviewFindings(taskId, signal),
+    // Keep an open-only response out of the historical evidence cache.
+    queryKey: scope === 'open' ? [...key, 'open'] : key,
+    queryFn: ({ signal }) => fetchAllTaskReviewFindings(taskId, scope, signal),
     enabled: Boolean(taskId),
     staleTime: 15_000,
-    // Every page recomputes coverage. Live review events still invalidate
-    // immediately, with a slower fallback for ledgers spanning several pages.
-    refetchInterval: (query) => ((query.state.data?.items.length ?? 0) > 100 ? 60_000 : 30_000),
+    retry: false,
+    // Live events invalidate both scopes. Stop polling on failure and let the
+    // user retry without refreshing the page or losing unsaved input.
+    refetchInterval: (query) => (query.state.status === 'error' ? false : 60_000),
   })
 }
 
