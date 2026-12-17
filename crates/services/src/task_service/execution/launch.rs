@@ -101,8 +101,11 @@ impl TaskService {
         }
         let ambiguous_reason_ref = match lifecycle.state {
             db::TaskLifecycleState::Blocked if stalled => {
-                if self.db.stalled_worker_recovery(&task_id, &parent_execution_id, &requested_by)
-                    .await?.is_none()
+                if self
+                    .db
+                    .stalled_worker_recovery(&task_id, &parent_execution_id, &requested_by)
+                    .await?
+                    .is_none()
                 {
                     return Err(db::DbError::VersionConflict.into());
                 }

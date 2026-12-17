@@ -3693,8 +3693,13 @@ impl WorkUnitExecutionRepo for SqliteDb {
                     .await?
                     .ok_or(DbError::VersionConflict)?;
             let snapshot: serde_json::Value = serde_json::from_str(
-                admission.execution.executor_config_snapshot_json.as_deref().unwrap_or_default(),
-            ).map_err(|_| DbError::VersionConflict)?;
+                admission
+                    .execution
+                    .executor_config_snapshot_json
+                    .as_deref()
+                    .unwrap_or_default(),
+            )
+            .map_err(|_| DbError::VersionConflict)?;
             let prior: Vec<String> = sqlx::query_scalar(
                 "SELECT workspace_id FROM workspace_lease WHERE execution_id = ?",
             )
@@ -3707,7 +3712,10 @@ impl WorkUnitExecutionRepo for SqliteDb {
                 || snapshot["profile_id"].as_str() != Some(profile.as_str())
                 || prior.len() != admission.workspace_leases.len()
                 || admission.workspace_leases.iter().any(|lease| {
-                    lease.workspace_id.as_ref().is_none_or(|id| !prior.contains(id))
+                    lease
+                        .workspace_id
+                        .as_ref()
+                        .is_none_or(|id| !prior.contains(id))
                 })
             {
                 return Err(DbError::VersionConflict);

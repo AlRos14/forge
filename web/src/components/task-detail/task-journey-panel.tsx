@@ -2,7 +2,8 @@ import { prerequisiteIssues } from './acceptance-checks'
 import { captureLabel } from './capture-readiness'
 import { ReviewPrerequisites } from './review-prerequisites-panel'
 import { priorEntry, reviewPrerequisites } from './review-prerequisites'
-import { needsRecoveryChoice } from './interrupted-work'
+import { needsRecoveryChoice, stalledTarget } from './interrupted-work'
+import { StalledWorkerRecovery } from './stalled-worker-recovery'
 import { TaskProgress } from './task-progress'
 import { useProgressText } from '@/components/work-progress'
 import { CoordinatorAvailabilityRecoveryPanel } from './coordinator-availability-recovery-panel'
@@ -346,9 +347,16 @@ export function TaskJourneyPanel({
       : undefined
   const stoppedId = workerFailed ? coordination.lifecycle.reason_ref : null
   const stopped = stoppedId ? executions.find((item) => item.id === stoppedId) : undefined
-  const stoppedUnit = stopped
-    ? workUnits.find((unit) => unit.id === stopped.work_unit_id)
-    : undefined
+  const fresh =
+    workerFailed &&
+    !transport &&
+    workUnitsState === 'loaded' &&
+    (!dispatch || dispatch.dispatch.state === 'running')
+      ? stalledTarget(task, coordination, workUnits)
+      : undefined
+  const stoppedUnit =
+    fresh?.unit ??
+    (stopped ? workUnits.find((unit) => unit.id === stopped.work_unit_id) : undefined)
   const interrupted = needsRecoveryChoice(task)
   const needsIntervention = interrupted || (journey.nextTone === 'blocked' && !transport)
   const recoveryGroups = [
@@ -580,6 +588,8 @@ export function TaskJourneyPanel({
             </button>
           ) : transport ? (
             text('transportWait')
+          ) : fresh ? (
+            text('freshRecoveryTitle')
           ) : (
             journey.nextSummary
           )}
@@ -597,6 +607,7 @@ export function TaskJourneyPanel({
             </Link>
           </div>
         ) : null}
+        {fresh ? <StalledWorkerRecovery key={fresh.parent.id} task={task} target={fresh} /> : null}
         {activeWorkers.length ? (
           <ul aria-label={text('workersRunning')} className="mt-3 grid gap-2 sm:grid-cols-2">
             {activeWorkers.map((unit) => {

@@ -3,6 +3,7 @@ import type {
   Agent,
   Execution,
   Task,
+  TaskCoordinationOverviewResponse,
   TaskLaunchPreflightResponse,
   WorkUnitResponse,
 } from '@/types/generated'
@@ -93,7 +94,45 @@ type RecoveryBody = {
     : RecoverWorkUnitExecutionRequest[K]
 }
 
-export async function recoverTarget(task: Task, { unit, parent }: RecoveryTarget) {
+// Use the exact server-projected blocker even when the failed attempt is on
+// an older execution page. A different lifecycle or assignment invalidates it.
+export function stalledTarget(
+  task: Task,
+  overview: TaskCoordinationOverviewResponse,
+  units: WorkUnitResponse[],
+) {
+  const { lifecycle } = overview
+  const source = overview.blockers.find((item) => item.code === 'execution.fresh_recovery')
+  if (
+    !source?.work_unit_id ||
+    source.actor_ref?.kind !== 'agent' ||
+    overview.task_id !== task.id ||
+    overview.task_version !== task.version ||
+    overview.dispatch.state !== 'running' ||
+    lifecycle.state !== 'blocked' ||
+    lifecycle.reason_kind !== 'executor_failed' ||
+    !lifecycle.reason_ref ||
+    task.lifecycle.version !== lifecycle.version ||
+    task.lifecycle.state !== lifecycle.state ||
+    task.lifecycle.reason_kind !== lifecycle.reason_kind ||
+    task.lifecycle.reason_ref !== lifecycle.reason_ref
+  )
+    return
+  const unit = units.find((item) => item.id === source.work_unit_id && item.task_id === task.id)
+  if (
+    unit?.status !== 'open' ||
+    unit.assigned_actor?.kind !== 'agent' ||
+    unit.assigned_actor.id !== source.actor_ref.id ||
+    unit.readiness.active_execution_ids.length
+  )
+    return
+  return { unit, parent: { id: lifecycle.reason_ref } }
+}
+
+export async function recoverTarget(
+  task: Task,
+  { unit, parent }: { unit: WorkUnitResponse; parent: Pick<Execution, 'id'> },
+) {
   const body: RecoveryBody = {
     work_unit_id: unit.id,
     expected_task_version: task.version,

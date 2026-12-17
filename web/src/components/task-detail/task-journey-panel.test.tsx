@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+const recover = vi.hoisted(() => vi.fn())
+vi.mock('@/api/client', async (original) => ({
+  ...(await original<typeof import('@/api/client')>()),
+  apiFetch: recover,
+}))
 vi.mock('./coordinator-availability-recovery-panel', () => ({
   CoordinatorAvailabilityRecoveryPanel: () => null,
 }))
@@ -206,38 +212,120 @@ function decision(state: HumanDecisionResponse['state'] = 'open'): HumanDecision
 
 function renderPanel(overrides: Partial<ComponentProps<typeof TaskJourneyPanel>> = {}) {
   return render(
-    <TaskJourneyPanel
-      task={task()}
-      reviewFindingsQuery={{
-        data:
-          data.findingsError || data.findingsLoading
-            ? undefined
-            : { items: data.findings as ReviewFindingResponse[], next_cursor: null },
-        isError: data.findingsError,
-        isFetching: false,
-        refetch: vi.fn(),
-      }}
-      coordination={overview()}
-      dispatch={undefined}
-      workUnits={[]}
-      workUnitsState="loaded"
-      onRetryWorkUnits={vi.fn()}
-      reviewLines={[]}
-      reviewCheckpoints={[]}
-      reviewCheckpointsState="loaded"
-      reviewCoverage={[]}
-      reviewCoverageState="loaded"
-      gates={[]}
-      agents={[]}
-      members={[]}
-      daemons={[]}
-      onOpenAdvancedWork={vi.fn()}
-      onOpenReview={vi.fn()}
-      onOpenResults={vi.fn()}
-      {...overrides}
-    />,
+    <QueryClientProvider client={new QueryClient()}>
+      <TaskJourneyPanel
+        task={task()}
+        reviewFindingsQuery={{
+          data:
+            data.findingsError || data.findingsLoading
+              ? undefined
+              : { items: data.findings as ReviewFindingResponse[], next_cursor: null },
+          isError: data.findingsError,
+          isFetching: false,
+          refetch: vi.fn(),
+        }}
+        coordination={overview()}
+        dispatch={undefined}
+        workUnits={[]}
+        workUnitsState="loaded"
+        onRetryWorkUnits={vi.fn()}
+        reviewLines={[]}
+        reviewCheckpoints={[]}
+        reviewCheckpointsState="loaded"
+        reviewCoverage={[]}
+        reviewCoverageState="loaded"
+        gates={[]}
+        agents={[]}
+        members={[]}
+        daemons={[]}
+        onOpenAdvancedWork={vi.fn()}
+        onOpenReview={vi.fn()}
+        onOpenResults={vi.fn()}
+        {...overrides}
+      />
+    </QueryClientProvider>,
   )
 }
+
+function stalledPanel() {
+  const current = overview()
+  const actor = { kind: 'agent', id: 'worker' } as const
+  current.lifecycle = {
+    ...current.lifecycle,
+    state: 'blocked',
+    reason_kind: 'executor_failed',
+    reason_ref: 'stalled',
+  }
+  current.dispatch.state = 'running'
+  current.blockers = [
+    {
+      code: 'execution.fresh_recovery',
+      message: 'Session lost',
+      work_unit_id: 'retained',
+      actor_ref: actor,
+      task_role_id: null,
+    },
+  ]
+  const unit = {
+    id: 'retained',
+    task_id: current.task_id,
+    version: 3,
+    title: 'Check retained changes',
+    assigned_actor: actor,
+    status: 'open',
+    readiness: { active_execution_ids: [] },
+  } as unknown as WorkUnitResponse
+  return {
+    coordination: current,
+    task: { ...task('blocked'), version: current.task_version, lifecycle: current.lifecycle },
+    workUnits: [unit],
+  }
+}
+
+it('offers one new session for the exact stalled attempt without fetching old execution pages', async () => {
+  recover
+    .mockReset()
+    .mockResolvedValue({
+      task_id: 'task-1',
+      parent_execution_id: 'stalled',
+      work_unit_id: 'retained',
+    })
+  renderPanel(stalledPanel())
+  const action = screen.getByRole('button', { name: 'Continue in a new session' })
+  fireEvent.click(action)
+  fireEvent.click(action)
+  await waitFor(() => expect(screen.getByText(/Recovery requests accepted/)).toBeTruthy())
+  expect(recover).toHaveBeenCalledTimes(1)
+  const [path, init] = recover.mock.calls[0]
+  expect(path).toBe('/tasks/task-1/executions/stalled/recovery')
+  expect(JSON.parse(init.body)).toEqual({
+    work_unit_id: 'retained',
+    expected_task_version: 1,
+    expected_lifecycle_version: 1,
+    expected_work_unit_version: 3,
+    idempotency_key: 'ui-recovery-stalled-1-1-3',
+  })
+})
+
+it('hides fresh recovery for stale task state or a different assigned worker', () => {
+  const props = stalledPanel()
+  props.task.version += 1
+  const stale = renderPanel(props)
+  expect(screen.queryByRole('button', { name: 'Continue in a new session' })).toBeNull()
+  stale.unmount()
+  props.task.version -= 1
+  props.workUnits[0].assigned_actor = { kind: 'agent', id: 'replacement' }
+  renderPanel(props)
+  expect(screen.queryByRole('button', { name: 'Continue in a new session' })).toBeNull()
+})
+
+it('keeps the original attempt available after a rejected recovery', async () => {
+  recover.mockReset().mockRejectedValue(new Error('Assignment changed'))
+  renderPanel(stalledPanel())
+  fireEvent.click(screen.getByRole('button', { name: 'Continue in a new session' }))
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Assignment changed'))
+  expect(screen.queryByText(/Recovery requests accepted/)).toBeNull()
+})
 
 describe('TaskJourneyPanel', () => {
   beforeEach(() => {

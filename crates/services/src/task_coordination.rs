@@ -1221,7 +1221,11 @@ impl TaskCoordinationService {
         ).bind(&task.id).fetch_all(self.db.pool()).await?;
         if lifecycle.reason_kind.as_deref() == Some("executor_failed") {
             if let Some(source) = lifecycle.reason_ref.as_deref().filter(|_| mutable) {
-                if let Some((unit, agent, _)) = self.db.stalled_worker_recovery(&task.id, source, user_id).await? {
+                if let Some((unit, agent, _)) = self
+                    .db
+                    .stalled_worker_recovery(&task.id, source, user_id)
+                    .await?
+                {
                     blockers.push(CoordinationBlocker {
                         work_unit_id: Some(unit),
                         repo_id: None,

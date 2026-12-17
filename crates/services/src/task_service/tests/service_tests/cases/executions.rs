@@ -5709,8 +5709,10 @@ async fn blocked_worker_fixture(
     };
 
     if stalled {
-        let lifecycle_service =
-            crate::task_lifecycle::TaskLifecycleService::new(Arc::clone(&db), Arc::clone(&event_bus));
+        let lifecycle_service = crate::task_lifecycle::TaskLifecycleService::new(
+            Arc::clone(&db),
+            Arc::clone(&event_bus),
+        );
         let before = lifecycle_service.launch_preflight(&task.id).await.unwrap();
         lifecycle_service
             .launch_task(
@@ -6141,28 +6143,55 @@ async fn stalled_worker_recovery_preserves_dirty_workspace_and_admits_one_fresh_
         idempotency_key: "recover-stalled".to_owned(),
         context: None,
     };
-    let recover = |request| fixture.service.recover_work_unit_execution(
-        fixture.task.id.clone(), parent.id.clone(), request, "test-account",
-    );
-    assert!(fixture.db.stalled_worker_recovery(&fixture.task.id, &parent.id, "another-account").await.unwrap().is_none());
+    let recover = |request| {
+        fixture.service.recover_work_unit_execution(
+            fixture.task.id.clone(),
+            parent.id.clone(),
+            request,
+            "test-account",
+        )
+    };
+    assert!(fixture
+        .db
+        .stalled_worker_recovery(&fixture.task.id, &parent.id, "another-account")
+        .await
+        .unwrap()
+        .is_none());
     let mut stale = request.clone();
     stale.expected_work_unit_version += 1;
     assert!(recover(stale).await.is_err());
-    let child = recover(request.clone()).await.expect("fresh child admitted");
+    let child = recover(request.clone())
+        .await
+        .expect("fresh child admitted");
     assert!(!child.idempotent_replay);
-    assert_ne!(child.execution.harness_session_id, parent.harness_session_id);
+    assert_ne!(
+        child.execution.harness_session_id,
+        parent.harness_session_id
+    );
     assert!(child.execution.harness_session_id.is_some());
-    assert_eq!(child.execution.parent_execution_id.as_ref(), Some(&parent.id));
+    assert_eq!(
+        child.execution.parent_execution_id.as_ref(),
+        Some(&parent.id)
+    );
     assert_eq!(child.execution.agent_id, parent.agent_id);
     assert_eq!(child.execution.work_unit_id, parent.work_unit_id);
     assert_eq!(child.execution.workspace_id, parent.workspace_id);
-    assert!(child.execution.prompt.as_deref().unwrap().contains("exact blocked parent"));
+    assert!(child
+        .execution
+        .prompt
+        .as_deref()
+        .unwrap()
+        .contains("exact blocked parent"));
     assert_eq!(std::fs::read_to_string(file).unwrap(), "unfinished work");
     assert_eq!(child.task.lifecycle_state, TaskLifecycleState::Active);
     assert!(child.task.blocked_json.is_none());
     let lease: String = sqlx::query_scalar(
         "SELECT workspace_id FROM workspace_lease WHERE execution_id=? AND status='active'",
-    ).bind(&child.execution.id).fetch_one(fixture.db.pool()).await.unwrap();
+    )
+    .bind(&child.execution.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
     assert_eq!(lease, workspace.id);
     let replay = recover(request.clone()).await.unwrap();
     assert!(replay.idempotent_replay);
@@ -6175,7 +6204,12 @@ async fn stalled_worker_recovery_preserves_dirty_workspace_and_admits_one_fresh_
 #[tokio::test]
 async fn stalled_worker_recovery_rejects_an_ordinary_failure() {
     let fixture = blocked_recovery_fixture_for_executor(true, "opencode").await;
-    assert!(fixture.db.stalled_worker_recovery(&fixture.task.id, &fixture.parent.id, "test-account").await.unwrap().is_none());
+    assert!(fixture
+        .db
+        .stalled_worker_recovery(&fixture.task.id, &fixture.parent.id, "test-account")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
