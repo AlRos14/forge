@@ -41,12 +41,27 @@ async fn p0_only_exact_automatic_correction_successes_skip_generic_turns() {
     for (event, change) in [
         ("exec", "UPDATE execution SET work_unit_version=1"),
         ("work", "UPDATE domain_event SET actor_type='human'"),
-        ("land", "UPDATE work_unit_auto_integration_receipt SET state='failed'"),
+        (
+            "land",
+            "UPDATE work_unit_auto_integration_receipt SET state='failed'",
+        ),
         ("land", "UPDATE task_dispatch SET version=3"),
-        ("work", "UPDATE task_review_policy_revision SET policy_json='{}'"),
-        ("work", "UPDATE review_finding_triage SET disposition='human'"),
-        ("work", "INSERT INTO review_correction_link VALUES ('t','r','first','a','unbound')"),
-        ("work", "UPDATE task_coordination SET authorization_version=8"),
+        (
+            "work",
+            "UPDATE task_review_policy_revision SET policy_json='{}'",
+        ),
+        (
+            "work",
+            "UPDATE review_finding_triage SET disposition='human'",
+        ),
+        (
+            "work",
+            "INSERT INTO review_correction_link VALUES ('t','r','first','a','unbound')",
+        ),
+        (
+            "work",
+            "UPDATE task_coordination SET authorization_version=8",
+        ),
         ("work", "UPDATE task_coordination SET team_stale=1"),
         ("work", "UPDATE task_coordination SET revoked_at='now'"),
         ("work", "UPDATE work_unit SET provenance_id='other'"),

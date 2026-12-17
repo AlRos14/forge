@@ -1020,7 +1020,9 @@ impl OrchestratorRuntime {
             if c.mode == db::TaskCoordinationMode::PrepareAndExecute
                 && matches!(
                     event.event_type.as_str(),
-                    "execution.completed" | "work_unit.completed" | "work_unit.integration_succeeded"
+                    "execution.completed"
+                        | "work_unit.completed"
+                        | "work_unit.integration_succeeded"
                 )
                 && sqlx::query_scalar::<_, bool>(include_str!(
                     "orchestrator_runtime/correction_notification.sql"
