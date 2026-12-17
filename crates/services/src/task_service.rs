@@ -1227,6 +1227,16 @@ impl TaskService {
                 return Err(ServiceError::Db(db::DbError::VersionConflict));
             }
             match lifecycle.state {
+                db::TaskLifecycleState::Blocked if explicit.ambiguous_reason_ref.is_none() => {
+                    if lifecycle.reason_kind.as_deref() != Some("executor_failed")
+                        || lifecycle.reason_ref.as_deref() != Some(blocked_execution_id)
+                        || task.blocked_json.is_none()
+                        || task.error_annotation.is_none()
+                        || input.harness_session_id.is_some()
+                    {
+                        return Err(ServiceError::Db(db::DbError::VersionConflict));
+                    }
+                }
                 db::TaskLifecycleState::Blocked => {
                     let annotation = task
                         .error_annotation

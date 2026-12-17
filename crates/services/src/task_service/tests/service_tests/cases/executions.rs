@@ -5587,6 +5587,14 @@ async fn blocked_recovery_fixture_for_executor(
     requires_workspace: bool,
     executor_type: &str,
 ) -> BlockedRecoveryFixture {
+    blocked_worker_fixture(requires_workspace, executor_type, false).await
+}
+
+async fn blocked_worker_fixture(
+    requires_workspace: bool,
+    executor_type: &str,
+    stalled: bool,
+) -> BlockedRecoveryFixture {
     let db = Arc::new(sqlite_db().await);
     let event_bus = Arc::new(EventBus::new(32));
     let workspace_root = TempDir::new().expect("recovery workspace root creates");
@@ -5700,6 +5708,36 @@ async fn blocked_recovery_fixture_for_executor(
         (execution, None)
     };
 
+    if stalled {
+        let lifecycle_service =
+            crate::task_lifecycle::TaskLifecycleService::new(Arc::clone(&db), Arc::clone(&event_bus));
+        let before = lifecycle_service.launch_preflight(&task.id).await.unwrap();
+        lifecycle_service
+            .launch_task(
+                &task.id,
+                before.task_version,
+                before.lifecycle.version,
+                &ActorRef::Human("test-account".to_owned()),
+                "launch-stalled-fixture",
+            )
+            .await
+            .unwrap();
+        ExecutionRepo::claim_provider_start(
+            &*db,
+            &parent.id,
+            provider_start_receipt_for_test(&parent, "execution.provider_start_attempted"),
+        )
+        .await
+        .unwrap();
+        ExecutionRepo::record_provider_start_outcome(
+            &*db,
+            &parent.id,
+            provider_start_receipt_for_test(&parent, "execution.provider_start_accepted"),
+        )
+        .await
+        .unwrap();
+    }
+
     let work_unit_id = parent
         .work_unit_id
         .clone()
@@ -5714,8 +5752,16 @@ async fn blocked_recovery_fixture_for_executor(
         db::UpdateExecution {
             id: parent.id.clone(),
             status: Some(ExecutionStatus::Failed),
-            stop_reason: Some(Some(db::StopReason::ExecutorFailed)),
-            stopped_by: Some(Some("system:executor".to_owned())),
+            stop_reason: Some(Some(if stalled {
+                db::StopReason::ExecutionStalled
+            } else {
+                db::StopReason::ExecutorFailed
+            })),
+            stopped_by: Some(Some(if stalled {
+                "system:heartbeat_monitor".to_owned()
+            } else {
+                "system:executor".to_owned()
+            })),
             resume_policy: Some(Some(db::ResumePolicy::Manual)),
             stopped_at: Some(Some(now.clone())),
             external_session_id: None,
@@ -6078,6 +6124,58 @@ async fn recovery_admission_rechecks_role_membership_inside_lifecycle_transactio
     .await
     .expect("membership reload succeeds");
     assert_eq!(membership_status, "active");
+}
+
+#[tokio::test]
+async fn stalled_worker_recovery_preserves_dirty_workspace_and_admits_one_fresh_child() {
+    let fixture = blocked_worker_fixture(true, "opencode", true).await;
+    let parent = &fixture.parent;
+    let workspace = fixture.workspace.as_ref().unwrap();
+    let file = std::path::Path::new(&workspace.worktree_path).join("retained.txt");
+    std::fs::write(&file, "unfinished work").unwrap();
+    let request = api_types::RecoverWorkUnitExecutionRequest {
+        work_unit_id: fixture.work_unit.id.clone(),
+        expected_task_version: fixture.task.version,
+        expected_lifecycle_version: fixture.lifecycle.version,
+        expected_work_unit_version: fixture.work_unit.version,
+        idempotency_key: "recover-stalled".to_owned(),
+        context: None,
+    };
+    let recover = |request| fixture.service.recover_work_unit_execution(
+        fixture.task.id.clone(), parent.id.clone(), request, "test-account",
+    );
+    assert!(fixture.db.stalled_worker_recovery(&fixture.task.id, &parent.id, "another-account").await.unwrap().is_none());
+    let mut stale = request.clone();
+    stale.expected_work_unit_version += 1;
+    assert!(recover(stale).await.is_err());
+    let child = recover(request.clone()).await.expect("fresh child admitted");
+    assert!(!child.idempotent_replay);
+    assert_ne!(child.execution.harness_session_id, parent.harness_session_id);
+    assert!(child.execution.harness_session_id.is_some());
+    assert_eq!(child.execution.parent_execution_id.as_ref(), Some(&parent.id));
+    assert_eq!(child.execution.agent_id, parent.agent_id);
+    assert_eq!(child.execution.work_unit_id, parent.work_unit_id);
+    assert_eq!(child.execution.workspace_id, parent.workspace_id);
+    assert!(child.execution.prompt.as_deref().unwrap().contains("exact blocked parent"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "unfinished work");
+    assert_eq!(child.task.lifecycle_state, TaskLifecycleState::Active);
+    assert!(child.task.blocked_json.is_none());
+    let lease: String = sqlx::query_scalar(
+        "SELECT workspace_id FROM workspace_lease WHERE execution_id=? AND status='active'",
+    ).bind(&child.execution.id).fetch_one(fixture.db.pool()).await.unwrap();
+    assert_eq!(lease, workspace.id);
+    let replay = recover(request.clone()).await.unwrap();
+    assert!(replay.idempotent_replay);
+    assert_eq!(child.execution.id, replay.execution.id);
+    let mut competing = request;
+    competing.idempotency_key = "competing".to_owned();
+    assert!(recover(competing).await.is_err());
+}
+
+#[tokio::test]
+async fn stalled_worker_recovery_rejects_an_ordinary_failure() {
+    let fixture = blocked_recovery_fixture_for_executor(true, "opencode").await;
+    assert!(fixture.db.stalled_worker_recovery(&fixture.task.id, &fixture.parent.id, "test-account").await.unwrap().is_none());
 }
 
 #[tokio::test]

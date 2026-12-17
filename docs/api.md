@@ -1290,6 +1290,18 @@ immutable and an old exhaustion requires its existing exact retry-override flow.
 
 ### Recovery and decision visibility
 
+The existing `POST /tasks/{task_id}/executions/{execution_id}/recovery` also
+accepts a failed repository worker when the heartbeat monitor recorded
+`execution_stalled` with manual recovery and the exact blocking annotation
+allows re-execution. The coordination overview exposes
+`execution.fresh_recovery` with the WorkUnit and Actor to the authorized
+operator. Use the lifecycle's exact `reason_ref` as the parent Execution.
+Send the same expected versions and idempotency key as for crash recovery.
+The response identifies the new child. Retrying the identical request returns
+the recorded child without a second provider Start. A superseded block, changed
+assignment or stale version requires a refresh. Ordinary follow-up still
+requires a reusable session for an unchanged profile.
+
 A coordination blocker with code `execution.transport_recovery` describes a
 same-session recovery candidate, its failure budget and earliest retry time in
 UTC. Only an admitted Execution indicates active work. A checkpoint reservation

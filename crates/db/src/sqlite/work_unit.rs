@@ -5,6 +5,25 @@ use sha2::{Digest, Sha256};
 use sqlx::Column;
 use std::collections::{BTreeSet, HashSet};
 
+const STALLED_WORKER_RECOVERY: &str = include_str!("stalled_worker_recovery.sql");
+
+impl SqliteDb {
+    /// Resolve the exact WorkUnit, Agent and profile for the operator's fresh attempt.
+    pub async fn stalled_worker_recovery(
+        &self,
+        task_id: &str,
+        execution_id: &str,
+        account_id: &str,
+    ) -> Result<Option<(String, String, String)>> {
+        Ok(sqlx::query_as(STALLED_WORKER_RECOVERY)
+            .bind(task_id)
+            .bind(execution_id)
+            .bind(account_id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+}
+
 async fn task_role_has_capability_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     task_id: &str,
@@ -3661,7 +3680,39 @@ impl WorkUnitExecutionRepo for SqliteDb {
         if !parent_is_exact {
             return Err(DbError::VersionConflict);
         }
-        if input.request_receipt.is_some() {
+        if let Some(receipt) = input.request_receipt.as_ref().filter(|_| {
+            lifecycle_state == crate::TaskLifecycleState::Blocked
+                && input.ambiguous_block_selection.is_none()
+        }) {
+            let (unit, agent, profile): (String, String, String) =
+                sqlx::query_as(STALLED_WORKER_RECOVERY)
+                    .bind(&admission.execution.task_id)
+                    .bind(parent_execution_id)
+                    .bind(receipt.actor_id.as_deref())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(DbError::VersionConflict)?;
+            let snapshot: serde_json::Value = serde_json::from_str(
+                admission.execution.executor_config_snapshot_json.as_deref().unwrap_or_default(),
+            ).map_err(|_| DbError::VersionConflict)?;
+            let prior: Vec<String> = sqlx::query_scalar(
+                "SELECT workspace_id FROM workspace_lease WHERE execution_id = ?",
+            )
+            .bind(parent_execution_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            if unit != admission.work_unit_id
+                || admission.execution.agent_id.as_ref() != Some(&agent)
+                || admission.execution.harness_session_id.is_some()
+                || snapshot["profile_id"].as_str() != Some(profile.as_str())
+                || prior.len() != admission.workspace_leases.len()
+                || admission.workspace_leases.iter().any(|lease| {
+                    lease.workspace_id.as_ref().is_none_or(|id| !prior.contains(id))
+                })
+            {
+                return Err(DbError::VersionConflict);
+            }
+        } else if input.request_receipt.is_some() {
             let selected_human_recovery_execution: bool = sqlx::query_scalar(
                 "SELECT EXISTS(
                     SELECT 1 FROM execution e

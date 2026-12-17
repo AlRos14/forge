@@ -524,6 +524,19 @@ reserving an obsolete head. The scheduler and coordination overview use the
 same chargeable checkpoint view. All original records remain auditable.
 Touched invariants are INV-008, INV-010, INV-016–018, INV-030, INV-033 and INV-038.
 
+### Manual recovery after a worker stalls
+
+The coordination overview and the SQLite admission transaction use the same
+stalled worker query. Only an explicit Human request can replace an unusable
+session with a fresh one under manual recovery policy. The exact blocking
+Execution, accepted provider Start, Actor, current profile, WorkUnit version,
+old leases and retained workspaces must agree. The writer compares the old
+and new workspace sets before issuing fresh leases, activating the Task and
+recording the child and Human receipt together. A coordinator reaction has
+no worker scope and cannot consume this recovery. The normal provider claim,
+retry limits, independent review and external action checks remain in force.
+This preserves INV-008, INV-010, INV-016–018, INV-030, INV-033 and INV-038.
+
 ### Development evidence authorization
 
 V218 stores a separate Human grant in the answer transaction. The exact

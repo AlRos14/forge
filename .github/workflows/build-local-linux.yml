@@ -84,6 +84,13 @@ jobs:
             forge-linux-x86_64.tar.gz
             forge-linux-x86_64.tar.gz.sha256
           retention-days: 7
+      - name: Fresh session after a stalled repository worker
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p services --lib stalled_worker_recovery_
+          cargo test --locked -p services --lib explicit_multi_work_unit_recovery_
+          cargo test --locked -p services --lib follow_up_rejects_ended_harness_session
       - name: Quiet execution and stall recovery
         env:
           FORGE_SKIP_WEB_BUILD: '1'

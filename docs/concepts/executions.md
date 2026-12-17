@@ -188,6 +188,18 @@ late flush cannot change a terminal Execution. Before requesting a stop,
 the stall monitor rechecks that the Execution is still running with the
 same activity timestamp as the scan.
 
+## Restarting a stalled worker
+
+If a repository worker stalls and its session ended, failed or never received
+a native identity, the authorized Agent account owner can start a fresh session
+from Task Overview. The old attempt remains in history. The same assigned
+Agent receives the original instructions, pinned inputs and existing checkout,
+including uncommitted files. The new session is instructed to inspect retained
+work first. It receives no prior conversation or permission to replay external
+actions. The action requires running dispatch, an accepted Start, released
+leases and the current exact block. A live session, uncertain Start, changed
+profile, superseded attempt or recorded result is ineligible.
+
 ## Durable admission and provider Start
 
 WorkUnit Execution admission and the external provider Start are separate

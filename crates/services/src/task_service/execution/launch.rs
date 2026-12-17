@@ -9,7 +9,7 @@ enum FollowUpContinuation {
 }
 
 impl TaskService {
-    /// Admit one human-selected, exact manual crash-recovery target. The
+    /// Admit one human-selected, exact recovery target. The
     /// service records the decision and child Execution atomically; callers
     /// dispatch the provider only for a newly admitted child.
     pub async fn recover_work_unit_execution(
@@ -59,10 +59,11 @@ impl TaskService {
         let parent_execution = ExecutionRepo::get_by_id(&*self.db, &parent_execution_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("execution", parent_execution_id.clone()))?;
-        if parent_execution.task_id != task_id
-            || parent_execution.work_unit_id.as_deref() != Some(request.work_unit_id.as_str())
-            || parent_execution.status != ExecutionStatus::Cancelled
-            || !matches!(
+        let stalled = parent_execution.status == ExecutionStatus::Failed
+            && parent_execution.stop_reason == Some(db::StopReason::ExecutionStalled)
+            && parent_execution.resume_policy == Some(db::ResumePolicy::Manual);
+        let interrupted = parent_execution.status == ExecutionStatus::Cancelled
+            && matches!(
                 parent_execution.stop_reason,
                 Some(
                     db::StopReason::CrashRecovery
@@ -70,13 +71,16 @@ impl TaskService {
                         | db::StopReason::GracefulShutdown
                 )
             )
-            || !matches!(
+            && matches!(
                 parent_execution.resume_policy,
                 Some(db::ResumePolicy::Manual | db::ResumePolicy::Auto)
-            )
+            );
+        if parent_execution.task_id != task_id
+            || parent_execution.work_unit_id.as_deref() != Some(request.work_unit_id.as_str())
+            || !(stalled || interrupted)
         {
             return Err(ServiceError::invalid_operation(
-                "recovery requires an exact cancelled crash-recovery, timeout, or graceful-shutdown Execution without a child",
+                "recovery requires a cancelled interruption or the exact stalled worker with a lost session",
             ));
         }
         let task = TaskRepo::get_by_id(&*self.db, &task_id, false)
@@ -96,6 +100,14 @@ impl TaskService {
             return Err(db::DbError::VersionConflict.into());
         }
         let ambiguous_reason_ref = match lifecycle.state {
+            db::TaskLifecycleState::Blocked if stalled => {
+                if self.db.stalled_worker_recovery(&task_id, &parent_execution_id, &requested_by)
+                    .await?.is_none()
+                {
+                    return Err(db::DbError::VersionConflict.into());
+                }
+                None
+            }
             db::TaskLifecycleState::Blocked => {
                 if lifecycle.reason_kind.as_deref() != Some("recovery_target_ambiguous")
                     || task.blocked_json.is_some()
@@ -110,7 +122,7 @@ impl TaskService {
                     )
                 })?)
             }
-            db::TaskLifecycleState::Active => {
+            db::TaskLifecycleState::Active if !stalled => {
                 if task.error_annotation.is_some()
                     || task.blocked_json.is_some()
                     || task.failed_json.is_some()
@@ -123,7 +135,7 @@ impl TaskService {
             }
             state => {
                 return Err(ServiceError::invalid_operation(format!(
-                    "manual crash recovery cannot activate TaskLifecycle {state}"
+                    "manual recovery cannot activate TaskLifecycle {state}"
                 )))
             }
         };
@@ -156,6 +168,9 @@ impl TaskService {
         let agent = AgentRepo::get_by_id(&*self.db, &agent_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("agent", agent_id.clone()))?;
+        if stalled && !executor_snapshot_matches_current_agent(&parent_execution, &agent) {
+            return Err(db::DbError::VersionConflict.into());
+        }
         if agent.paused {
             return Err(ServiceError::AgentPaused { agent_id });
         }
@@ -189,6 +204,11 @@ impl TaskService {
             }
             Some(context) => format!("[User context: {context}]"),
             None => source_prompt.to_owned(),
+        };
+        let summary = if stalled {
+            format!("The previous attempt stopped and its session cannot be resumed. Inspect the retained changes and evidence in the same WorkUnit before proceeding. Preserve existing work. Do not repeat external operations or change scope, permissions or review criteria.\n\n{summary}")
+        } else {
+            summary
         };
         let artifact_input_ids = self
             .inherit_plan_artifact_inputs(&parent_execution.id, &task.id)
@@ -250,7 +270,7 @@ impl TaskService {
                 execution_id = %execution.id,
                 parent_execution_id = %parent_execution.id,
                 work_unit_id = %request.work_unit_id,
-                "explicit WorkUnit crash recovery admitted"
+                "explicit WorkUnit recovery admitted"
             );
             self.publish(ForgeEvent {
                 event_type: "task.execution_launched".to_owned(),

@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Task Overview offers an explicit fresh session for an eligible stalled
+  worker. The recovery preserves uncommitted work, the assigned Agent and
+  original instructions, and records the new attempt against its parent.
+
 - OpenCode reports bounded process heartbeats during quiet Task executions.
   Forge retains the last activity in a burst and checks for renewed activity
   before cancelling a stalled attempt.

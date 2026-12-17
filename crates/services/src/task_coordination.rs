@@ -1220,6 +1220,18 @@ impl TaskCoordinationService {
              HAVING COUNT(*)>=json_extract(policy.policy_json,'$.max_checkpoints_per_repo')",
         ).bind(&task.id).fetch_all(self.db.pool()).await?;
         if lifecycle.reason_kind.as_deref() == Some("executor_failed") {
+            if let Some(source) = lifecycle.reason_ref.as_deref().filter(|_| mutable) {
+                if let Some((unit, agent, _)) = self.db.stalled_worker_recovery(&task.id, source, user_id).await? {
+                    blockers.push(CoordinationBlocker {
+                        work_unit_id: Some(unit),
+                        repo_id: None,
+                        code: "execution.fresh_recovery".to_owned(),
+                        message: "The worker stopped. Start a new session with the same agent and retained files.".to_owned(),
+                        task_role_id: None,
+                        actor_ref: Some(ActorRef::Agent(agent)),
+                    });
+                }
+            }
             if let Some((attempt, budget, retry_at)) = sqlx::query_as::<_, (i64, i64, String)>(
                 "SELECT attempt_number, retry_budget, retry_at FROM worker_transport_recovery WHERE task_id=?",
             )
