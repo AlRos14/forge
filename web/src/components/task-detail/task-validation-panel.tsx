@@ -20,7 +20,6 @@ export function TaskValidationPanel({ task }: { task: Task }) {
   const comparisonByRequest = new Map(
     (comparisons.data?.items ?? []).map((item) => [item.check_request_id, item]),
   )
-  if (!requests.isLoading && !requests.isError && items.length === 0) return null
   return (
     <section className="min-w-0 space-y-3 rounded-lg border p-4" aria-labelledby="validation-checks-title">
       <div>
@@ -41,6 +40,9 @@ export function TaskValidationPanel({ task }: { task: Task }) {
           </Button>
         </div>
       ) : null}
+      {!requests.isLoading && !requests.isError && items.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No catalog checks have been requested yet.</p>
+      ) : null}
       <ul className="space-y-2">
         {items.map((item) => {
           const comparison = comparisonByRequest.get(item.id)
@@ -56,6 +58,7 @@ export function TaskValidationPanel({ task }: { task: Task }) {
                 <Badge variant={item.state === 'failed_to_start' ? 'destructive' : 'outline'}>
                   {checkRequestStateLabels[item.state]}
                 </Badge>
+                {run ? <Badge variant={run.status === 'failed' || run.status === 'error' ? 'destructive' : 'outline'}>{run.status}</Badge> : null}
                 {badge ? <Badge variant={badge.variant}>{badge.label}</Badge> : null}
                 <span className="text-xs text-muted-foreground">
                   {item.trigger_kind === 'after_integration' ? 'After integration' : 'Coordinator request'}

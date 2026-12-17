@@ -76,6 +76,7 @@ pub enum ReviewCheckpointReason {
     Baseline,
     Delta,
     AfterWorkUnit,
+    EvidenceSearch,
     SizeThreshold,
     Requested,
     Final,
@@ -239,6 +240,12 @@ pub struct ReviewCoverageRangeResponse {
 #[ts(export)]
 pub struct RepoReviewCoverageResponse {
     pub repo_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checkpoints_used: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub waiting_work_unit_ids: Option<Vec<String>>,
     pub status: ReviewCoverageStatus,
     pub reason_code: Option<String>,
     #[ts(type = "number")]
@@ -355,6 +362,9 @@ pub struct ReviewFindingResponse {
     pub open: bool,
     pub locations: Vec<ReviewFindingLocationResponse>,
     pub disposition: Option<TaskReviewDisposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resume_when: Option<String>,
     pub correction_work_unit_ids: Vec<String>,
     pub resolutions: Vec<ReviewFindingResolutionResponse>,
     pub created_at: String,
@@ -365,6 +375,9 @@ pub struct ReviewFindingResponse {
 pub struct ListReviewFindingsResponse {
     pub items: Vec<ReviewFindingResponse>,
     pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub total_findings: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
@@ -562,7 +575,14 @@ mod tests {
             "workspace_prepare",
             "human_rebaseline",
         ]);
-        wire_strings::<TaskReviewDisposition>(&["correct", "recheck", "human", "defer"]);
+        wire_strings::<TaskReviewDisposition>(&[
+            "correct",
+            "recheck",
+            "human",
+            "defer",
+            "wait_for_evidence",
+            "wait_for_design",
+        ]);
         wire_strings::<ProposalTargetKind>(&["review_finding", "review_base", "review_commit"]);
     }
 

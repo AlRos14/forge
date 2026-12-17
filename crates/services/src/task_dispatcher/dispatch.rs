@@ -56,6 +56,7 @@ impl TaskDispatcher {
         ) {
             return Ok(DispatchOutcome::default());
         }
+        Box::pin(self.retire_fixed_corrections(task_id)).await?;
         let running: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM execution WHERE task_id = ? AND status = 'running'",
         )
@@ -120,6 +121,45 @@ impl TaskDispatcher {
             else {
                 continue;
             };
+            let availability =
+                crate::executor_availability::work_unit_executor_availability(&self.db, &work_unit)
+                    .await?;
+            if availability.blocks_readiness() {
+                tracing::debug!(
+                    task_id = %task.id,
+                    work_unit_id = %work_unit.id,
+                    reason = availability.reason().as_deref().unwrap_or("executor availability wait"),
+                    "automatic WorkUnit admission is waiting on its exact executor deadline"
+                );
+                continue;
+            }
+            if availability.same_agent_retry_due() {
+                let Some(origin_execution_id) = availability.origin_execution_id() else {
+                    continue;
+                };
+                match self
+                    .task_service
+                    .retry_executor_unavailable_same_agent(origin_execution_id, &work_unit)
+                    .await
+                {
+                    Ok(Some(execution)) => {
+                        if !outcome.admitted_execution_ids.contains(&execution.id) {
+                            outcome.admitted_execution_ids.push(execution.id.clone());
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(
+                            task_id = %task.id,
+                            work_unit_id = %work_unit.id,
+                            origin_execution_id,
+                            %error,
+                            "automatic same-Agent executor availability renewal failed"
+                        );
+                    }
+                }
+                continue;
+            }
             let prompt = work_unit
                 .execution_instructions
                 .clone()
@@ -187,10 +227,36 @@ pub(crate) async fn work_unit_consumption_context(
     use db::{CollaborationRepo, ExecutionRepo, WorkspaceRepo};
     use sqlx::Row;
     let mut sections = Vec::new();
+    if let Some(feedback) = crate::review_report_repair::feedback(db, &work_unit.id).await? {
+        sections.push(feedback);
+    }
+    let interrupted_capture: Option<String> = sqlx::query_scalar(
+        "SELECT source.id FROM execution source WHERE source.work_unit_id=?
+         AND source.work_unit_version=? AND source.status='failed'
+         AND source.actor_kind=? AND source.actor_id=?
+         AND instr(source.error,'repository result capture failed before terminalization: invalid operation: Task retry budget is exhausted')=1
+         AND source.id=(SELECT latest.id FROM execution latest WHERE latest.work_unit_id=? ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)",
+    ).bind(&work_unit.id).bind(work_unit.version)
+        .bind(work_unit.assigned_actor.as_ref().map(|actor|actor.kind().to_string()))
+        .bind(work_unit.assigned_actor.as_ref().map(|actor|actor.id()))
+        .bind(&work_unit.id).fetch_optional(db.pool()).await?;
+    if let Some(source_id) = interrupted_capture {
+        sections.push(format!("RETAINED RESULT RECOVERY: your prior Execution {source_id} completed its provider work, but Forge could not capture its repository result because another failure exhausted the Task retry budget. Inspect and preserve the existing files, commits and delivery evidence in this exact WorkUnit workspace before making changes. Continue the existing scope and Human instructions. Verify the retained result and report it through the ordinary delivery contract; do not repeat external actions or treat the previous attempt as accepted."));
+    }
     if let Some(frozen) =
         crate::work_unit_service::range_review::frozen_range(db, &work_unit.id).await?
     {
         sections.push(super::range_review_prompt::range_review_context(db, &frozen).await?);
+        if let Some(context) = crate::review_context::reviewer_instructions(
+            db,
+            &work_unit.id,
+            &work_unit.task_id,
+            &frozen.repo_id,
+        )
+        .await?
+        {
+            sections.push(context);
+        }
     } else if let Some(subject) = crate::task_rework::get_review_subject(db, &work_unit.id).await? {
         sections.push("You are performing formal independent review. Inspect the exact result against its scope and acceptance criteria. Do not edit files, implement fixes, approve your own reasoning as evidence, or contact external providers. Report only concrete findings with reproduction/evidence; distinguish unavailable checks from passes. End your assistant output with exactly one final line in this contract: FORGE_RESULT: {\"schema_version\":1,\"kind\":\"review\",\"verdict\":\"pass|fail|needs_human\",\"summary\":\"nonempty factual summary\",\"criteria\":[\"criterion checked\"],\"findings\":[\"concrete defect with location and evidence\"],\"questions\":[],\"evidence_considered\":[]}. Choose one verdict. Use fail for confirmed defects, pass only when the required criteria are met, and needs_human for an unresolved decision or missing essential evidence. findings and questions must be JSON arrays; findings must be concrete strings, not instructions to silently change scope.".to_owned());
         let repository_subjects =

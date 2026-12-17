@@ -3285,3 +3285,160 @@ async fn authorized_successor_waits_for_accepted_git_handoff_and_provider_start_
         Some(format!("handoff:workspace_base_missing_commit:{repo_id}:{integrated_sha}").as_str())
     );
 }
+
+#[tokio::test]
+async fn generic_execute_rejects_current_project_batch_authorization_before_plan_lookup() {
+    let fixture = fixture().await;
+    let task_id = seed_task(
+        &fixture.db,
+        &fixture.project_id,
+        "Batch-bound generic execute fence",
+    )
+    .await;
+    let agent_id = new_uuid_v4();
+    seed_agent_coordinator(&fixture, &task_id, &agent_id).await;
+    let graph = fixture
+        .service
+        .graph(&fixture.project_id)
+        .await
+        .expect("Project plan graph loads");
+    let batch = fixture
+        .service
+        .authorize_batch(
+            &fixture.project_id,
+            &fixture.owner_id,
+            graph.version,
+            vec![task_id.clone()],
+            1,
+            "generic-execute-batch-fence",
+        )
+        .await
+        .expect("Project owner mints the exact batch coordination authorization");
+    let coordination = TaskCoordinationRepo::get_task_coordination(&*fixture.db, &task_id)
+        .await
+        .expect("batch coordination loads")
+        .expect("batch coordination exists");
+    let task = TaskRepo::get_by_id(&*fixture.db, &task_id, false)
+        .await
+        .expect("Task loads")
+        .expect("Task exists");
+    let coordination_service = crate::task_coordination::TaskCoordinationService::new(
+        Arc::clone(&fixture.db),
+        Arc::clone(&fixture.event_bus),
+    );
+    let execute =
+        |expected_task_version: i64, expected_coordination_version: i64, idempotency_key: &str| {
+            let service = coordination_service.clone();
+            let task_id = task_id.clone();
+            let owner_id = fixture.owner_id.clone();
+            let idempotency_key = idempotency_key.to_owned();
+            async move {
+                service
+                    .execute_plan(
+                        &task_id,
+                        "nonexistent-batch-bound-plan",
+                        &owner_id,
+                        crate::task_coordination::MaterializeInput {
+                            expected_task_version,
+                            expected_coordination_version,
+                            expected_plan_digest: "a".repeat(64),
+                            expected_plan_version: 1,
+                            expected_request_version: 1,
+                            idempotency_key,
+                        },
+                    )
+                    .await
+            }
+        };
+    let counts = |db: Arc<SqliteDb>, task_id: String| async move {
+        let work_units: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM work_unit WHERE task_id = ?")
+                .bind(&task_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let materializations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM task_coordination_materialization WHERE task_id = ?",
+        )
+        .bind(&task_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        let decisions: i64 = sqlx::query_scalar("SELECT count(*) FROM decision WHERE task_id = ?")
+            .bind(&task_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let dispatch: String =
+            sqlx::query_scalar("SELECT state FROM task_dispatch WHERE task_id = ?")
+                .bind(&task_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        (work_units, materializations, decisions, dispatch)
+    };
+    let before = counts(Arc::clone(&fixture.db), task_id.clone()).await;
+    let running_error = execute(
+        task.version,
+        coordination.authorization_version,
+        "generic-execute-running-batch",
+    )
+    .await
+    .expect_err("a batch-minted auth is not a generic execute grant");
+    match running_error {
+        ServiceError::Coordination { code, .. } => {
+            assert_eq!(code, "coordination.batch_execution_not_permitted")
+        }
+        other => panic!("unexpected batch execute rejection: {other:?}"),
+    }
+    assert_eq!(
+        counts(Arc::clone(&fixture.db), task_id.clone()).await,
+        before,
+        "the running-batch rejection must precede approval/materialization/dispatch effects"
+    );
+
+    let revoked = fixture
+        .service
+        .update_batch(
+            &fixture.project_id,
+            &fixture.owner_id,
+            &batch.id,
+            batch.version,
+            "revoke",
+            "generic-execute-batch-revoke",
+        )
+        .await
+        .expect("Project owner revokes the batch");
+    assert_eq!(revoked.state, "revoked");
+    let task_after_revoke = TaskRepo::get_by_id(&*fixture.db, &task_id, false)
+        .await
+        .expect("Task reloads")
+        .expect("Task remains");
+    let coordination_after_revoke =
+        TaskCoordinationRepo::get_task_coordination(&*fixture.db, &task_id)
+            .await
+            .expect("batch coordination remains")
+            .expect("batch coordination exists");
+    assert_eq!(
+        coordination_after_revoke.authorization_version, coordination.authorization_version,
+        "revoking the batch does not convert its current auth into a generic grant"
+    );
+    let revoked_error = execute(
+        task_after_revoke.version,
+        coordination_after_revoke.authorization_version,
+        "generic-execute-revoked-batch",
+    )
+    .await
+    .expect_err("a revoked batch still cannot execute through the generic route");
+    match revoked_error {
+        ServiceError::Coordination { code, .. } => {
+            assert_eq!(code, "coordination.batch_execution_not_permitted")
+        }
+        other => panic!("unexpected revoked-batch execute rejection: {other:?}"),
+    }
+    assert_eq!(
+        counts(Arc::clone(&fixture.db), task_id).await,
+        before,
+        "the revoked-batch rejection must also leave no authority or dispatch effects"
+    );
+}

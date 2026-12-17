@@ -9,6 +9,7 @@ import './index.css'
 import { createAppRouter } from './router'
 import './lib/i18n'
 import { applyThemeFromStorage } from './stores/layout'
+import { retryQuery } from './api/query-retry'
 
 const devToolsEnabled = import.meta.env.DEV && import.meta.env.VITE_DISABLE_REACT_DEVTOOLS !== '1'
 
@@ -24,7 +25,7 @@ const queryClient = new QueryClient({
     queries: {
       staleTime: 5_000,
       gcTime: 5 * 60_000,
-      retry: 1,
+      retry: retryQuery,
       refetchOnWindowFocus: false,
     },
   },

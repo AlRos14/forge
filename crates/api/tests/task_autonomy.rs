@@ -30,7 +30,7 @@ async fn limits_are_versioned_replay_safe_and_preserve_consumption() {
             initial.max_rework_rounds,
             initial.max_route_requests
         ),
-        (32, 64, 16, 16)
+        (768, 128, 128, 32)
     );
     sqlx::query(
         "UPDATE task_coordination SET turn_count=3,quality_request_count=2 WHERE task_id=?",
@@ -40,7 +40,7 @@ async fn limits_are_versioned_replay_safe_and_preserve_consumption() {
     .await
     .unwrap();
     let mut limits = serde_json::to_value(&initial).unwrap();
-    limits["max_rework_rounds"] = json!(24);
+    limits["max_rework_rounds"] = json!(initial.max_rework_rounds + 16);
     let request = json!({"expected_version":initial.version,"limits":limits,"reason":"Authorize more rounds","idempotency_key":"extra-rounds-1"});
     let first: TaskAutonomyLimits = json_request(
         &harness.app,

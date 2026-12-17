@@ -53,6 +53,14 @@ pub async fn commit_exists(repo_path: &Path, revision: &str) -> Result<bool> {
     })
 }
 
+/// A bounded set of positive ancestry witnesses. A missing commit in this
+/// sample is inconclusive, including for shallow or non-linear histories.
+pub async fn recent_reachable_commits(repo_path: &Path, head: &str) -> Result<Vec<String>> {
+    ensure_revision(head)?;
+    let output = run_git(repo_path, &["rev-list", "--max-count=2048", head, "--"]).await?;
+    Ok(output.lines().map(str::to_owned).collect())
+}
+
 /// The tree object of an exact commit.
 pub async fn resolve_tree(repo_path: &Path, commit: &str) -> Result<String> {
     ensure_revision(commit)?;

@@ -318,6 +318,16 @@ impl From<DbError> for McpToolError {
                 "Project plan apply is incomplete; retry the same request",
             )
             .with_data(json!({"code":"project_plan_apply_incomplete"})),
+            DbError::ReviewCorrectionPrerequisitePending => Self::new(
+                -32009,
+                "a same-repository range correction prerequisite or exact integrated base is still pending",
+            )
+            .with_data(json!({"code":"review_correction_prerequisite_pending"})),
+            DbError::ReviewCorrectionOwnerActive => Self::new(
+                -32009,
+                "a pending range correction already owns this finding",
+            )
+            .with_data(json!({"code":"review_correction_owner_active"})),
             DbError::TaskWorkspaceAuthorityBusy => Self::new(
                 -32009,
                 "a Task-scoped coordination turn or workspace authority is still active",

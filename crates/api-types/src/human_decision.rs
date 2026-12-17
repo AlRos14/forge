@@ -56,6 +56,33 @@ pub struct HumanDecisionEvidenceLink {
 #[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
 #[ts(export)]
 pub struct HumanDecisionResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_work_unit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub development_capture_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub range_question: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub continuation_failed: Option<bool>,
     pub id: String,
     pub task_id: String,
     pub source_kind: HumanDecisionSourceKind,
@@ -95,6 +122,15 @@ pub struct HumanDecisionListResponse {
 #[serde(deny_unknown_fields)]
 #[ts(export)]
 pub struct AnswerHumanDecisionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_preparation_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub capture_finding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub development_capture_scope: Option<String>,
     #[ts(type = "number")]
     pub expected_version: i64,
     pub option_id: String,
@@ -126,4 +162,12 @@ pub struct HumanDecisionResumeResponse {
 pub struct AnswerHumanDecisionResponse {
     pub decision: HumanDecisionResponse,
     pub resume: HumanDecisionResumeResponse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS, PartialEq, Eq)]
+#[ts(export)]
+pub struct CapturePreflightResponse {
+    pub status: String,
+    pub preparation_digest: Option<String>,
+    pub scope: Option<String>,
 }

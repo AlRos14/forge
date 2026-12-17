@@ -8,4 +8,4 @@ export type ReviewFindingResponse = { id: string, task_id: string, repo_id: stri
 /**
  * Evaluated against the current candidate commit.
  */
-open: boolean, locations: Array<ReviewFindingLocationResponse>, disposition: TaskReviewDisposition | null, correction_work_unit_ids: Array<string>, resolutions: Array<ReviewFindingResolutionResponse>, created_at: string, };
+open: boolean, locations: Array<ReviewFindingLocationResponse>, disposition: TaskReviewDisposition | null, resume_when?: string, correction_work_unit_ids: Array<string>, resolutions: Array<ReviewFindingResolutionResponse>, created_at: string, };

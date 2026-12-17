@@ -13,9 +13,11 @@ pub mod daemon_service;
 pub mod daemon_transport;
 pub mod default_agents;
 pub mod demo;
+mod development_capture;
 pub mod diff;
 pub mod domain_event_service;
 pub mod embedded_daemon;
+pub(crate) mod executor_availability;
 pub mod external_api;
 pub mod external_sync;
 pub mod gate_engine;
@@ -48,7 +50,9 @@ pub mod provider_authorization;
 pub mod recovery;
 pub mod release_history;
 mod replan_classifier;
+pub mod review_context;
 pub mod review_range;
+pub mod review_report_repair;
 pub mod role_capabilities;
 pub mod shared_media_cleanup;
 pub mod shutdown;
@@ -67,6 +71,7 @@ pub mod types;
 pub mod validation_catalog;
 pub mod validation_check_runner;
 pub(crate) mod validation_post_integration;
+pub(crate) mod validation_prerequisites;
 pub mod validation_service;
 pub mod work_unit_service;
 pub mod workspace_cleanup;
@@ -334,6 +339,15 @@ impl From<db::DbError> for ServiceError {
                 }
             }
             db::DbError::DependencyGate => Self::DependencyGate,
+            db::DbError::ReviewCorrectionPrerequisitePending => Self::Coordination {
+                code: "review_correction_prerequisite_pending",
+                message: "a same-repository correction prerequisite or exact integrated base is still pending"
+                    .to_owned(),
+            },
+            db::DbError::ReviewCorrectionOwnerActive => Self::Coordination {
+                code: "review_correction_owner_active",
+                message: "a pending range correction already owns this finding".to_owned(),
+            },
             db::DbError::TaskWorkspaceAuthorityBusy => Self::Coordination {
                 code: "coordination.turn_running",
                 message: "a Task-scoped coordination turn or workspace authority is still active; retry after it finishes"

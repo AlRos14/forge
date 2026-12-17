@@ -156,6 +156,7 @@ fn checkpoint_reason(reason: db::ReviewCheckpointReason) -> &'static str {
         db::ReviewCheckpointReason::Baseline => "baseline",
         db::ReviewCheckpointReason::Delta => "delta",
         db::ReviewCheckpointReason::AfterWorkUnit => "after_work_unit",
+        db::ReviewCheckpointReason::EvidenceSearch => "evidence_search",
         db::ReviewCheckpointReason::SizeThreshold => "size_threshold",
         db::ReviewCheckpointReason::Requested => "requested",
         db::ReviewCheckpointReason::Final => "final",
@@ -267,6 +268,8 @@ pub(crate) async fn get_review_coverage(
         })
         .map(|repo| repo.repo_id)
         .collect::<Vec<_>>();
+    let mut waiting =
+        services::review_range::barrier::waiting_by_repository(&state.db, &params.task_id).await?;
     let mut responses = Vec::with_capacity(repositories.len());
     let mut policy_revision = None;
     for repo_id in repositories {
@@ -316,6 +319,8 @@ pub(crate) async fn get_review_coverage(
             })
             .collect();
         responses.push(api_types::RepoReviewCoverageResponse {
+            checkpoints_used: Some(service.checkpoint_usage(&params.task_id, &repo_id).await?),
+            waiting_work_unit_ids: Some(waiting.remove(&repo_id).unwrap_or_default()),
             repo_id: coverage.repo_id,
             status: coverage_status(coverage.status),
             reason_code: coverage.reason_code,
@@ -692,18 +697,16 @@ pub(crate) async fn list_review_findings(
                     })
                 })
                 .collect::<Vec<_>>();
-        let disposition = ReviewLedgerRepo::list_review_finding_triage(&*state.db, &finding.id)
+        let latest = ReviewLedgerRepo::list_review_finding_triage(&*state.db, &finding.id)
             .await?
             .into_iter()
             .max_by(|left, right| {
                 (&left.created_at, &left.request_id).cmp(&(&right.created_at, &right.request_id))
-            })
-            .map(|triage| match triage.disposition {
-                db::ReviewFindingDisposition::Correct => "correct",
-                db::ReviewFindingDisposition::Recheck => "recheck",
-                db::ReviewFindingDisposition::Human => "human",
-                db::ReviewFindingDisposition::Defer => "defer",
             });
+        let disposition = latest.as_ref().map(|triage| triage.disposition.to_string());
+        let resume_when = latest
+            .filter(|triage| triage.disposition.is_wait() && is_open)
+            .map(|triage| triage.instructions);
         let mut correction_work_unit_ids =
             db::ReviewLedgerRepo::list_review_correction_links(&*state.db, &finding.id)
                 .await?
@@ -727,6 +730,7 @@ pub(crate) async fn list_review_findings(
             "open": is_open,
             "locations": locations,
             "disposition": disposition,
+            "resume_when": resume_when,
             "correction_work_unit_ids": correction_work_unit_ids,
             "resolutions": resolutions,
             "created_at": finding.created_at,

@@ -598,6 +598,12 @@ async fn project_batch_coordinator_materializes_work_and_binds_worker_review_and
         .await
         .expect("authorized TaskCoordination loads")
         .expect("batch TaskCoordination exists");
+    // The Task is repository-scoped, so it receives the current R1 review
+    // policy by default. The fake plan must pin that exact policy revision.
+    let review_policy = db::ReviewPolicyRepo::get_current_task_review_policy(&*database, &task.id)
+        .await
+        .expect("batch Task review policy loads")
+        .expect("repository Task receives its current review policy");
     let plan = json!({
         "schema_version": 1,
         "request_id": request.id,
@@ -607,6 +613,8 @@ async fn project_batch_coordinator_materializes_work_and_binds_worker_review_and
         "team_digest": coordination.team_digest,
         "envelope_digest": coordination.envelope_digest,
         "objective_digest": request.objective_digest,
+        "review_policy_digest": review_policy.digest,
+        "review_checkpoints": [],
         "work_units": [
             {
                 "key": "implementation",

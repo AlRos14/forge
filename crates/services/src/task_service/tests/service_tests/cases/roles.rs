@@ -716,32 +716,35 @@ async fn work_unit_leases_bind_exact_execution_workspace_actor_and_revoke_indepe
     assert_eq!(lease_c.execution_id, execution_c);
 
     assert!(service
-        .verify_active_workspace_lease(
+        .verify_active_workspace_lease_inner(
             &task,
             &workspace_a,
             "implementer",
             Some(&agent_a),
             &execution_a,
+            false,
         )
         .await
         .is_ok());
     assert!(service
-        .verify_active_workspace_lease(
+        .verify_active_workspace_lease_inner(
             &task,
             &workspace_a,
             "implementer",
             Some(&agent_b),
             &execution_a,
+            false,
         )
         .await
         .is_err());
     assert!(service
-        .verify_active_workspace_lease(
+        .verify_active_workspace_lease_inner(
             &task,
             &workspace_b,
             "implementer",
             Some(&agent_b),
             &execution_a,
+            false,
         )
         .await
         .is_err());

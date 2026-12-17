@@ -147,6 +147,10 @@ fn project_domain_event(event: &DomainEvent) -> Option<PublicEventEnvelope> {
                 "version",
             ],
         ),
+        "task.coordination_integration_recovery_changed" => project_fields(
+            &source,
+            &["task_id", "recovery_id", "work_unit_id", "state"],
+        ),
         "task.repository_merge_batch_changed" => project_fields(
             &source,
             &[
@@ -230,6 +234,8 @@ fn project_domain_event(event: &DomainEvent) -> Option<PublicEventEnvelope> {
                 "correct",
                 "recheck",
                 "human",
+                "wait_for_evidence",
+                "wait_for_design",
                 "defer",
             ],
         ),
@@ -665,6 +671,9 @@ fn public_domain_event_type(event_type: &str) -> Option<PublicEventType> {
         | "project.plan_dependencies_changed"
         | "project.plan_batch_authorized"
         | "project.plan_batch_updated" => PublicEventType::ProjectPlanChanged,
+        "task.coordination_integration_recovery_changed" => {
+            PublicEventType::TaskCoordinationIntegrationRecoveryChanged
+        }
         "task.coordination_authorized" => PublicEventType::TaskCoordinationAuthorized,
         "task.coordination_revoked" => PublicEventType::TaskCoordinationRevoked,
         "task.coordination_requested" => PublicEventType::TaskCoordinationRequested,
@@ -1371,5 +1380,23 @@ mod tests {
         assert_eq!(member_event.scope_id.as_deref(), Some("member-b"));
         assert!(public_event_is_visible(&db, "member-b", false, &member_event).await);
         assert!(!public_event_is_visible(&db, "outsider-c", false, &member_event).await);
+    }
+    #[test]
+    fn integration_recovery_event_projects_only_bounded_progress_fields() {
+        let event = domain_event(
+            "task.coordination_integration_recovery_changed",
+            r#"{"task_id":"task-1","recovery_id":"recovery-1","work_unit_id":"work-1","state":"reviewing","instructions":"private","token":"secret","worktree_path":"private"}"#,
+        );
+        let projected = project_domain_event(&event).expect("recovery event is public");
+        assert_eq!(
+            projected.event_type,
+            PublicEventType::TaskCoordinationIntegrationRecoveryChanged
+        );
+        let payload = projected.payload.unwrap();
+        assert_eq!(payload["state"], "reviewing");
+        assert_eq!(payload.as_object().unwrap().len(), 4);
+        assert!(payload.get("token").is_none());
+        assert!(payload.get("instructions").is_none());
+        assert!(payload.get("worktree_path").is_none());
     }
 }

@@ -9,8 +9,8 @@ use db::{
     TaskDispatch, TaskDispatchOperation, TaskDispatchState, TaskDispatchWrite,
     TaskIntegrationOperationRepo, TaskLifecycle, TaskLifecycleRepo, TaskLifecycleState,
     TaskLifecycleTransitionWrite, TaskRepo, TaskRepositoryMergeBatchRepo, TaskRepositorySetRepo,
-    TransitionTaskDispatch, ValidationRunRepo, WorkUnitIntegrationOutcome, WorkUnitRepo,
-    WorkUnitStatus, WorkUnitWorkspaceRepo, WorkspaceRepo, WorkspaceScopeKind, WorkspaceStatus,
+    TransitionTaskDispatch, ValidationRunRepo, WorkUnitRepo, WorkUnitStatus, WorkUnitWorkspaceRepo,
+    WorkspaceRepo, WorkspaceScopeKind, WorkspaceStatus,
 };
 use events::EventBus;
 use serde_json::json;
@@ -167,6 +167,8 @@ impl TaskLifecycleService {
             .ok_or_else(|| ServiceError::not_found("task lifecycle", task.id.clone()))?;
         let dispatch = self.get_dispatch(&task.id).await?;
         let work_units = WorkUnitRepo::list_by_task(&*self.db, &task.id).await?;
+        let review_barrier_messages =
+            crate::review_range::barrier::pending_blocker_messages(&self.db, &task.id).await?;
         let recovery_required_work_units =
             ExecutionRepo::list_work_unit_recovery_required_candidates(&*self.db)
                 .await?
@@ -184,185 +186,18 @@ impl TaskLifecycleService {
             });
             fatal = true;
         }
+        let mut facts = self.db.task_work_unit_facts(task_id).await?;
+        let missing = crate::validation_prerequisites::inspect(&self.db, task_id).await?;
         for unit in work_units {
-            let active_execution_ids =
-                WorkUnitRepo::list_active_execution_ids(&*self.db, &unit.id).await?;
-            let dependencies = WorkUnitRepo::list_dependencies(&*self.db, &unit.id).await?;
+            let facts = facts.remove(&unit.id).unwrap_or_default();
+            let active_execution_ids = facts.running_ids;
+            let dependencies = facts.dependencies;
+            let integration_succeeded = facts.integrated;
             let unsatisfied_dependency_ids = dependencies
                 .iter()
                 .filter(|dependency| !dependency.satisfied)
                 .map(|dependency| dependency.depends_on_work_unit_id.clone())
                 .collect::<Vec<_>>();
-            let (allocation_eligible, agent_unavailable) = match unit.assigned_actor.as_ref() {
-                Some(db::ActorRef::Agent(agent_id)) => {
-                    let active: i64 = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                                SELECT 1 FROM task_role tr
-                                JOIN role_membership rm ON rm.task_role_id = tr.id
-                                WHERE tr.task_id = ? AND tr.role = ?
-                                  AND rm.actor_kind = 'agent' AND rm.actor_id = ?
-                                  AND rm.status = 'active'
-                            )",
-                    )
-                    .bind(&unit.task_id)
-                    .bind(&unit.role)
-                    .bind(agent_id)
-                    .fetch_one(self.db.pool())
-                    .await?;
-                    let agent = AgentRepo::get_by_id(&*self.db, agent_id).await?;
-                    (
-                        active != 0,
-                        agent.is_none() || agent.as_ref().is_some_and(|agent| agent.paused),
-                    )
-                }
-                Some(db::ActorRef::Human(user_id)) => {
-                    let active: i64 = sqlx::query_scalar(
-                        "SELECT EXISTS(
-                                SELECT 1 FROM task_role tr
-                                JOIN role_membership rm ON rm.task_role_id = tr.id
-                                WHERE tr.task_id = ? AND tr.role = ?
-                                  AND rm.actor_kind = 'human' AND rm.actor_id = ?
-                                  AND rm.status = 'active'
-                            )",
-                    )
-                    .bind(&unit.task_id)
-                    .bind(&unit.role)
-                    .bind(user_id)
-                    .fetch_one(self.db.pool())
-                    .await?;
-                    (active != 0, false)
-                }
-                None => (false, false),
-            };
-            let workspace_ready = if unit.requires_integration {
-                let workspaces =
-                    WorkUnitWorkspaceRepo::list_by_work_unit_id(&*self.db, &unit.id).await?;
-                match WorkspaceRepo::get_group_by_work_unit_id(&*self.db, &unit.id).await? {
-                    None => {
-                        workspaces.len() == 1
-                            && workspaces
-                                .first()
-                                .is_some_and(|workspace| workspace.status == WorkspaceStatus::Ready)
-                    }
-                    Some(group) => {
-                        let repositories =
-                            TaskRepo::list_repositories(&*self.db, &unit.task_id).await?;
-                        let selected =
-                            WorkUnitRepo::list_repository_ids(&*self.db, &unit.id).await?;
-                        let expected = repositories
-                            .iter()
-                            .filter(|repository| {
-                                repository.role == db::TaskRepositoryRole::Context
-                                    || (matches!(
-                                        repository.role,
-                                        db::TaskRepositoryRole::Primary
-                                            | db::TaskRepositoryRole::Affected
-                                    ) && (selected.is_empty()
-                                        || selected.contains(&repository.repo_id)))
-                            })
-                            .map(|repository| repository.repo_id.as_str())
-                            .collect::<HashSet<_>>();
-                        if group.task_id != unit.task_id
-                            || group.work_unit_id != unit.id
-                            || expected.is_empty()
-                            || workspaces.len() != expected.len()
-                        {
-                            false
-                        } else {
-                            let mut actual = HashSet::new();
-                            let mut exact = true;
-                            for workspace in &workspaces {
-                                let scope = WorkUnitWorkspaceRepo::get_scope_by_id(
-                                    &*self.db,
-                                    &workspace.id,
-                                )
-                                .await?;
-                                if workspace.status != WorkspaceStatus::Ready
-                                    || !expected.contains(workspace.repo_id.as_str())
-                                    || !actual.insert(workspace.repo_id.as_str())
-                                    || scope.as_ref().is_none_or(|scope| {
-                                        scope.task_id != unit.task_id
-                                            || scope.kind != WorkspaceScopeKind::WorkUnit
-                                            || scope.work_unit_id.as_deref()
-                                                != Some(unit.id.as_str())
-                                            || scope.workspace_group_id.as_deref()
-                                                != Some(group.id.as_str())
-                                    })
-                                {
-                                    exact = false;
-                                    break;
-                                }
-                            }
-                            exact && actual == expected
-                        }
-                    }
-                }
-            } else {
-                true
-            };
-            let integration_succeeded = if unit.requires_integration {
-                WorkUnitRepo::list_integrations(&*self.db, &unit.id)
-                    .await?
-                    .iter()
-                    .any(|integration| integration.outcome == WorkUnitIntegrationOutcome::Success)
-            } else {
-                true
-            };
-            let has_result_requirement: i64 = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM work_unit_result_requirement WHERE work_unit_id = ?)",
-            )
-            .bind(&unit.id)
-            .fetch_one(self.db.pool())
-            .await?;
-            let result_available = if has_result_requirement != 0 {
-                crate::task_rework::result_requirement_available(&self.db, &unit.id).await?
-            } else {
-                true
-            };
-            let latest_execution_status: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM execution WHERE work_unit_id = ?
-                 ORDER BY created_at DESC, id DESC LIMIT 1",
-            )
-            .bind(&unit.id)
-            .fetch_optional(self.db.pool())
-            .await?;
-            let awaiting_acceptance = unit.status == WorkUnitStatus::Open
-                && active_execution_ids.is_empty()
-                && latest_execution_status.as_deref() == Some("completed");
-            let has_review_subject: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM work_unit_review_subject WHERE review_work_unit_id = ?)",
-            )
-            .bind(&unit.id)
-            .fetch_one(self.db.pool())
-            .await?;
-            let formal_review = crate::role_capabilities::task_role_name_has_capability(
-                &self.db,
-                &unit.task_id,
-                &unit.role,
-                api_types::TaskRoleCapability::FormalReview,
-            )
-            .await?;
-            // A range reviewer is ready while its checkpoint is active and
-            // its read-only WorkspaceGroup is prepared.
-            let frozen_range =
-                crate::work_unit_service::range_review::frozen_range(&self.db, &unit.id).await?;
-            let review_subject_ready = if let Some(frozen) = frozen_range.as_ref() {
-                formal_review
-                    && crate::work_unit_service::range_review::range_review_ready(&self.db, frozen)
-                        .await?
-                    && (!matches!(unit.assigned_actor, Some(db::ActorRef::Agent(_)))
-                        || WorkspaceRepo::get_group_by_work_unit_id(&*self.db, &unit.id)
-                            .await?
-                            .is_some())
-            } else if has_review_subject || formal_review {
-                if !has_review_subject || !formal_review {
-                    false
-                } else {
-                    crate::task_rework::review_subject_ready(&self.db, &unit.id).await?
-                }
-            } else {
-                true
-            };
             let awaiting_review_approval = if let (Some(gate_id), Some(line_id)) = (
                 unit.review_approval_gate_id.as_deref(),
                 unit.review_approval_line_id.as_deref(),
@@ -396,23 +231,221 @@ impl TaskLifecycleService {
             } else {
                 false
             };
-            let (state, reason, blocker) = match unit.status {
-                WorkUnitStatus::Cancelled => ("cancelled", Some("WorkUnit is cancelled"), None),
-                WorkUnitStatus::Completed => {
-                    if unit.requires_integration && !integration_succeeded {
-                        (
-                            "awaiting_integration",
-                            Some("completed result requires explicit integration"),
-                            None,
-                        )
-                    } else {
-                        ("completed", None, None)
-                    }
+            // Closed work still exposes dependencies and approval evidence.
+            // Never probe its runtime, workspace or reviewer eligibility.
+            let (state, reason, blocker, allocation_eligible) = match unit.status {
+                WorkUnitStatus::Cancelled => (
+                    "cancelled",
+                    Some("WorkUnit is cancelled".to_owned()),
+                    None,
+                    false,
+                ),
+                WorkUnitStatus::Completed
+                    if unit.requires_integration && !integration_succeeded =>
+                {
+                    (
+                        "awaiting_integration",
+                        Some("completed result requires explicit integration".to_owned()),
+                        None,
+                        false,
+                    )
                 }
-                WorkUnitStatus::Open if !active_execution_ids.is_empty() => {
+                WorkUnitStatus::Completed => ("completed", None, None, false),
+                WorkUnitStatus::Open => {
+                    let correction_barrier = crate::review_range::correction_barrier::pending(
+                        &self.db,
+                        &unit.task_id,
+                        &unit.id,
+                    )
+                    .await?;
+                    let mut executor_wait = None;
+                    let (allocation_eligible, agent_unavailable) =
+                        match unit.assigned_actor.as_ref() {
+                            Some(db::ActorRef::Agent(agent_id)) => {
+                                let active: i64 = sqlx::query_scalar(
+                                    "SELECT EXISTS(
+                                SELECT 1 FROM task_role tr
+                                JOIN role_membership rm ON rm.task_role_id = tr.id
+                                WHERE tr.task_id = ? AND tr.role = ?
+                                  AND rm.actor_kind = 'agent' AND rm.actor_id = ?
+                                  AND rm.status = 'active'
+                            )",
+                                )
+                                .bind(&unit.task_id)
+                                .bind(&unit.role)
+                                .bind(agent_id)
+                                .fetch_one(self.db.pool())
+                                .await?;
+                                let agent = AgentRepo::get_by_id(&*self.db, agent_id).await?;
+                                if let Some(agent) = agent.as_ref() {
+                                    let availability =
+                            crate::executor_availability::work_unit_executor_availability_for_agent(
+                                &self.db,
+                                &unit,
+                                agent,
+                                chrono::Utc::now(),
+                            )
+                            .await?;
+                                    if availability.blocks_readiness() {
+                                        executor_wait = availability.reason();
+                                    }
+                                }
+                                (
+                                    active != 0,
+                                    agent.is_none()
+                                        || agent.as_ref().is_some_and(|agent| agent.paused),
+                                )
+                            }
+                            Some(db::ActorRef::Human(user_id)) => {
+                                let active: i64 = sqlx::query_scalar(
+                                    "SELECT EXISTS(
+                                SELECT 1 FROM task_role tr
+                                JOIN role_membership rm ON rm.task_role_id = tr.id
+                                WHERE tr.task_id = ? AND tr.role = ?
+                                  AND rm.actor_kind = 'human' AND rm.actor_id = ?
+                                  AND rm.status = 'active'
+                            )",
+                                )
+                                .bind(&unit.task_id)
+                                .bind(&unit.role)
+                                .bind(user_id)
+                                .fetch_one(self.db.pool())
+                                .await?;
+                                (active != 0, false)
+                            }
+                            None => (false, false),
+                        };
+                    let workspace_ready = if unit.requires_integration {
+                        let workspaces =
+                            WorkUnitWorkspaceRepo::list_by_work_unit_id(&*self.db, &unit.id)
+                                .await?;
+                        match WorkspaceRepo::get_group_by_work_unit_id(&*self.db, &unit.id).await? {
+                            None => {
+                                workspaces.len() == 1
+                                    && workspaces.first().is_some_and(|workspace| {
+                                        workspace.status == WorkspaceStatus::Ready
+                                    })
+                            }
+                            Some(group) => {
+                                let repositories =
+                                    TaskRepo::list_repositories(&*self.db, &unit.task_id).await?;
+                                let selected =
+                                    WorkUnitRepo::list_repository_ids(&*self.db, &unit.id).await?;
+                                let expected = repositories
+                                    .iter()
+                                    .filter(|repository| {
+                                        repository.role == db::TaskRepositoryRole::Context
+                                            || (matches!(
+                                                repository.role,
+                                                db::TaskRepositoryRole::Primary
+                                                    | db::TaskRepositoryRole::Affected
+                                            ) && (selected.is_empty()
+                                                || selected.contains(&repository.repo_id)))
+                                    })
+                                    .map(|repository| repository.repo_id.as_str())
+                                    .collect::<HashSet<_>>();
+                                if group.task_id != unit.task_id
+                                    || group.work_unit_id != unit.id
+                                    || expected.is_empty()
+                                    || workspaces.len() != expected.len()
+                                {
+                                    false
+                                } else {
+                                    let mut actual = HashSet::new();
+                                    let mut exact = true;
+                                    for workspace in &workspaces {
+                                        let scope = WorkUnitWorkspaceRepo::get_scope_by_id(
+                                            &*self.db,
+                                            &workspace.id,
+                                        )
+                                        .await?;
+                                        if workspace.status != WorkspaceStatus::Ready
+                                            || !expected.contains(workspace.repo_id.as_str())
+                                            || !actual.insert(workspace.repo_id.as_str())
+                                            || scope.as_ref().is_none_or(|scope| {
+                                                scope.task_id != unit.task_id
+                                                    || scope.kind != WorkspaceScopeKind::WorkUnit
+                                                    || scope.work_unit_id.as_deref()
+                                                        != Some(unit.id.as_str())
+                                                    || scope.workspace_group_id.as_deref()
+                                                        != Some(group.id.as_str())
+                                            })
+                                        {
+                                            exact = false;
+                                            break;
+                                        }
+                                    }
+                                    exact && actual == expected
+                                }
+                            }
+                        }
+                    } else {
+                        true
+                    };
+                    let has_result_requirement: i64 = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM work_unit_result_requirement WHERE work_unit_id = ?)",
+            )
+            .bind(&unit.id)
+            .fetch_one(self.db.pool())
+            .await?;
+                    let result_available = if has_result_requirement != 0 {
+                        crate::task_rework::result_requirement_available(&self.db, &unit.id).await?
+                    } else {
+                        true
+                    };
+                    let latest_execution_status: Option<String> = sqlx::query_scalar(
+                        "SELECT status FROM execution WHERE work_unit_id = ?
+                 ORDER BY created_at DESC, id DESC LIMIT 1",
+                    )
+                    .bind(&unit.id)
+                    .fetch_optional(self.db.pool())
+                    .await?;
+                    let awaiting_acceptance = unit.status == WorkUnitStatus::Open
+                        && active_execution_ids.is_empty()
+                        && latest_execution_status.as_deref() == Some("completed");
+                    let has_review_subject: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM work_unit_review_subject WHERE review_work_unit_id = ?)",
+            )
+            .bind(&unit.id)
+            .fetch_one(self.db.pool())
+            .await?;
+                    let formal_review = crate::role_capabilities::task_role_name_has_capability(
+                        &self.db,
+                        &unit.task_id,
+                        &unit.role,
+                        api_types::TaskRoleCapability::FormalReview,
+                    )
+                    .await?;
+                    // A range reviewer is ready while its checkpoint is active and
+                    // its read-only WorkspaceGroup is prepared.
+                    let frozen_range =
+                        crate::work_unit_service::range_review::frozen_range(&self.db, &unit.id)
+                            .await?;
+                    let review_subject_ready = if let Some(frozen) = frozen_range.as_ref() {
+                        formal_review
+                            && crate::work_unit_service::range_review::range_review_ready(
+                                &self.db, frozen,
+                            )
+                            .await?
+                            && (!matches!(unit.assigned_actor, Some(db::ActorRef::Agent(_)))
+                                || WorkspaceRepo::get_group_by_work_unit_id(&*self.db, &unit.id)
+                                    .await?
+                                    .is_some())
+                    } else if has_review_subject || formal_review {
+                        if !has_review_subject || !formal_review {
+                            false
+                        } else {
+                            crate::task_rework::review_subject_ready(&self.db, &unit.id).await?
+                        }
+                    } else {
+                        true
+                    };
+                    let review_barrier_message = review_barrier_messages.get(&unit.id).cloned();
+                    let (state, reason, blocker) = match () {
+                () if !active_execution_ids.is_empty() => {
                     ("running", Some("an Execution is active"), None)
                 }
-                WorkUnitStatus::Open if !review_subject_ready => (
+                () if !review_subject_ready => (
                     "waiting_dependency",
                     Some(if frozen_range.is_some() {
                         "the range review checkpoint or its read-only checkout is not ready"
@@ -421,22 +454,22 @@ impl TaskLifecycleService {
                     }),
                     None,
                 ),
-                WorkUnitStatus::Open if awaiting_acceptance => (
+                () if awaiting_acceptance => (
                     "awaiting_acceptance",
                     Some("a completed Execution result awaits WorkUnit acceptance"),
                     None,
                 ),
-                WorkUnitStatus::Open if awaiting_review_approval => (
+                () if awaiting_review_approval => (
                     "awaiting_review_approval",
                     Some("the latest exact review line does not have a current satisfied Gate evaluation"),
                     None,
                 ),
-                WorkUnitStatus::Open if recovery_required_work_units.contains(&unit.id) => (
+                () if recovery_required_work_units.contains(&unit.id) => (
                     "awaiting_recovery",
                     Some("an exact interrupted attempt must be resumed or resolved before fresh work"),
                     None,
                 ),
-                WorkUnitStatus::Open if unit.assigned_actor.is_none() => (
+                () if unit.assigned_actor.is_none() => (
                     "unassigned",
                     Some("WorkUnit has no exact assigned Actor"),
                     Some((
@@ -444,7 +477,7 @@ impl TaskLifecycleService {
                         "WorkUnit has no exact assigned Actor; allocation is required",
                     )),
                 ),
-                WorkUnitStatus::Open
+                ()
                     if matches!(unit.assigned_actor, Some(db::ActorRef::Human(_))) =>
                 {
                     (
@@ -453,12 +486,12 @@ impl TaskLifecycleService {
                         None,
                     )
                 }
-                WorkUnitStatus::Open if agent_unavailable => (
+                () if agent_unavailable => (
                     "blocked",
                     Some("assigned Agent is missing or paused"),
                     Some(("agent_unavailable", "assigned Agent is missing or paused")),
                 ),
-                WorkUnitStatus::Open if !allocation_eligible => (
+                () if !allocation_eligible => (
                     "blocked",
                     Some("assigned Actor has no active TaskRole membership"),
                     Some((
@@ -466,12 +499,33 @@ impl TaskLifecycleService {
                         "assigned Actor has no active TaskRole membership",
                     )),
                 ),
-                WorkUnitStatus::Open if !unsatisfied_dependency_ids.is_empty() => (
+                () if !unsatisfied_dependency_ids.is_empty() => (
                     "waiting_dependency",
                     Some("one or more prerequisites are unsatisfied"),
                     None,
                 ),
-                WorkUnitStatus::Open if !result_available => (
+                () if review_barrier_message.is_some() => (
+                    "awaiting_review_checkpoint",
+                    review_barrier_message.as_deref(),
+                    None,
+                ),
+                () if correction_barrier.is_some() => {
+                    let reason = if correction_barrier
+                        .as_ref()
+                        .is_some_and(|barrier| barrier.reason == "stale_integrated_base")
+                    {
+                        "the correction Workspace base is behind the exact current integrated head"
+                    } else {
+                        "an earlier same-repository correction is still pending integration"
+                    };
+                    ("waiting_dependency", Some(reason), None)
+                }
+                () if executor_wait.is_some() => (
+                    "waiting_dependency",
+                    executor_wait.as_deref(),
+                    None,
+                ),
+                () if !result_available => (
                     "blocked",
                     Some("exact consumed result is not available"),
                     Some((
@@ -479,7 +533,7 @@ impl TaskLifecycleService {
                         "WorkUnit requires an exact completed source result",
                     )),
                 ),
-                WorkUnitStatus::Open if !workspace_ready => (
+                () if !workspace_ready => (
                     "blocked",
                     Some("repository Workspace is not prepared"),
                     Some((
@@ -487,7 +541,15 @@ impl TaskLifecycleService {
                         "repository WorkUnit Workspace must be prepared before launch",
                     )),
                 ),
-                WorkUnitStatus::Open => ("ready", None, None),
+                () => ("ready", None, None),
+            };
+                    (
+                        state,
+                        reason.map(str::to_owned),
+                        blocker,
+                        allocation_eligible,
+                    )
+                }
             };
             if let Some((code, message)) = blocker {
                 fatal = true;
@@ -497,6 +559,22 @@ impl TaskLifecycleService {
                     work_unit_id: Some(unit.id.clone()),
                 });
             }
+            // The dispatcher reevaluates dependencies. Do not pause other repositories,
+            // interrupt an execution, or turn a temporary wait into a Task-wide failure.
+            let (state, reason) =
+                if state == "ready" && unit.requires_integration && !missing.is_empty() {
+                    let selected = WorkUnitRepo::list_repository_ids(&*self.db, &unit.id).await?;
+                    if let Some(issue) = missing
+                        .iter()
+                        .find(|m| selected.is_empty() || selected.contains(&m.repo_id))
+                    {
+                        ("waiting_dependency", Some(issue.message.clone()))
+                    } else {
+                        (state, reason)
+                    }
+                } else {
+                    (state, reason)
+                };
             units.push(api_types::WorkUnitDispatchResponse {
                 work_unit_id: unit.id.clone(),
                 title: unit.title,
@@ -521,7 +599,7 @@ impl TaskLifecycleService {
                     awaiting_review_approval,
                 },
                 state: state.to_owned(),
-                reason: reason.map(str::to_owned),
+                reason,
             });
         }
 

@@ -3,6 +3,22 @@ name: Build local Linux bundle
 on:
   workflow_dispatch:
     inputs:
+      web_only:
+        description: Build only the web UI for an existing compatible local backend
+        type: boolean
+        default: false
+      run_recovery_checks:
+        description: Run exact answered-decision and range-correction regressions
+        type: boolean
+        default: false
+      prepare_source:
+        description: Prepare formatting, TypeScript bindings and patched serde_json lockfile on GitHub
+        type: boolean
+        default: false
+      profile_follow_up_check:
+        description: Check exact fresh-session admission after an Agent profile change
+        type: boolean
+        default: false
       run_checks:
         description: Run focused Rust and web checks on GitHub
         type: boolean
@@ -13,6 +29,7 @@ permissions:
 
 jobs:
   build:
+    if: ${{ !inputs.prepare_source && !inputs.web_only && !inputs.profile_follow_up_check }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -49,10 +66,13 @@ jobs:
         env:
           FORGE_SKIP_WEB_BUILD: '1'
         run: cargo build --locked -p forge-cli -p forge-client
+
+      # The owner tests the local bundle while GitHub checks continue.
       - name: Package
         run: |
           mkdir -p bundle/web
           cp target/debug/forge target/debug/forge-ctl bundle/
+          strip --strip-debug bundle/forge bundle/forge-ctl
           cp -R web/dist bundle/web/dist
           git rev-parse HEAD > bundle/SOURCE_REVISION
           tar -czf forge-linux-x86_64.tar.gz -C bundle .
@@ -64,6 +84,161 @@ jobs:
             forge-linux-x86_64.tar.gz
             forge-linux-x86_64.tar.gz.sha256
           retention-days: 7
+      - name: Fresh session after a stalled repository worker
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p services --lib stalled_worker_recovery_
+          cargo test --locked -p services --lib explicit_multi_work_unit_recovery_
+          cargo test --locked -p services --lib follow_up_rejects_ended_harness_session
+      - name: Quiet execution and stall recovery
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p cli-adapters --lib opencode::tests::
+          cargo test --locked -p services --lib quiet_execution_flush
+          cargo test --locked -p services --lib rotated_logs_keep_execution_alive
+          cargo test --locked -p services --lib heartbeat_monitor_
+      - name: Acceptance checks and validation runner
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p services --lib validation_catalog_envelope_pins_
+          cargo test --locked -p services --lib validation_check_runner_
+          cargo test --locked -p services --lib p0_
+      - name: Resolved correction queue, autonomy and retry receipts
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p db --lib pr6_wake_admission_is_deduplicated
+          cargo test --locked -p services --lib review_range_coverage_collects_git_facts
+          cargo test --locked -p services --test review_range_correction_cycle wait_context_
+          cargo test --locked -p services --test review_range_correction_cycle retirement_
+          cargo test --locked -p services --lib exact_validation_gate_moves_to_merge_ready
+          cargo test --locked -p db --lib review_range_new_repository_task
+          cargo test --locked -p db --lib review_range_explicit_project_default
+          cargo test --locked -p api --test task_autonomy --test ui_operability --test task_rework
+      - name: Retained decisions and range question recovery
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: cargo test --locked -p services --test range_review_prompt
+      - name: Current-head reservation and review barriers
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: cargo test --locked -p services --test review_dependency_barrier
+      - name: Coordinator availability regression tests
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p services --lib coordinator_availability
+          cargo test --locked -p services --lib review_range_policy_
+          cargo test --locked -p services --lib follow_up_after_selected_profile_change
+          cargo test --locked -p services --test review_range_correction_cycle report_repair_
+      - name: Task execution statistics regression
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: cargo test --locked -p api --test execution_controls task_response_exposes_execution_aggregates_without_latest_identity
+      - name: Orchestrated integration recovery regressions
+        env:
+          FORGE_SKIP_WEB_BUILD: '1'
+        run: |
+          cargo test --locked -p services --test task_coordination integration_recovery
+          cargo test --locked -p services --test review_range_correction_cycle integration_recovery
+          cargo test --locked -p api --lib integration_recovery_event_projects_only_bounded_progress_fields
+
+
+  profile-follow-up-check:
+    if: inputs.profile_follow_up_check
+    runs-on: ubuntu-latest
+    env:
+      FORGE_SKIP_WEB_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Selected profile and strict session recovery
+        run: |
+          cargo test --locked -p services --lib stalled_worker_recovery_
+          cargo test --locked -p services --lib explicit_multi_work_unit_recovery_
+          cargo test --locked -p services --lib follow_up_after_selected_profile_change
+          cargo test --locked -p services --lib follow_up_rejects_ended_harness_session
+
+  web-only:
+    if: ${{ inputs.web_only && !inputs.prepare_source }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 10
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build web
+        working-directory: web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+      - name: Verify work navigation
+        working-directory: web
+        run: pnpm exec vitest run src/api/client.test.ts src/api/query-retry.test.ts src/api/sse.test.ts src/components/task-detail/work-unit-navigator.test.tsx src/components/task-detail/task-work-management.test.tsx src/components/task-detail/task-coordination-status.test.ts src/components/task-detail/task-journey.test.ts src/components/task-detail/task-journey-panel.test.tsx src/pages/TaskDetailPage.test.tsx --maxWorkers=1
+      - name: Package exact frontend
+        run: |
+          mkdir -p web-bundle/web
+          cp -R web/dist web-bundle/web/dist
+          git rev-parse HEAD > web-bundle/SOURCE_REVISION
+          tar -czf forge-web.tar.gz -C web-bundle .
+          sha256sum forge-web.tar.gz > forge-web.tar.gz.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: forge-web
+          path: |
+            forge-web.tar.gz
+            forge-web.tar.gz.sha256
+          retention-days: 7
+
+  recovery-checks:
+    if: inputs.run_recovery_checks
+    runs-on: ubuntu-latest
+    env:
+      FORGE_SKIP_WEB_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Execution history index
+        run: cargo test --locked -p db --lib execution_task_history_pagination_uses_order_index
+      - name: Answered decision supersession
+        run: cargo test --locked -p db --lib review_range_answered_current_question_retires_stale_equivalent_without_copying_answer
+      - name: Historical review questions and source authority
+        run: |
+          cargo test --locked -p db --lib current_range_triage_excludes_historical_heads_after_reauthorization
+          cargo test --locked -p db --lib obsolete_range_question_retains_unresolved_question_and_never_copies_answer
+      - name: Terminal password prompt readiness
+        run: cargo test --locked -p forge-client --test login_password
+      - name: Exact Human correction policy and saved-output recovery
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p services --test range_review_prompt human_correct_
+      - name: Failure retry budgets and lifecycle fences
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p services --lib task_failure_retry::tests
+      - name: Exact correction and integration cycle
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p services --test review_range_correction_cycle
+      - name: Orchestrated integration recovery
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p services --test task_coordination integration_recovery
+      - name: Integration recovery event projection
+        if: ${{ success() }}
+        run: cargo test --locked -p api --lib integration_recovery_event_projects_only_bounded_progress_fields
+
+
 
   rust-checks:
     if: inputs.run_checks
@@ -304,3 +479,35 @@ jobs:
         run: cargo test --locked -p api --test happy_path review_range_
       - if: ${{ !cancelled() }}
         run: cargo test --locked -p mcp-server --lib review_range_
+
+
+  prepare-source:
+    if: inputs.prepare_source
+    runs-on: ubuntu-latest
+    env:
+      FORGE_SKIP_WEB_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Prepare exact source patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD > SOURCE_REVISION
+          cargo update -p serde_json
+          cargo fmt --all
+          cargo test --locked -p api-types -- --ignored export_typescript
+          git add -N web/src/types/generated/bindings/TaskFailureRetryBudget.ts web/src/types/generated/bindings/ReviewReportRepairResponse.ts web/src/types/generated/bindings/TaskFailureRetryStatus.ts
+          git diff --binary -- Cargo.lock crates/ web/src/types/generated/bindings/TaskCoordinationBlockerResponse.ts web/src/types/generated/bindings/HumanDecisionResponse.ts web/src/types/generated/bindings/WorkUnitResponse.ts web/src/types/generated/bindings/RepoReviewCoverageResponse.ts web/src/types/generated/bindings/TaskFailureRetryBudget.ts web/src/types/generated/bindings/ReviewReportRepairResponse.ts web/src/types/generated/bindings/TaskFailureRetryStatus.ts web/src/types/generated/bindings/PublicEventType.ts web/src/types/generated/bindings/TaskAutonomyUsage.ts web/src/types/generated/bindings/SavedTriageRecovery.ts web/src/types/generated/bindings/CoordinatorAvailabilityRetryResponse.ts web/src/types/generated/bindings/RetryCoordinatorAvailabilityRequest.ts web/src/types/generated/bindings/RetrySavedTriageRequest.ts web/src/types/generated/bindings/ReviewContextEntry.ts web/src/types/generated/bindings/ReviewContextResponse.ts web/src/types/generated/bindings/UpdateReviewContextRequest.ts web/src/types/generated/bindings/PrActionPreview.ts web/src/types/generated/bindings/RetryExhaustionResponse.ts web/src/types/generated/bindings/ApplyRetryOverrideRequest.ts web/src/types/generated/bindings/MutationEnvelope.ts web/src/types/generated/bindings/MediaAsset.ts web/src/types/generated/bindings/ProjectMediaListResponse.ts web/src/types/generated/bindings/ProjectMediaUploadRequest.ts > source-preparation.patch
+          sha256sum source-preparation.patch > source-preparation.patch.sha256
+      - uses: actions/upload-artifact@v6
+        with:
+          name: forge-source-preparation
+          path: |
+            SOURCE_REVISION
+            source-preparation.patch
+            source-preparation.patch.sha256
+          retention-days: 7

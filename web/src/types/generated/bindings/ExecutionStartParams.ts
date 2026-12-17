@@ -13,5 +13,6 @@ export type ExecutionStartParams = {
   executor_config: unknown
   prompt: unknown
   invocation: HarnessInvocation
+  availability_probe: boolean
   max_turns: number | null
 }

@@ -36,6 +36,9 @@ use crate::{
 };
 
 use crate::coordinator_outputs::{self, CoordinatorOutputKind};
+#[cfg(test)]
+use crate::executor_availability::executor_availability_hint_from_snapshot;
+use crate::executor_availability::{executor_availability_hint, ExecutorAvailabilityHint};
 use db::HandoffIntent;
 use serde::{Deserialize, Serialize};
 
@@ -44,7 +47,29 @@ const EVENT_LEASE_SECONDS: i64 = 60;
 const WAKE_LEASE_SECONDS: i64 = 60;
 const FALLBACK_POLL: StdDuration = StdDuration::from_secs(5);
 const REVIEW_RECOVERY_INTERVAL: StdDuration = StdDuration::from_secs(30);
+
+// SQLite must first select the small live wake set, rather than scan historical
+// Execution events on every recovery tick. CROSS JOIN fixes that join order;
+// the exact attempt, Task, terminal status and event predicates remain required.
+const TERMINAL_WAKE_RECOVERY_SQL: &str = "SELECT event.id FROM orchestrator_wake wake
+             CROSS JOIN orchestrator_wake_execution attempt ON attempt.wake_id=wake.id
+               AND attempt.attempt_number=wake.current_attempt
+             CROSS JOIN execution execution ON execution.id=attempt.execution_id
+               AND execution.task_id=wake.task_id
+             CROSS JOIN domain_event event ON event.entity_id=execution.id
+               AND event.entity_type='execution' AND event.scope_type='task'
+               AND event.scope_id=wake.task_id
+               AND ((execution.status='failed' AND event.event_type='execution.failed')
+                 OR (execution.status='completed' AND event.event_type='execution.completed')
+                 OR (execution.status='cancelled' AND event.event_type='execution.cancelled'))
+             WHERE wake.state IN ('leased','start_requested','running','uncertain')
+               AND attempt.state IN ('reserved','start_requested','running','uncertain')
+             ORDER BY event.sequence LIMIT ?";
 const RETRY_DELAY: Duration = Duration::seconds(15);
+// A typed executor-unavailable failure without a usable provider retry_at
+// still parks instead of spinning. The bound is a scheduling delay, not a
+// retry budget; no counter is reset or refunded.
+const AVAILABILITY_RETRY_DELAY: Duration = Duration::minutes(15);
 const MAX_AUTOMATIC_ATTEMPTS: i64 = 3;
 const MAX_CONTEXT_ROWS: i64 = 30;
 const MAX_CONTEXT_BYTES: usize = 512 * 1024;
@@ -54,6 +79,36 @@ const POLICY_VERSION: i64 = 2;
 const POLICY_TEXT: &str = "v2: exact-task-role; active-members-only; mode-aware targeting; read-only installed Codex or Claude CLI; context<=524288B; response<=65536B; actions<=16; direct_work_units<=4; planned_work_units<=64; title<=512B; scope<=4096B; role<=128B; message<=8192B; proposal rationale<=8192B; exact-report review triage correct/recheck/human; protected actions only as proposals; no verdict waiver";
 const MAX_POLICY_ACTIONS: usize = 16;
 const MAX_POLICY_WORK_UNITS: usize = 4;
+
+// Only this exact transactional guard is a known terminal correction rejection.
+// Other constraint, locking and I/O errors retain their existing retry semantics.
+fn normalize_correction_batch_rejection(error: ServiceError) -> ServiceError {
+    match error {
+        ServiceError::Db(db::DbError::Check(ref message))
+            if message == "Review correction batch must bind its exact source, report, triage, scope, links and budget slot" =>
+        {
+            ServiceError::Coordination {
+                code: "review.correction_batch_rejected",
+                message: message.clone(),
+            }
+        }
+        // These are deterministic authority fences, not transient SQLite
+        // failures. Replaying a completed response cannot make an obsolete
+        // range current. Close its request/wake without applying corrections
+        // so the durable scanner can continue with the latest report.
+        ServiceError::Db(db::DbError::Check(ref message))
+            if matches!(message.as_str(),
+                "coordinated recovery may correct only exact current correct findings"
+                | "Coordinated range recovery requires the exact current authorized source and budget") =>
+        {
+            ServiceError::Coordination {
+                code: "review.correction_source_rejected",
+                message: message.clone(),
+            }
+        }
+        other => other,
+    }
+}
 
 fn current_policy_digest() -> String {
     hex::encode(sha2::Sha256::digest(POLICY_TEXT.as_bytes()))
@@ -117,6 +172,9 @@ enum OrchestratorAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         review_subject: Option<api_types::CreateWorkUnitReviewSubjectRequest>,
     },
+    RepairReviewReport {
+        source_execution_id: String,
+    },
     Proposal {
         target: ProposalTarget,
         action: String,
@@ -132,6 +190,15 @@ enum OrchestratorAction {
     ProposeReplan(coordinator_outputs::ProposeReplanOutput),
 }
 
+pub(crate) fn report_repair_action_digest(source_execution_id: &str) -> Result<String> {
+    let action = OrchestratorAction::RepairReviewReport {
+        source_execution_id: source_execution_id.to_owned(),
+    };
+    let bytes = serde_json::to_vec(&action)
+        .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
+    Ok(hex::encode(sha2::Sha256::digest(bytes)))
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 enum OrchestratorActionKind {
@@ -140,6 +207,7 @@ enum OrchestratorActionKind {
     CreateWorkUnit,
     Proposal,
     ReviewFindings,
+    RepairReviewReport,
     RequestValidation,
     AskHuman,
     ProposeReplan,
@@ -391,6 +459,11 @@ impl OrchestratorRuntime {
     }
 
     async fn run_once_inner(&self, limit: i64) -> Result<OrchestratorRun> {
+        // A terminal Execution is durable even if an earlier event or a
+        // process interruption prevented its wake from being reconciled.
+        // Reuse the exact original terminal event; replay is idempotent and
+        // does not acknowledge or move the ordinary event cursor.
+        Box::pin(self.recover_terminal_wakes(limit)).await?;
         // Range review recovery is a bounded durable scan. Event-triggered
         // runs can be frequent, so throttle the fallback scan independently;
         // matching events still reconcile promptly below.
@@ -517,6 +590,11 @@ impl OrchestratorRuntime {
         )
         .with_workspace_root(self.task_service.workspace_root().to_path_buf());
         Box::pin(review_findings.process_pending_review_findings_requests(100)).await?;
+        Box::pin(crate::review_report_repair::recover(
+            &self.db,
+            &self.event_bus,
+        ))
+        .await?;
         {
             // Terminal catalog checks and answered human decisions are durable
             // sources; the request is the receipt, so retries charge no turn.
@@ -536,7 +614,9 @@ impl OrchestratorRuntime {
                 Arc::clone(&self.db),
                 Arc::clone(&self.event_bus),
             )
+            .with_workspace_root(self.task_service.workspace_root().to_path_buf())
             .with_work_unit_service(Arc::new(self.task_service.orchestrator_work_unit_service()));
+            Box::pin(coordination.process_integration_recoveries(100)).await?;
             Box::pin(coordination.process_pending_external_feedback_requests(100)).await?;
             Box::pin(coordination.process_pending_external_feedback_effects(100)).await?;
             Box::pin(coordination.process_external_feedback_decision_effects(100)).await?;
@@ -561,6 +641,19 @@ impl OrchestratorRuntime {
             }
         }
         Ok(run)
+    }
+
+    async fn recover_terminal_wakes(&self, limit: i64) -> Result<()> {
+        let event_ids: Vec<String> = sqlx::query_scalar(TERMINAL_WAKE_RECOVERY_SQL)
+            .bind(limit.clamp(1, 100))
+            .fetch_all(self.db.pool())
+            .await?;
+        for id in event_ids {
+            if let Some(event) = DomainEventRepo::get_event(&*self.db, &id).await? {
+                Box::pin(self.reconcile_orchestrator_terminal(&event)).await?;
+            }
+        }
+        Ok(())
     }
 
     /// A request event may be acknowledged while a Task or Project batch is
@@ -738,8 +831,81 @@ impl OrchestratorRuntime {
         Ok(recovered)
     }
 
+    /// A formal review completion belongs to its exact typed triage circuit,
+    /// including when that circuit failed. Do not admit a parallel generic turn.
+    async fn work_unit_has_typed_review_source(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM execution reviewer
+                JOIN artifact_execution_producer producer
+                  ON producer.execution_id=reviewer.id AND producer.task_id=reviewer.task_id
+                JOIN artifact report ON report.id=producer.artifact_id
+                  AND report.task_id=reviewer.task_id
+                WHERE reviewer.task_id=? AND reviewer.work_unit_id=?
+                  AND report.kind='review_report'
+                  AND json_extract(report.content,'$.verdict')='request_changes'
+                  AND (EXISTS(SELECT 1 FROM task_coordination_request request
+                              WHERE request.task_id=report.task_id
+                                AND request.kind='review_findings'
+                                AND request.review_report_artifact_id=report.id)
+                    OR EXISTS(SELECT 1 FROM task_review_coordination_source_current source
+                              WHERE source.task_id=report.task_id AND source.report_id=report.id))
+            )",
+        )
+        .bind(task_id)
+        .bind(work_unit_id)
+        .fetch_one(self.db.pool())
+        .await?)
+    }
+
+    async fn ensure_generic_work_creation_has_no_review_owner(
+        &self,
+        wake: &OrchestratorWake,
+    ) -> Result<()> {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM task_review_coordination_source_current WHERE task_id=?)",
+        )
+        .bind(&wake.task_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        let source = DomainEventRepo::get_event(&*self.db, &wake.event_id).await?;
+        let owned_completion = match source {
+            Some(event)
+                if event.event_type == "work_unit.completed"
+                    && event.entity_type == "work_unit" =>
+            {
+                self.work_unit_has_typed_review_source(&wake.task_id, &event.entity_id)
+                    .await?
+            }
+            _ => false,
+        };
+        if pending || owned_completion {
+            return Err(crate::task_coordination::output_not_permitted(
+                "the exact ReviewFindings circuit owns this report; generic WorkUnit creation cannot replace its triage or linked corrections",
+            ));
+        }
+        Ok(())
+    }
+
     async fn classify_event(&self, event: &DomainEvent) -> Result<Option<WakeSignal>> {
         if event.scope_type != "task" || !wake_depth_allowed(event.causation_depth) {
+            return Ok(None);
+        }
+        // A proven queue retirement already applied its full effect. Replaying
+        // it as a new decision would consume one turn per obsolete correction.
+        if event.actor_type == "system"
+            && event.entity_type == "work_unit"
+            && matches!(
+                event.event_type.as_str(),
+                "work_unit.cancelled" | "work_unit.dependency_removed"
+            )
+            && parse_payload(event).get("reason").and_then(Value::as_str)
+                == Some(crate::task_dispatcher::RETIREMENT)
+        {
             return Ok(None);
         }
         if crate::task_failure_retry::TaskFailureRetryService::source_event_has_retry_receipt(
@@ -773,6 +939,12 @@ impl OrchestratorRuntime {
             return Ok(None);
         };
         if task.id != event.scope_id {
+            return Ok(None);
+        }
+        if event.event_type == "work_unit.completed"
+            && event.entity_type == "work_unit"
+            && Box::pin(self.work_unit_has_typed_review_source(task_id, &event.entity_id)).await?
+        {
             return Ok(None);
         }
         if event.event_type == "task.review_triaged" {
@@ -843,6 +1015,25 @@ impl OrchestratorRuntime {
         }
         let coordination = TaskCoordinationRepo::get_task_coordination(&*self.db, task_id).await?;
         if let Some(c) = coordination.as_ref() {
+            // The dispatcher integrates this correction and the range scheduler
+            // requests independent review. Only the typed report needs triage.
+            if c.mode == db::TaskCoordinationMode::PrepareAndExecute
+                && matches!(
+                    event.event_type.as_str(),
+                    "execution.completed"
+                        | "work_unit.completed"
+                        | "work_unit.integration_succeeded"
+                )
+                && sqlx::query_scalar::<_, bool>(include_str!(
+                    "orchestrator_runtime/correction_notification.sql"
+                ))
+                .bind(&event.id)
+                .bind(task_id)
+                .fetch_one(self.db.pool())
+                .await?
+            {
+                return Ok(None);
+            }
             let guided_defaults = serde_json::from_str::<Value>(&c.envelope_json)
                 .ok()
                 .and_then(|value| {
@@ -894,6 +1085,18 @@ impl OrchestratorRuntime {
                         | "execution.cancelled"
                 ) && !terminal_event_matches_execution(&event.event_type, &execution.status)
                 {
+                    return Ok(None);
+                }
+                if event.event_type == "execution.failed"
+                    && executor_availability_hint(&execution)
+                        != ExecutorAvailabilityHint::NotApplicable
+                {
+                    // Availability belongs to the exact worker retry/fallback
+                    // circuit. It is not a cognitive failure to coordinate.
+                    // Reclassifying at dispatch also retires historical queued
+                    // wakes before reserving an attempt or charging a turn.
+                    // Only the persisted typed route is authoritative here;
+                    // error strings and harness names cannot suppress failures.
                     return Ok(None);
                 }
                 if !execution_lifecycle_is_orchestrator_wake(
@@ -964,6 +1167,9 @@ impl OrchestratorRuntime {
                     &self.db, event,
                 )
                 .await?
+                    && crate::review_report_repair::context(&self.db, task_id, &event.id)
+                        .await?
+                        .is_none()
                 {
                     return Ok(None);
                 }
@@ -1019,6 +1225,15 @@ impl OrchestratorRuntime {
             | "work_unit.integration_succeeded"
             | "work_unit.integration_conflicted"
             | "work_unit.integration_failed" => {
+                if event.event_type == "work_unit.integration_conflicted"
+                    && coordination.as_ref().is_some_and(|c| {
+                        c.mode == db::TaskCoordinationMode::PrepareAndExecute
+                            && c.revoked_at.is_none()
+                            && !c.team_stale
+                    })
+                {
+                    return Ok(None);
+                }
                 let (unit_id, unit_task) = if event.entity_type == "work_unit" {
                     let Some(unit) = WorkUnitRepo::get_by_id(&*self.db, &event.entity_id).await?
                     else {
@@ -2044,7 +2259,10 @@ impl OrchestratorRuntime {
                     ServiceError::InvalidOperation { .. }
                     | ServiceError::AuthorizationDenied { .. }
                     | ServiceError::NotFound { .. }
-                    | ServiceError::Conflict(_) => self.fail_wake(&wake, &reason).await?,
+                    | ServiceError::Conflict(_) => {
+                        self.fail_context(&wake, coordination_request.as_ref(), &reason)
+                            .await?
+                    }
                     transient => {
                         self.defer_wake(
                             &wake,
@@ -2060,8 +2278,9 @@ impl OrchestratorRuntime {
             ServiceError::invalid_operation(format!("serialize orchestrator context: {error}"))
         })?;
         if context_bytes.len() > MAX_CONTEXT_BYTES {
-            self.fail_wake(
+            self.fail_context(
                 &wake,
+                coordination_request.as_ref(),
                 "orchestrator context exceeds the 512 KiB policy limit",
             )
             .await?;
@@ -2442,41 +2661,43 @@ impl OrchestratorRuntime {
                         }
                         return Ok(DispatchOutcome::Retried);
                     }
-                    if evidence == ProviderStartReceiptEvidence::NoAttempt
-                        && TaskLifecycleRepo::get_task_dispatch(&*self.db, &request.task_id)
-                            .await?
-                            .is_some_and(|dispatch| dispatch.state == db::TaskDispatchState::Paused)
-                    {
-                        self.fail_start_execution_if_running(&execution, reason)
-                            .await?;
-                        let failed_attempt =
-                            OrchestratorWakeRepo::transition_orchestrator_wake_execution(
-                                &*self.db,
-                                db::TransitionOrchestratorWakeExecution {
-                                    wake_id: wake.id.clone(),
-                                    attempt_number: reserved.attempt_number,
-                                    execution_id: reserved.execution_id.clone(),
-                                    lease_owner: Some(self.lease_owner.clone()),
-                                    expected_state: Some("start_requested".to_owned()),
-                                    state: "failed".to_owned(),
-                                    last_error: Some(Some(reason.to_owned())),
-                                    updated_at: now_rfc3339(),
-                                },
-                            )
-                            .await?;
-                        if !failed_attempt {
-                            self.make_uncertain(
-                                &wake,
-                                &reserved,
-                                "paused task coordinator attempt changed before its no-Start result was recorded",
-                            )
-                            .await?;
-                            return Ok(DispatchOutcome::Retried);
-                        }
-                        self.defer_wake_after_no_attempt(&wake, "Task paused before Harness Start")
-                            .await?;
+                }
+                // A pause can win after admission even for ordinary event
+                // wakes. Preserve only a proven NoAttempt for the next resume.
+                if evidence == ProviderStartReceiptEvidence::NoAttempt
+                    && TaskLifecycleRepo::get_task_dispatch(&*self.db, &wake.task_id)
+                        .await?
+                        .is_some_and(|dispatch| dispatch.state == db::TaskDispatchState::Paused)
+                {
+                    self.fail_start_execution_if_running(&execution, reason)
+                        .await?;
+                    let failed_attempt =
+                        OrchestratorWakeRepo::transition_orchestrator_wake_execution(
+                            &*self.db,
+                            db::TransitionOrchestratorWakeExecution {
+                                wake_id: wake.id.clone(),
+                                attempt_number: reserved.attempt_number,
+                                execution_id: reserved.execution_id.clone(),
+                                lease_owner: Some(self.lease_owner.clone()),
+                                expected_state: Some("start_requested".to_owned()),
+                                state: "failed".to_owned(),
+                                last_error: Some(Some(reason.to_owned())),
+                                updated_at: now_rfc3339(),
+                            },
+                        )
+                        .await?;
+                    if !failed_attempt {
+                        self.make_uncertain(
+                            &wake,
+                            &reserved,
+                            "paused task coordinator attempt changed before its no-Start result was recorded",
+                        )
+                        .await?;
                         return Ok(DispatchOutcome::Retried);
                     }
+                    self.defer_wake_after_no_attempt(&wake, "Task paused before Harness Start")
+                        .await?;
+                    return Ok(DispatchOutcome::Retried);
                 }
                 self.fail_start_execution_if_running(&execution, reason)
                     .await?;
@@ -2591,6 +2812,7 @@ impl OrchestratorRuntime {
                 "role": unit.role,
                 "assigned_actor": unit.assigned_actor,
                 "requires_integration": unit.requires_integration,
+                "version": unit.version,
                 "dependencies_satisfied": dependencies_satisfied,
                 "active_execution_ids": active_execution_ids,
                 "scope_ready": scope_ready,
@@ -2691,7 +2913,14 @@ impl OrchestratorRuntime {
         } else {
             None
         };
+        let recovery_rows=sqlx::query("SELECT id,source_work_unit_id,recovery_work_unit_id,request_id,state FROM work_unit_integration_recovery WHERE task_id=? AND state NOT IN ('resolved','superseded') ORDER BY created_at,id LIMIT 16")
+            .bind(&task.id).fetch_all(self.db.pool()).await?;
+        let integration_recoveries=recovery_rows.into_iter().map(|row|Ok::<_,ServiceError>(json!({"id":row.try_get::<String,_>("id")?,"source_work_unit_id":row.try_get::<String,_>("source_work_unit_id")?,"recovery_work_unit_id":row.try_get::<Option<String>,_>("recovery_work_unit_id")?,"request_id":row.try_get::<Option<String>,_>("request_id")?,"state":row.try_get::<String,_>("state")?}))).collect::<Result<Vec<_>>>()?;
+        let report_repair =
+            crate::review_report_repair::context(&self.db, &task.id, &event.id).await?;
         Ok(json!({
+            "review_report_repair": report_repair,
+            "integration_recoveries":integration_recoveries,
             // Agent-facing context names repository identity, never the
             // Project source local_path. A worker must operate only in its
             // exact WorkUnit Workspace paths.
@@ -3062,6 +3291,12 @@ impl OrchestratorRuntime {
             return Ok(true);
         };
         let now = now_rfc3339();
+        let availability_wake_at =
+            if event.event_type == "execution.failed" && wake.causation_depth < 16 {
+                executor_availability_wake_at(&execution, &now)
+            } else {
+                None
+            };
         if event.event_type == "execution.completed" {
             let mut allowed_outputs: Option<Vec<CoordinatorOutputKind>> = None;
             if let Some(request) = coordination_request
@@ -3146,6 +3381,7 @@ impl OrchestratorRuntime {
                 self.apply_completed_actions(&execution, &wake).await
             };
             if let Err(error) = completed {
+                let error = normalize_correction_batch_rejection(error);
                 match error {
                     ServiceError::Coordination {
                         code: "coordination.paused",
@@ -3174,11 +3410,13 @@ impl OrchestratorRuntime {
                             )
                             .mark_request_failed(
                                 request,
-                                "coordination.plan_invalid",
+                                match &error {
+                                    ServiceError::Coordination { code, .. } => code,
+                                    _ => "coordination.plan_invalid",
+                                },
                                 &error.to_string(),
                             )
-                            .await
-                            .ok();
+                            .await?;
                         }
                         OrchestratorWakeRepo::transition_orchestrator_wake_execution(
                             &*self.db,
@@ -3237,6 +3475,42 @@ impl OrchestratorRuntime {
                     available_at: None,
                     current_attempt: None,
                     last_error: None,
+                    updated_at: now,
+                },
+            )
+            .await?;
+        } else if let Some(available_at) = availability_wake_at {
+            // Typed executor unavailability is not a cognitive failure. Park
+            // this exact leased/running wake until the provider's persisted
+            // deadline instead of consuming the ordinary failure retry path
+            // or failing at MAX_AUTOMATIC_ATTEMPTS. attempt_count is retained:
+            // every due renewal is a normal admission charged against the
+            // existing historical count. No Execution starts while parked.
+            let reason = "orchestrator Execution is waiting for executor availability";
+            OrchestratorWakeRepo::transition_orchestrator_wake_execution(
+                &*self.db,
+                db::TransitionOrchestratorWakeExecution {
+                    wake_id: wake.id.clone(),
+                    attempt_number: attempt.attempt_number,
+                    execution_id: execution.id.clone(),
+                    lease_owner: None,
+                    expected_state: Some(attempt.state.clone()),
+                    state: "failed".to_owned(),
+                    last_error: Some(Some(reason.to_owned())),
+                    updated_at: now.clone(),
+                },
+            )
+            .await?;
+            OrchestratorWakeRepo::transition_orchestrator_wake(
+                &*self.db,
+                db::TransitionOrchestratorWake {
+                    id: wake.id,
+                    expected_state: Some(expected_running_state),
+                    lease_owner: None,
+                    state: OrchestratorWakeState::Pending,
+                    available_at: Some(available_at),
+                    current_attempt: Some(None),
+                    last_error: Some(Some(reason.to_owned())),
                     updated_at: now,
                 },
             )
@@ -3396,6 +3670,16 @@ impl OrchestratorRuntime {
         let collaboration =
             CollaborationService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
         let work_units = self.task_service.orchestrator_work_unit_service();
+        if crate::review_report_repair::context(&self.db, &wake.task_id, &wake.event_id)
+            .await?
+            .is_some()
+            && response
+                .actions
+                .iter()
+                .any(|action| matches!(action, OrchestratorAction::CreateWorkUnit { .. }))
+        {
+            return Err(invalid_action("An invalid-report recovery must repair its exact review; it cannot create replacement WorkUnits"));
+        }
         if response
             .actions
             .iter()
@@ -3434,6 +3718,9 @@ impl OrchestratorRuntime {
                 .await?
             {
                 continue;
+            }
+            if matches!(action, OrchestratorAction::CreateWorkUnit { .. }) {
+                Box::pin(self.ensure_generic_work_creation_has_no_review_owner(wake)).await?;
             }
             let current_policy = match self.validate_current_role_policy(wake).await {
                 Ok(policy) => policy,
@@ -3503,6 +3790,16 @@ impl OrchestratorRuntime {
                     return Err(crate::task_coordination::output_not_permitted(
                         "typed outputs require a typed coordination request turn",
                     ));
+                }
+                OrchestratorAction::RepairReviewReport {
+                    source_execution_id,
+                } => {
+                    crate::review_report_repair::authorize(
+                        &self.db,
+                        &source_execution_id,
+                        &execution.id,
+                    )
+                    .await?;
                 }
                 OrchestratorAction::Message {
                     target,
@@ -3609,6 +3906,7 @@ impl OrchestratorRuntime {
                             "WorkUnit creation requires bounded title, scope, role, parent, and Actor fields",
                         ));
                     }
+                    Box::pin(self.ensure_generic_work_creation_has_no_review_owner(wake)).await?;
                     work_units
                         .create_with_id(
                             source,
@@ -4064,6 +4362,23 @@ impl OrchestratorRuntime {
         Ok(())
     }
 
+    async fn fail_context(
+        &self,
+        wake: &OrchestratorWake,
+        request: Option<&db::TaskCoordinationRequest>,
+        reason: &str,
+    ) -> Result<()> {
+        if let Some(request) = request {
+            crate::task_coordination::TaskCoordinationService::new(
+                Arc::clone(&self.db),
+                Arc::clone(&self.event_bus),
+            )
+            .mark_request_failed(request, "coordination.context_invalid", reason)
+            .await?;
+        }
+        self.fail_wake(wake, reason).await
+    }
+
     async fn fail_wake(&self, wake: &OrchestratorWake, reason: &str) -> Result<()> {
         OrchestratorWakeRepo::transition_orchestrator_wake(
             &*self.db,
@@ -4179,6 +4494,7 @@ impl OrchestratorAction {
             Self::Handoff { .. } => OrchestratorActionKind::Handoff,
             Self::CreateWorkUnit { .. } => OrchestratorActionKind::CreateWorkUnit,
             Self::Proposal { .. } => OrchestratorActionKind::Proposal,
+            Self::RepairReviewReport { .. } => OrchestratorActionKind::RepairReviewReport,
             Self::RequestValidation(_) => OrchestratorActionKind::RequestValidation,
             Self::AskHuman(_) => OrchestratorActionKind::AskHuman,
             Self::ProposeReplan(_) => OrchestratorActionKind::ProposeReplan,
@@ -4191,6 +4507,7 @@ impl OrchestratorAction {
             Self::Handoff { .. } => "handoff",
             Self::CreateWorkUnit { .. } => "work_unit",
             Self::Proposal { .. } => "proposal",
+            Self::RepairReviewReport { .. } => "review_report_repair",
             Self::RequestValidation(_) => "request_validation",
             Self::AskHuman(_) => "ask_human",
             Self::ProposeReplan(_) => "propose_replan",
@@ -4474,6 +4791,45 @@ fn recent_page(limit: i64) -> PageRequest {
     }
 }
 
+/// Returns the exact durable `available_at` for an availability wake. Valid
+/// future deadlines are preserved; a due deadline becomes available now. A
+/// missing or malformed deadline uses one bounded 15-minute park so it cannot
+/// hot-loop. `None` means this is not a typed availability failure.
+fn executor_availability_wake_at(execution: &db::Execution, now: &str) -> Option<String> {
+    availability_wake_at(executor_availability_hint(execution), now)
+}
+
+#[cfg(test)]
+fn executor_availability_wake_at_from_snapshot(
+    status: &ExecutionStatus,
+    snapshot: Option<&str>,
+    now: &str,
+) -> Option<String> {
+    availability_wake_at(
+        executor_availability_hint_from_snapshot(status, snapshot),
+        now,
+    )
+}
+
+fn availability_wake_at(hint: ExecutorAvailabilityHint, now: &str) -> Option<String> {
+    match hint {
+        ExecutorAvailabilityHint::NotApplicable => None,
+        ExecutorAvailabilityHint::RetryAt(retry_at) => {
+            let now_time = DateTime::parse_from_rfc3339(now)
+                .ok()
+                .map(|value| value.with_timezone(&Utc));
+            if now_time.is_some_and(|now_time| retry_at > now_time) {
+                Some(retry_at.to_rfc3339())
+            } else {
+                Some(now.to_owned())
+            }
+        }
+        ExecutorAvailabilityHint::MissingRetryAt | ExecutorAvailabilityHint::InvalidRetryAt => {
+            Some(add_duration(now, AVAILABILITY_RETRY_DELAY))
+        }
+    }
+}
+
 fn add_seconds(value: &str, seconds: i64) -> String {
     DateTime::parse_from_rfc3339(value)
         .map(|time| (time + Duration::seconds(seconds)).to_rfc3339())
@@ -4496,10 +4852,14 @@ fn truncate(value: &str, max_chars: usize) -> String {
     }
 }
 
-fn render_orchestrator_prompt(wake: &OrchestratorWake, context: &Value) -> String {
+fn orchestrator_action_examples(
+    task_id: &str,
+    work_unit_id: Option<&str>,
+    context: &Value,
+) -> OrchestratorResponse {
     // Describe the existing typed output, rather than asking the harness to
     // guess required fields from action names alone.
-    let action_examples = OrchestratorResponse {
+    let mut response = OrchestratorResponse {
         actions: vec![
             OrchestratorAction::Message {
                 target: ActionTarget::Task,
@@ -4527,21 +4887,61 @@ fn render_orchestrator_prompt(wake: &OrchestratorWake, context: &Value) -> Strin
             },
             OrchestratorAction::Proposal {
                 target: ProposalTarget {
-                    kind: ProposalTargetKind::Task,
-                    id: wake.task_id.clone(),
+                    kind: if work_unit_id.is_some() {
+                        ProposalTargetKind::WorkUnit
+                    } else {
+                        ProposalTargetKind::Task
+                    },
+                    id: work_unit_id.unwrap_or(task_id).to_owned(),
                 },
-                action: "Describe the proposed operation".to_owned(),
+                action: "stop".to_owned(),
                 reason: "Explain why a decision is needed".to_owned(),
-                target_version: None,
+                target_version: Some(
+                    work_unit_id
+                        .and_then(|id| {
+                            context["work_units"]
+                                .as_array()?
+                                .iter()
+                                .find(|unit| unit["id"].as_str() == Some(id))?["version"]
+                                .as_i64()
+                        })
+                        .or_else(|| {
+                            work_unit_id
+                                .is_none()
+                                .then(|| context["task"]["version"].as_i64())
+                                .flatten()
+                        })
+                        .unwrap_or(1),
+                ),
                 target_digest: None,
             },
         ],
     };
+    if let Some(source) = context["review_report_repair"]["source_execution_id"].as_str() {
+        response.actions.retain(|action| {
+            matches!(
+                action,
+                OrchestratorAction::Message { .. } | OrchestratorAction::Proposal { .. }
+            )
+        });
+        response.actions.insert(
+            0,
+            OrchestratorAction::RepairReviewReport {
+                source_execution_id: source.to_owned(),
+            },
+        );
+    }
+    response
+}
+
+fn render_orchestrator_prompt(wake: &OrchestratorWake, context: &Value) -> String {
+    let action_examples =
+        orchestrator_action_examples(&wake.task_id, wake.work_unit_id.as_deref(), context);
     let examples =
         serde_json::to_string(&action_examples).expect("typed action examples serialize");
     format!(
         "You are the Actor holding the exact admitted orchestration-capable TaskRole for this Task. Direct work through collaboration records. This execution has a read-only isolated context and must not modify repository files.\n\
-         Return exactly one JSON object with an `actions` array. Supported action types are `message`, `handoff`, `create_work_unit`, and `proposal`. WorkUnit creation is limited to four bounded records per Execution and never starts work by itself. A WorkUnit-scoped wake may only reference that exact WorkUnit and may create a child under it. A Handoff expresses work intent and never changes RoleMembership. A Proposal never executes its action. Do not claim that stop, cancel, reassign, discard, invalidate, merge, or override occurred. If no action is needed, return `{{\"actions\":[]}}`.\n\
+         Return exactly one JSON object with an `actions` array. Supported action types are `message`, `handoff`, `create_work_unit`, and `proposal`. WorkUnit creation is limited to four bounded records per Execution and never starts work by itself. A WorkUnit-scoped wake may only reference that exact WorkUnit and may create a child under it. A Handoff expresses work intent and never changes RoleMembership. A Proposal never executes its action. Its `action` must be exactly one of `stop`, `cancel`, `reassign`, `discard`, `invalidate`, `merge`, or `override`; put explanations in `reason`, and bind the current target version or digest. Do not put prose or integration requests in `action`. Authorized local WorkUnit integration and commit-range review scheduling are deterministic Forge operations; do not invent a proposal action to perform them. Terminal integration conflicts under a running prepare_and_execute authorization have a durable recovery plan owned by Forge and the selected coordinator. Follow integration_recoveries and their exact request/WorkUnit progress; do not create unlinked duplicate conflict work, ask the Human to merge manually, or repeat the original finding decisions. Report genuine operational blockers as messages; scope or authority decisions retain their typed Human decision path. Do not claim that stop, cancel, reassign, discard, invalidate, merge, or override occurred. If no action is needed, return `{{\"actions\":[]}}`.\n\
          Action shape examples (not a request to execute these actions): {examples}. Replace placeholder values with exact identities from context; do not invent fields or emit every example. For Actor targets use {{\"kind\":\"actor\",\"actor_kind\":\"human|agent\",\"actor_id\":\"exact-id\"}}.\n\
          Wake {} was caused by durable event {}. Runtime policy {} version {} digest {}; TaskRole policy version {} digest {}.\n\
          Task-scoped context follows as JSON:\n{}",
@@ -4566,7 +4966,56 @@ mod tests {
     };
     use sqlx::Row;
 
+    mod correction_pair;
     mod project_batch_tests;
+
+    #[test]
+    fn correction_batch_rejection_is_terminal_without_swallowing_other_db_errors() {
+        let error = normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Check(
+            "Review correction batch must bind its exact source, report, triage, scope, links and budget slot".into(),
+        )));
+        assert!(matches!(
+            error,
+            ServiceError::Coordination {
+                code: "review.correction_batch_rejected",
+                ..
+            }
+        ));
+        for message in [
+            "coordinated recovery may correct only exact current correct findings",
+            "Coordinated range recovery requires the exact current authorized source and budget",
+        ] {
+            assert!(matches!(
+                normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Check(message.into()))),
+                ServiceError::Coordination {
+                    code: "review.correction_source_rejected",
+                    message: retained,
+                } if retained == message
+            ));
+        }
+        for message in ["database is locked", "unrelated integrity rejection"] {
+            assert!(matches!(
+                normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Check(message.into()))),
+                ServiceError::Db(db::DbError::Check(retained)) if retained == message
+            ));
+        }
+        let io = sqlx::Error::Io(std::io::Error::other("synthetic I/O failure"));
+        assert!(matches!(
+            normalize_correction_batch_rejection(ServiceError::Db(db::DbError::Sqlx(io))),
+            ServiceError::Db(db::DbError::Sqlx(sqlx::Error::Io(_)))
+        ));
+        let error = normalize_correction_batch_rejection(ServiceError::Coordination {
+            code: "coordination.paused",
+            message: "paused before write".into(),
+        });
+        assert!(matches!(
+            error,
+            ServiceError::Coordination {
+                code: "coordination.paused",
+                ..
+            }
+        ));
+    }
 
     type ProviderOverride = (
         Arc<dyn crate::daemon_transport::ExecutionProvider>,
@@ -6481,6 +6930,181 @@ mod tests {
             .expect("HarnessSession count is queryable");
         assert_eq!(executions, 0);
         assert_eq!(sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn availability_worker_failures_never_wake_coordinator_or_replay_queued_turns() {
+        use db::{CreateExecution, ExecutionRepo};
+
+        let pool = db::create_sqlite_pool("sqlite::memory:").await.unwrap();
+        db::run_migrations(&pool).await.unwrap();
+        let database = Arc::new(db::SqliteDb::new(pool));
+        let event_bus = Arc::new(EventBus::new(16));
+        let owner = test_user(&database, "Availability routing owner").await;
+        let project = test_project(&database, &owner).await;
+        let task = test_task(&database, &project, "Availability is not cognitive work").await;
+        let role = test_orchestrator_role(
+            &database,
+            &task,
+            Some(CoordinationMode::Collaborative),
+            "{}",
+        )
+        .await;
+        test_membership(&database, &role, &owner, RoleMembershipStatus::Active).await;
+        let service = Arc::new(TaskService::new(
+            Arc::clone(&database),
+            Arc::clone(&event_bus),
+        ));
+        let runtime = OrchestratorRuntime::new(Arc::clone(&database), event_bus, service);
+        let mut legacy_event = None;
+        let mut worker_count = 0;
+        // All harnesses supply the same trusted routing disposition. Neither
+        // their name nor future/due/missing/malformed deadlines justify a new
+        // cognitive turn from an availability failure.
+        for harness in [
+            "codex",
+            "claude-code",
+            "opencode",
+            "cursor",
+            "ordinary-worker",
+        ] {
+            let unavailable = harness != "ordinary-worker";
+            for retry_at in [
+                json!("2099-01-01T00:00:00Z"),
+                json!("2020-01-01T00:00:00Z"),
+                Value::Null,
+                json!("invalid-deadline"),
+            ] {
+                let now = now_rfc3339();
+                let id = new_uuid_v4();
+                ExecutionRepo::create(
+                    &*database,
+                    CreateExecution {
+                        id: id.clone(),
+                        task_id: task.clone(),
+                        agent_id: None,
+                        actor_ref: Some(ActorRef::Human(owner.clone())),
+                        role: "implementer".to_owned(),
+                        status: ExecutionStatus::Failed,
+                        stop_reason: None,
+                        stopped_by: None,
+                        resume_policy: None,
+                        stopped_at: None,
+                        parent_execution_id: None,
+                        harness_session_id: None,
+                        agent_message_id: None,
+                        last_activity_at: None,
+                        summary: None,
+                        logs_path: None,
+                        before_sha: None,
+                        after_sha: None,
+                        error: Some(if unavailable {
+                            "ordinary-looking failure message".to_owned()
+                        } else {
+                            "usage exhausted; cooldown 900s".to_owned()
+                        }),
+                        executor_config_snapshot_json: Some(
+                            json!({
+                                "executor_type": harness,
+                                "routing": {"disposition": {
+                                    "failure_class": if unavailable {
+                                        "executor_unavailable"
+                                    } else {
+                                        "task_failed"
+                                    },
+                                    "retry_at": retry_at
+                                }}
+                            })
+                            .to_string(),
+                        ),
+                        workspace_id: None,
+                        created_at: now.clone(),
+                        updated_at: now.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+                let event = DomainEventRepo::append_event(
+                    &*database,
+                    db::CreateDomainEvent {
+                        id: new_uuid_v4(),
+                        event_type: "execution.failed".to_owned(),
+                        entity_type: "execution".to_owned(),
+                        entity_id: id,
+                        actor_type: "system".to_owned(),
+                        actor_id: None,
+                        scope_type: "task".to_owned(),
+                        scope_id: task.clone(),
+                        correlation_id: new_uuid_v4(),
+                        causation_id: None,
+                        causation_depth: 0,
+                        dedupe_key: None,
+                        payload_json: "{}".to_owned(),
+                        created_at: now,
+                    },
+                )
+                .await
+                .unwrap();
+                if unavailable {
+                    assert!(runtime.classify_event(&event).await.unwrap().is_none());
+                    legacy_event.get_or_insert(event);
+                } else {
+                    assert!(runtime.classify_event(&event).await.unwrap().is_some());
+                }
+                worker_count += 1;
+            }
+        }
+        let admitted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orchestrator_wake")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        assert_eq!(admitted, 0);
+        let event = legacy_event.unwrap();
+        // Model the stale queue produced by an older runtime. Admission and
+        // event delivery can race an upgrade, so dispatch must reclassify too.
+        assert_eq!(
+            runtime
+                .admit_signal(
+                    &event,
+                    WakeSignal {
+                        work_unit_id: None,
+                        target: WakeTarget::Task
+                    },
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(matches!(
+            runtime.dispatch_one().await.unwrap(),
+            DispatchOutcome::Retried
+        ));
+        let wake_state: String =
+            sqlx::query_scalar("SELECT state FROM orchestrator_wake WHERE event_id = ?")
+                .bind(&event.id)
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(wake_state, "failed");
+        let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM orchestrator_wake_execution")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+        let executions: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM execution WHERE task_id = ?")
+                .bind(&task)
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        let charges: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM task_orchestration_turn_receipt")
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(attempts, 0);
+        assert_eq!(executions, worker_count);
+        assert_eq!(charges, 0);
+        assert!(runtime.classify_event(&event).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -9239,6 +9863,38 @@ mod tests {
     }
 
     #[test]
+    fn proposal_prompt_examples_bind_supported_action_and_exact_target_version() {
+        let context = json!({
+            "task": {"version": 7},
+            "work_units": [{"id": "unit", "version": 3}],
+        });
+        for (unit_id, expected_kind, expected_id, expected_version) in [
+            (None, ProposalTargetKind::Task, "task", 7),
+            (Some("unit"), ProposalTargetKind::WorkUnit, "unit", 3),
+        ] {
+            let examples = orchestrator_action_examples("task", unit_id, &context);
+            let serialized = serde_json::to_string(&examples).expect("examples serialize");
+            let examples: OrchestratorResponse =
+                serde_json::from_str(&serialized).expect("valid output contract");
+            let OrchestratorAction::Proposal {
+                target,
+                action,
+                reason,
+                target_version,
+                ..
+            } = examples.actions.last().expect("proposal example")
+            else {
+                panic!("proposal example missing");
+            };
+            assert!(is_protected_action(action));
+            assert!(!reason.is_empty());
+            assert_eq!(target.kind, expected_kind);
+            assert_eq!(target.id, expected_id);
+            assert_eq!(*target_version, Some(expected_version));
+        }
+    }
+
+    #[test]
     fn pr6_protected_actions_can_only_be_recorded_as_proposals() {
         assert!(is_protected_action("stop"));
         assert!(is_protected_action("merge"));
@@ -9380,4 +10036,106 @@ mod rt_policy_tests {
             db::TaskCoordinationRequestKind::ExternalFeedback
         ));
     }
+
+    #[test]
+    fn rt_executor_availability_uses_only_the_typed_persisted_route() {
+        let retry_at = "2026-11-17T12:00:00Z";
+        let snapshot = json!({
+            "routing": {
+                "disposition": {
+                    "failure_class": "executor_unavailable",
+                    "retry_at": retry_at
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Failed, Some(&snapshot)),
+            ExecutorAvailabilityHint::RetryAt(
+                DateTime::parse_from_rfc3339(retry_at)
+                    .expect("retry_at parses")
+                    .with_timezone(&Utc)
+            )
+        );
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Completed, Some(&snapshot)),
+            ExecutorAvailabilityHint::NotApplicable,
+            "only a failed Execution can park for availability"
+        );
+
+        let missing = json!({
+            "routing": {
+                "disposition": {
+                    "failure_class": "executor_unavailable",
+                    "retry_at": null
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Failed, Some(&missing)),
+            ExecutorAvailabilityHint::MissingRetryAt
+        );
+
+        let invalid = json!({
+            "routing": {
+                "disposition": {
+                    "failure_class": "executor_unavailable",
+                    "retry_at": "soon"
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Failed, Some(&invalid)),
+            ExecutorAvailabilityHint::InvalidRetryAt
+        );
+
+        let ordinary = json!({
+            "routing": {
+                "disposition": {
+                    "failure_class": "executor_failed",
+                    "retry_at": retry_at
+                }
+            }
+        })
+        .to_string();
+        assert_eq!(
+            executor_availability_hint_from_snapshot(&ExecutionStatus::Failed, Some(&ordinary)),
+            ExecutorAvailabilityHint::NotApplicable,
+            "assistant/error text never substitutes for the typed snapshot"
+        );
+
+        let now = "2026-11-17T12:00:00Z";
+        let future = executor_availability_wake_at_from_snapshot(
+            &ExecutionStatus::Failed,
+            Some(&snapshot),
+            now,
+        );
+        assert_eq!(future.as_deref(), Some(retry_at));
+        let due = executor_availability_wake_at_from_snapshot(
+            &ExecutionStatus::Failed,
+            Some(&snapshot),
+            "2026-11-17T12:01:00Z",
+        );
+        assert_eq!(
+            due.as_deref(),
+            Some("2026-11-17T12:01:00Z"),
+            "a due typed deadline becomes available now"
+        );
+        let bounded = executor_availability_wake_at_from_snapshot(
+            &ExecutionStatus::Failed,
+            Some(&missing),
+            now,
+        );
+        assert_eq!(
+            bounded.as_deref(),
+            Some("2026-11-17T12:15:00+00:00"),
+            "missing deadlines park for a bounded 15 minutes"
+        );
+    }
 }
+
+#[cfg(test)]
+#[path = "orchestrator_runtime/tests/coordinator_availability.rs"]
+mod coordinator_availability_tests;

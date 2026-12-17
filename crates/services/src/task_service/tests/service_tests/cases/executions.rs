@@ -984,32 +984,38 @@ async fn range_review_completion_never_persists_an_adapter_scalar_after_sha() {
 
     let owner_id = "test-account".to_owned();
     let now = now_rfc3339();
-    let policy = crate::review_range::ReviewPolicyService::new(
+    let review_policy_service = crate::review_range::ReviewPolicyService::new(
         Arc::clone(&db),
         workspace_root.path().to_path_buf(),
-    )
-    .set(
-        &owner_id,
-        &task.id,
-        None,
-        db::ReviewPolicyDocument {
-            schema_version: 1,
-            risk_class: db::ReviewRiskClass::R1,
-            coverage_required: true,
-            trigger_mode: db::ReviewTriggerMode::Manual,
-            reviewer_role: "reviewer".to_owned(),
-            required_reviewers: 1,
-            require_human: false,
-            size_threshold: db::ReviewSizeThreshold {
-                changed_lines: 800,
-                changed_files: 25,
+    );
+    let auto_policy = review_policy_service
+        .current(&task.id)
+        .await
+        .expect("current Task review policy loads")
+        .expect("fixture Task auto-pins its R1 review policy");
+    let policy = review_policy_service
+        .set(
+            &owner_id,
+            &task.id,
+            Some(auto_policy.revision),
+            db::ReviewPolicyDocument {
+                schema_version: 1,
+                risk_class: db::ReviewRiskClass::R1,
+                coverage_required: true,
+                trigger_mode: db::ReviewTriggerMode::Manual,
+                reviewer_role: "reviewer".to_owned(),
+                required_reviewers: 1,
+                require_human: false,
+                size_threshold: db::ReviewSizeThreshold {
+                    changed_lines: 800,
+                    changed_files: 25,
+                },
+                coordinator_may_request: false,
+                max_checkpoints_per_repo: 8,
             },
-            coordinator_may_request: false,
-            max_checkpoints_per_repo: 8,
-        },
-    )
-    .await
-    .expect("Range review policy pins its base");
+        )
+        .await
+        .expect("Range review policy pins its base");
     service
         .create_task_role_with_configuration(
             &task.id,
@@ -1078,6 +1084,7 @@ async fn range_review_completion_never_persists_an_adapter_scalar_after_sha() {
             checkpoint_id: checkpoint_id.clone(),
             expected_version: 1,
             expected_coverage_revision,
+            expected_context_revision: None,
             range: db::ReviewRange {
                 id: range_id.clone(),
                 task_id: task.id.clone(),
@@ -3903,6 +3910,7 @@ async fn embedded_dispatch_failure_terminalizes_accepted_execution_and_releases_
             executor_config: json!({}),
             prompt: json!({}),
             invocation: api_types::HarnessInvocation::Start,
+            availability_probe: false,
             max_turns: None,
         })
         .await
@@ -5579,6 +5587,16 @@ async fn blocked_recovery_fixture_for_executor(
     requires_workspace: bool,
     executor_type: &str,
 ) -> BlockedRecoveryFixture {
+    let reason = db::StopReason::ExecutorFailed;
+    blocked_worker_fixture(requires_workspace, executor_type, reason).await
+}
+
+async fn blocked_worker_fixture(
+    requires_workspace: bool,
+    executor_type: &str,
+    reason: db::StopReason,
+) -> BlockedRecoveryFixture {
+    let stalled = reason == db::StopReason::ExecutionStalled;
     let db = Arc::new(sqlite_db().await);
     let event_bus = Arc::new(EventBus::new(32));
     let workspace_root = TempDir::new().expect("recovery workspace root creates");
@@ -5588,7 +5606,24 @@ async fn blocked_recovery_fixture_for_executor(
     let (project_id, repo_id, repo_dir) = seed_project_repo(&db).await;
     let agent_id = seed_agent_with_executor_type(&db, executor_type, "{}").await;
     if !requires_workspace {
-        route_agent_to_embedded_daemon(&db, &agent_id).await;
+        let daemon_id = route_agent_to_embedded_daemon(&db, &agent_id).await;
+        if executor_type == "opencode" {
+            let now = now_rfc3339();
+            DaemonRepo::update_report(
+                &*db,
+                db::UpdateDaemonReport {
+                    id: daemon_id,
+                    detected_clis_json: r#"[{"kind":"opencode","availability":"authenticated"}]"#
+                        .to_owned(),
+                    labels_json: None,
+                    status: db::DaemonStatus::Online,
+                    last_report_at: now.clone(),
+                    updated_at: now,
+                },
+            )
+            .await
+            .expect("test daemon reports the selected OpenCode harness");
+        }
     }
     let task = seed_task_with_status(&db, &project_id, &repo_id, TaskLifecycleState::Active).await;
 
@@ -5675,6 +5710,38 @@ async fn blocked_recovery_fixture_for_executor(
         (execution, None)
     };
 
+    if stalled || reason == db::StopReason::CrashRecovery {
+        let lifecycle_service = crate::task_lifecycle::TaskLifecycleService::new(
+            Arc::clone(&db),
+            Arc::clone(&event_bus),
+        );
+        let before = lifecycle_service.launch_preflight(&task.id).await.unwrap();
+        lifecycle_service
+            .launch_task(
+                &task.id,
+                before.task_version,
+                before.lifecycle.version,
+                &ActorRef::Human("test-account".to_owned()),
+                "launch-stalled-fixture",
+            )
+            .await
+            .unwrap();
+        ExecutionRepo::claim_provider_start(
+            &*db,
+            &parent.id,
+            provider_start_receipt_for_test(&parent, "execution.provider_start_attempted"),
+        )
+        .await
+        .unwrap();
+        ExecutionRepo::record_provider_start_outcome(
+            &*db,
+            &parent.id,
+            provider_start_receipt_for_test(&parent, "execution.provider_start_accepted"),
+        )
+        .await
+        .unwrap();
+    }
+
     let work_unit_id = parent
         .work_unit_id
         .clone()
@@ -5683,14 +5750,49 @@ async fn blocked_recovery_fixture_for_executor(
         .await
         .expect("WorkUnit lookup succeeds")
         .expect("WorkUnit exists");
+    if reason == db::StopReason::CrashRecovery {
+        crate::CrashRecovery::new(Arc::clone(&db), event_bus)
+            .run()
+            .await
+            .unwrap();
+        let task = TaskRepo::get_by_id(&*db, &task.id, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let lifecycle = TaskLifecycleRepo::get_task_lifecycle(&*db, &task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lifecycle.reason_kind.as_deref(), Some("crash_recovery"));
+        assert!(task.blocked_json.is_none());
+        return BlockedRecoveryFixture {
+            db,
+            service,
+            task,
+            lifecycle,
+            parent,
+            work_unit,
+            workspace,
+            _repo_dir: repo_dir,
+            _workspace_root: workspace_root,
+        };
+    }
     let now = now_rfc3339();
     db::ExecutionRepo::update(
         &*db,
         db::UpdateExecution {
             id: parent.id.clone(),
             status: Some(ExecutionStatus::Failed),
-            stop_reason: Some(Some(db::StopReason::ExecutorFailed)),
-            stopped_by: Some(Some("system:executor".to_owned())),
+            stop_reason: Some(Some(if stalled {
+                db::StopReason::ExecutionStalled
+            } else {
+                db::StopReason::ExecutorFailed
+            })),
+            stopped_by: Some(Some(if stalled {
+                "system:heartbeat_monitor".to_owned()
+            } else {
+                "system:executor".to_owned()
+            })),
             resume_policy: Some(Some(db::ResumePolicy::Manual)),
             stopped_at: Some(Some(now.clone())),
             external_session_id: None,
@@ -6053,6 +6155,117 @@ async fn recovery_admission_rechecks_role_membership_inside_lifecycle_transactio
     .await
     .expect("membership reload succeeds");
     assert_eq!(membership_status, "active");
+}
+
+#[tokio::test]
+async fn stalled_worker_recovery_preserves_dirty_workspace_and_admits_one_fresh_child() {
+    assert_fresh_worker_recovery(db::StopReason::ExecutionStalled).await;
+}
+
+#[tokio::test]
+async fn stalled_worker_recovery_after_restart_preserves_the_single_interrupted_workspace() {
+    assert_fresh_worker_recovery(db::StopReason::CrashRecovery).await;
+}
+
+async fn assert_fresh_worker_recovery(reason: db::StopReason) {
+    let fixture = blocked_worker_fixture(true, "opencode", reason).await;
+    let parent = &fixture.parent;
+    let workspace = fixture.workspace.as_ref().unwrap();
+    let file = std::path::Path::new(&workspace.worktree_path).join("retained.txt");
+    std::fs::write(&file, "unfinished work").unwrap();
+    let request = api_types::RecoverWorkUnitExecutionRequest {
+        work_unit_id: fixture.work_unit.id.clone(),
+        expected_task_version: fixture.task.version,
+        expected_lifecycle_version: fixture.lifecycle.version,
+        expected_work_unit_version: fixture.work_unit.version,
+        idempotency_key: "recover-stalled".to_owned(),
+        context: None,
+    };
+    let recover = |request| {
+        fixture.service.recover_work_unit_execution(
+            fixture.task.id.clone(),
+            parent.id.clone(),
+            request,
+            "test-account",
+        )
+    };
+    // Creating the fixture's role and membership invalidates its initial
+    // team. Verify that even the owner cannot recover under that stale grant.
+    assert!(recover(request.clone()).await.is_err());
+    let refreshed = sqlx::query(
+        "UPDATE task_coordination SET team_stale = 0 WHERE task_id = ? AND team_stale = 1",
+    )
+    .bind(&fixture.task.id)
+    .execute(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(refreshed.rows_affected(), 1);
+    assert!(fixture
+        .db
+        .stalled_worker_recovery(&fixture.task.id, &parent.id, "test-account")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(fixture
+        .db
+        .stalled_worker_recovery(&fixture.task.id, &parent.id, "another-account")
+        .await
+        .unwrap()
+        .is_none());
+    let mut stale = request.clone();
+    stale.expected_work_unit_version += 1;
+    assert!(recover(stale).await.is_err());
+    let child = recover(request.clone())
+        .await
+        .expect("fresh child admitted");
+    assert!(!child.idempotent_replay);
+    assert_ne!(
+        child.execution.harness_session_id,
+        parent.harness_session_id
+    );
+    assert!(child.execution.harness_session_id.is_some());
+    assert_eq!(
+        child.execution.parent_execution_id.as_ref(),
+        Some(&parent.id)
+    );
+    assert_eq!(child.execution.agent_id, parent.agent_id);
+    assert_eq!(child.execution.work_unit_id, parent.work_unit_id);
+    assert_eq!(child.execution.workspace_id, parent.workspace_id);
+    assert!(child
+        .execution
+        .prompt
+        .as_deref()
+        .unwrap()
+        .contains("exact blocked parent"));
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "unfinished work");
+    assert_eq!(child.task.lifecycle_state, TaskLifecycleState::Active);
+    assert!(child.task.blocked_json.is_none());
+    assert!(child.task.error_annotation.is_none());
+    let lease: String = sqlx::query_scalar(
+        "SELECT workspace_id FROM workspace_lease WHERE execution_id=? AND status='active'",
+    )
+    .bind(&child.execution.id)
+    .fetch_one(fixture.db.pool())
+    .await
+    .unwrap();
+    assert_eq!(lease, workspace.id);
+    let replay = recover(request.clone()).await.unwrap();
+    assert!(replay.idempotent_replay);
+    assert_eq!(child.execution.id, replay.execution.id);
+    let mut competing = request;
+    competing.idempotency_key = "competing".to_owned();
+    assert!(recover(competing).await.is_err());
+}
+
+#[tokio::test]
+async fn stalled_worker_recovery_rejects_an_ordinary_failure() {
+    let fixture = blocked_recovery_fixture_for_executor(true, "opencode").await;
+    assert!(fixture
+        .db
+        .stalled_worker_recovery(&fixture.task.id, &fixture.parent.id, "test-account")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 #[tokio::test]
@@ -8877,6 +9090,158 @@ async fn ordinary_repository_launch_workspace_readiness_race_rolls_back_lifecycl
         db::WorkspaceStatus::Ready,
         "the race trigger's mutation rolls back with rejected admission"
     );
+}
+
+#[tokio::test]
+async fn follow_up_after_selected_profile_change_starts_fresh_same_work_unit() {
+    let fixture = blocked_recovery_fixture_for_executor(false, "opencode").await;
+    let parent = ExecutionRepo::record_harness_session_result(
+        &*fixture.db,
+        &fixture.parent.id,
+        "original-profile-session",
+        &now_rfc3339(),
+    )
+    .await
+    .unwrap();
+    let original_session = parent.harness_session_id.clone().unwrap();
+    let actor = parent.agent_id.as_deref().unwrap();
+    let before =
+        admission_side_effect_snapshot(&fixture.db, &fixture.task.id, &fixture.work_unit.id).await;
+    let overridden = fixture
+        .service
+        .follow_up_execution(
+            &parent.id,
+            "Use another model without selecting a profile".to_owned(),
+            None,
+            Some(ExecutionOverrides {
+                model_id: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+                reasoning_effort: None,
+                permission_policy: None,
+            }),
+            "profile-change-override-is-not-selection".to_owned(),
+        )
+        .await;
+    assert!(
+        overridden.is_err(),
+        "a model override cannot discard an explicit native session"
+    );
+    assert_admission_side_effects_unchanged(
+        &fixture.db,
+        &fixture.task.id,
+        &fixture.work_unit.id,
+        &before,
+    )
+    .await;
+    let agent = AgentRepo::get_by_id(&*fixture.db, actor)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile = db::AgentProfileRepo::get_profile(&*fixture.db, &agent.profile_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let profile_id = new_uuid_v4();
+    let now = now_rfc3339();
+    db::AgentProfileRepo::create_and_select_profile(
+        &*fixture.db,
+        db::CreateAgentProfile {
+            id: profile_id.clone(),
+            identity_id: agent.id.clone(),
+            backend_kind: profile.backend_kind,
+            executor_type: profile.executor_type,
+            provider: profile.provider,
+            model: Some("opencode-go/deepseek-v4.1-flash".to_owned()),
+            reasoning_effort: Some("max".to_owned()),
+            permission_policy: profile.permission_policy,
+            prompt_template: profile.prompt_template,
+            capabilities_json: profile.capabilities_json,
+            tool_policy_json: profile.tool_policy_json,
+            config_json: profile.config_json,
+            credential_ref: profile.credential_ref,
+            daemon_id: profile.daemon_id,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+        },
+        db::SelectAgentProfile {
+            identity_id: agent.id.clone(),
+            profile_id: profile_id.clone(),
+            expected_version: agent.version,
+            updated_at: now,
+        },
+    )
+    .await
+    .unwrap();
+    let child = fixture
+        .service
+        .follow_up_execution(
+            &parent.id,
+            "Continue the same work with the selected profile".to_owned(),
+            None,
+            None,
+            "selected-profile-fresh-follow-up".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        child.execution.parent_execution_id.as_deref(),
+        Some(parent.id.as_str())
+    );
+    assert_eq!(child.execution.actor_ref(), parent.actor_ref());
+    assert_eq!(child.execution.work_unit_id, parent.work_unit_id);
+    assert_eq!(child.execution.workspace_id, parent.workspace_id);
+    let fresh_session_id = child.execution.harness_session_id.as_deref().unwrap();
+    assert_ne!(fresh_session_id, original_session.as_str());
+    let fresh_session = db::HarnessSessionRepo::get_by_id(&*fixture.db, fresh_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fresh_session.profile_id.as_deref(),
+        Some(profile_id.as_str())
+    );
+    assert!(fresh_session.external_session_id.is_none());
+    assert!(child
+        .execution
+        .summary
+        .as_deref()
+        .unwrap()
+        .contains("exact blocked parent"));
+    assert!(child
+        .execution
+        .summary
+        .as_deref()
+        .unwrap()
+        .contains("Continue the same work"));
+    let snapshot: Value = serde_json::from_str(
+        child
+            .execution
+            .executor_config_snapshot_json
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(snapshot["profile_id"].as_str(), Some(profile_id.as_str()));
+    assert_eq!(
+        crate::task_service::execution::harness_invocation_for_execution(
+            &fixture.db,
+            &child.execution,
+            None
+        )
+        .await
+        .unwrap(),
+        api_types::HarnessInvocation::Start
+    );
+    let original = ExecutionRepo::get_by_id(&*fixture.db, &parent.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.status, ExecutionStatus::Failed);
+    assert_eq!(
+        original.harness_session_id.as_deref(),
+        Some(original_session.as_str())
+    );
+    assert_eq!(child.task.lifecycle_state, TaskLifecycleState::Active);
+    assert!(child.task.error_annotation.is_none() && child.task.blocked_json.is_none());
 }
 
 #[tokio::test]

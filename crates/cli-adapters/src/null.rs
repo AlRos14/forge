@@ -96,6 +96,7 @@ mod tests {
                 logs_path: "/dev/null".to_owned(),
                 heartbeat_interval_seconds: 30,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await

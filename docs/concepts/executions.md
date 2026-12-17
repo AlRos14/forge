@@ -165,6 +165,41 @@ when historical and current adapter capability evidence allow it, or returns
 an explicit unavailable/unsupported result. It never silently changes Actor
 identity or turns Resume into Start.
 
+## Quiet executions
+
+OpenCode can run a long tool without emitting a line until it finishes.
+For a Task Execution, the adapter checks its own process leader after each
+quiet interval (30 seconds by default). While the leader is alive and
+cancellation has not been requested, it records a system heartbeat during
+the first ten minutes of silence. Only new process output starts another
+window. Closing a pipe or inheriting one from a dead leader cannot renew it.
+Project Copilot and availability probes do not use this mechanism.
+
+The ordinary five-minute inactivity timeout still applies after the last
+observation. With the default cadence, a live CLI producing no output can
+therefore wait about 15 minutes before stall recovery. Cancellation, host
+disconnect recovery and lease expiration remain separate. A heartbeat
+does not consume an assistant turn, establish test success or authorize
+another provider Start.
+
+The embedded log consumer coalesces activity writes over 30 seconds and
+persists the last timestamp in a burst even if no more lines arrive. A
+late flush cannot change a terminal Execution. Before requesting a stop,
+the stall monitor rechecks that the Execution is still running with the
+same activity timestamp as the scan.
+
+## Restarting a stalled worker
+
+If a repository worker stalls and its session ended, failed or never received
+a native identity, the authorized Agent account owner can start a fresh session
+from Task Overview. The old attempt remains in history. The same assigned
+Agent receives the original instructions, pinned inputs and existing checkout,
+including uncommitted files. The new session is instructed to inspect retained
+work first. It receives no prior conversation or permission to replay external
+actions. The action requires running dispatch, an accepted Start, released
+leases and the current exact block. A live session, uncertain Start, changed
+profile, superseded attempt or recorded result is ineligible.
+
 ## Durable admission and provider Start
 
 WorkUnit Execution admission and the external provider Start are separate

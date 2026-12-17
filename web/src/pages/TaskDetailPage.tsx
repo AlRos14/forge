@@ -1,5 +1,14 @@
+import { useInfiniteQuery } from '@tanstack/react-query'
+import { useOperabilityText } from '@/lib/operability-copy'
+import { openTaskControl } from '@/components/task-detail/saved-triage-recovery-panel'
+import { TaskRetryExhaustionsPanel } from '@/components/task-detail/task-retry-exhaustions-panel'
+import { useReviewContext } from '@/api/review-context'
+import { TaskReviewContextPanel } from '@/components/task-detail/task-review-context-panel'
 import { useEffect, useState, type FormEvent } from 'react'
 import { Link } from '@tanstack/react-router'
+import { RepositoryCatalogProvider } from '@/components/repository-identity'
+import { ReviewPolicyEditor } from '@/components/review-policy-editor'
+import { SavedTriageRecoveryPanel } from '@/components/task-detail/saved-triage-recovery-panel'
 import { toast } from 'sonner'
 import {
   useAgentsInfiniteQuery,
@@ -13,6 +22,10 @@ import {
   useTaskCoordinationQuery,
   useTaskGatesQuery,
   useTaskLifecycleTransitionsQuery,
+  useTaskReviewCheckpointsQuery,
+  useTaskReviewCoverageQuery,
+  useTaskReviewFindingsQuery,
+  useTaskReviewPolicyQuery,
   useTaskReviewLinesQuery,
   useTaskQuery,
   useProjectQuery,
@@ -42,22 +55,35 @@ import { MarkdownEditor, MarkdownView } from '@/components/ui/markdown-editor'
 import { getApiErrorMessage } from '@/lib/api-error'
 import { useAuthStore } from '@/stores/auth'
 import { TaskTerminalPanel } from '@/components/task-detail/task-terminal-panel'
+import { AcceptanceSummary } from '@/components/task-detail/acceptance-panel'
+import { TaskHumanDecisionsPanel } from '@/components/task-detail/task-human-decisions-panel'
 import { TaskWorkManagement } from '@/components/task-detail/task-work-management'
 import { TaskRepositoryPanel } from '@/components/task-detail/task-repository-panel'
 import { TaskReworkPanel } from '@/components/task-detail/task-rework-panel'
 import { WorkUnitHumanReviewPanel } from '@/components/task-detail/work-unit-review-panel'
 import { TaskReviewCoveragePanel } from '@/components/task-detail/task-review-coverage-panel'
+import { TaskReviewFindingsPanel } from '@/components/task-detail/task-review-findings-panel'
 import { ActorIdentity } from '@/features/task-roles/ActorIdentity'
 import { CopyReferenceButton } from '@/components/ui/copy-reference-button'
 import { TaskCoordinationPanel } from '@/components/task-detail/task-coordination-panel'
+import { TaskAutonomyLimitsPanel } from '@/components/task-detail/task-autonomy-limits'
 import { TaskPhaseThreePanel } from '@/components/task-detail/task-phase-three-panel'
 import {
   readRequiredChecks,
   validationRepositoryLabel,
 } from '@/components/task-detail/task-verification'
+import { InterruptedWorkPanel } from '@/components/task-detail/interrupted-work-panel'
+import { needsRecoveryChoice } from '@/components/task-detail/interrupted-work'
 import { TaskJourneyPanel } from '@/components/task-detail/task-journey-panel'
+import {
+  derivePlanExecutionAction,
+  hasOpenAgentWorkUnit,
+  planExecutionGuideLabel,
+} from '@/components/task-detail/task-coordination-status'
 import type {
   GateEvaluationResponse,
+  ExecutionResponse,
+  PaginatedResponse,
   MergeAfterGateResponse,
   ReviewExecutionResponse,
   Task,
@@ -107,16 +133,6 @@ const tabs: TaskDetailTab[] = [
   'history',
 ]
 
-const tabLabels: Record<TaskDetailTab, string> = {
-  overview: 'Overview',
-  work: 'Advanced work',
-  executions: 'Activity',
-  artifacts: 'Results',
-  review: 'Review',
-  terminal: 'Terminal',
-  history: 'History',
-}
-
 const lifecycleLabels: Record<TaskLifecycleState, string> = {
   backlog: 'Backlog',
   ready: 'Ready',
@@ -130,7 +146,8 @@ const lifecycleLabels: Record<TaskLifecycleState, string> = {
 
 function launchBlockerMessage(code: string, message: string): string {
   const labels: Record<string, string> = {
-    no_work_units: 'No work items have been prepared for this Task yet.',
+    no_work_units:
+      'No current WorkUnit exists. Approve and execute the prepared plan, or prepare new work first.',
     work_unit_unassigned: 'A work item needs an eligible person or Agent assigned.',
     agent_unavailable: 'An assigned Agent or host is unavailable.',
     membership_inactive: 'An assigned Actor is no longer eligible for this role.',
@@ -150,12 +167,59 @@ export function TaskDetailPage({
   taskId: string
   initialTab?: TaskDetailTab
 }) {
-  const [activeTab, setActiveTab] = useState<TaskDetailTab>(initialTab)
+  const findingFromHash = () =>
+    /^#review-finding-([a-z0-9-]+)$/i.exec(window.location.hash)?.[1] ?? null
+  const [activeTab, setActiveTab] = useState<TaskDetailTab>(() =>
+    findingFromHash() ? 'review' : initialTab,
+  )
+  // Mount expensive history panels only on demand. Retain their drafts after first use.
+  const [historyTask, setHistoryTask] = useState<string | null>(null)
+  const historyRequested = historyTask === taskId
+  const [activitySearch, setActivitySearch] = useState('')
+  const [focusedWorkUnitId, setFocusedWorkUnitId] = useState<string | null>(null)
+  const [focusedTaskRoleId, setFocusedTaskRoleId] = useState<string | null>(null)
+  const [findingId, setFindingId] = useState<string | null>(findingFromHash)
+  useEffect(() => {
+    const navigate = () => {
+      const current = findingFromHash()
+      if (current) {
+        setFindingId(current)
+        setActiveTab('review')
+      } else if (findingId) {
+        setActiveTab('overview')
+        setFindingId(null)
+        requestAnimationFrame(() => document.getElementById(`open-finding-${findingId}`)?.focus())
+      }
+    }
+    window.addEventListener('hashchange', navigate)
+    return () => window.removeEventListener('hashchange', navigate)
+  }, [findingId])
+  useEffect(() => {
+    if (activeTab !== 'review' && findingFromHash()) {
+      window.history.replaceState(
+        window.history.state,
+        '',
+        window.location.pathname + window.location.search,
+      )
+      if (activeTab === 'overview' && findingId)
+        requestAnimationFrame(() => document.getElementById(`open-finding-${findingId}`)?.focus())
+    }
+  }, [activeTab, findingId])
+  const [focusedCheckpointId, setFocusedCheckpointId] = useState<string | null>(null)
+  const text = useOperabilityText()
   const taskQuery = useTaskQuery(taskId)
+  // Start the owner's action list before the heavier coverage and coordination reads.
+  const openFindingsQuery = useTaskReviewFindingsQuery(
+    activeTab === 'overview' ? taskId : '',
+    'open',
+  )
   const transitionsQuery = useTaskLifecycleTransitionsQuery(taskId)
   const executionsQuery = useExecutionsQuery(taskId)
   const reviewsQuery = useReviewsQuery(taskId)
   const reviewLinesQuery = useTaskReviewLinesQuery(taskId)
+  const reviewCoverageQuery = useTaskReviewCoverageQuery(taskId)
+  const reviewPolicyQuery = useTaskReviewPolicyQuery(taskId)
+  const reviewCheckpointsQuery = useTaskReviewCheckpointsQuery(taskId)
   const validationsQuery = useValidationsQuery(taskId)
   const gatesQuery = useTaskGatesQuery(taskId)
   const workUnitsQuery = useTaskWorkUnitsQuery(taskId)
@@ -181,10 +245,33 @@ export function TaskDetailPage({
   const projectQuery = useProjectQuery(projectId, Boolean(projectId))
   const membersQuery = useMembersQuery(projectId, Boolean(projectId))
   const agentsQuery = useAgentsInfiniteQuery(100, Boolean(projectId))
+  useEffect(() => {
+    if (agentsQuery.hasNextPage && !agentsQuery.isFetchingNextPage && !agentsQuery.isError) {
+      void agentsQuery.fetchNextPage()
+    }
+  }, [
+    agentsQuery.hasNextPage,
+    agentsQuery.isFetchingNextPage,
+    agentsQuery.isError,
+    agentsQuery.fetchNextPage,
+  ])
   const daemonsQuery = useDaemonsQuery(Boolean(projectId))
   const reviews = reviewsQuery.data ?? []
   const validations = validationsQuery.data ?? []
   const executions = executionsQuery.data?.items ?? []
+  const firstCursor = executionsQuery.data?.next_cursor
+  const older = useInfiniteQuery({
+    queryKey: ['task-activity-history', taskId, firstCursor],
+    initialPageParam: firstCursor ?? '',
+    enabled: false,
+    queryFn: ({ pageParam, signal }) =>
+      apiFetch<PaginatedResponse<ExecutionResponse>>(`/tasks/${taskId}/executions`, {
+        search: { cursor: pageParam },
+        signal,
+      }),
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+  })
+  const history = [...executions, ...(older.data?.pages.flatMap((page) => page.items) ?? [])]
   const workUnits = workUnitsQuery.data ?? []
   const workUnitsState = workUnitsQuery.isError
     ? 'error'
@@ -192,6 +279,50 @@ export function TaskDetailPage({
       ? 'loading'
       : 'loaded'
   const dispatch = dispatchQuery.data
+  const coordination = coordinationQuery.data
+  const planExecutionAction = coordination
+    ? derivePlanExecutionAction(coordination, coordination.latest_plan, workUnits, workUnitsState)
+    : null
+  const showPrimaryCoordinationControls =
+    coordination?.latest_plan?.state !== 'materialized' ||
+    Boolean(planExecutionAction) ||
+    coordination?.mode === 'manual' ||
+    Boolean(coordination?.revoked_at) ||
+    Boolean(
+      coordination?.blockers?.some(
+        (blocker) => blocker.code === 'coordination.authorization_stale',
+      ),
+    )
+  const coordinatorBudgetExhausted = Boolean(
+    coordination && coordination.max_turns > 0 && coordination.turn_count >= coordination.max_turns,
+  )
+  const canManageAutonomy = (membersQuery.data ?? []).some(
+    (member) => member.user_id === userId && ['owner', 'admin'].includes(member.role),
+  )
+  const designInputs = useReviewContext(
+    taskId,
+    activeTab === 'overview' &&
+      canManageAutonomy &&
+      Boolean(
+        openFindingsQuery.data?.items.some(
+          (item) => item.open && item.disposition === 'wait_for_design',
+        ),
+      ),
+  )
+  const onlyCancelledWorkUnitHistory =
+    workUnits.length > 0 && !workUnits.some((unit) => unit.status !== 'cancelled')
+  const batchScopedCoordination = Boolean(coordination?.project_plan_batch_scope)
+  const hasOpenAgentUnit = hasOpenAgentWorkUnit(workUnits, workUnitsState)
+  const dispatchHasReadyUnit = Boolean(dispatch?.work_units.some((unit) => unit.state === 'ready'))
+  const showStartReadyWork = Boolean(
+    dispatch?.can_launch &&
+    dispatch.dispatch.state !== 'running' &&
+    dispatchHasReadyUnit &&
+    !planExecutionAction &&
+    !onlyCancelledWorkUnitHistory &&
+    !batchScopedCoordination &&
+    hasOpenAgentUnit,
+  )
   const hasMergeReadinessGate =
     gatesQuery.data?.some((entry) => entry.gate.gate_kind === 'merge_readiness') ?? false
   const mergeGateReviewLine =
@@ -326,6 +457,17 @@ export function TaskDetailPage({
     }
   }
 
+  function openCoordinationPlan() {
+    if (!showPrimaryCoordinationControls) setHistoryTask(taskId)
+    setActiveTab('overview')
+    window.setTimeout(() => {
+      const target =
+        document.getElementById('coordination-plan-title') ??
+        document.getElementById('task-coordination-title')
+      if (target) openTaskControl(target.id)
+    }, 0)
+  }
+
   async function dispatchAction(action: 'launch' | 'pause' | 'resume' | 'cancel') {
     if (!task || !dispatch) return false
     const body: TaskDispatchActionRequest = {
@@ -396,7 +538,11 @@ export function TaskDetailPage({
   }
   if (!task) return null
 
-  return (
+  const recoveryBlocked = needsRecoveryChoice(task)
+  const launchBlockers =
+    dispatch?.blockers.filter((blocker) => !(recoveryBlocked && blocker.code === 'task_blocked')) ??
+    []
+  const page = (
     <main className="mx-auto w-full max-w-6xl space-y-5 p-4 sm:p-6">
       <header className="space-y-3">
         <Link
@@ -407,7 +553,7 @@ export function TaskDetailPage({
           ← Project board
         </Link>
         <div className="flex flex-wrap items-start gap-3">
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
             <h1 className="break-words text-2xl font-semibold">{task.title}</h1>
             {task.description ? (
               <MarkdownView
@@ -421,6 +567,56 @@ export function TaskDetailPage({
           </Button>
           <Badge variant="outline">{lifecycleLabels[task.lifecycle.state]}</Badge>
         </div>
+        <InterruptedWorkPanel
+          key={task.id}
+          task={task}
+          dispatch={dispatch}
+          units={workUnits}
+          history={history}
+          agents={agents}
+          userId={
+            members.some(
+              (m) => m.user_id === userId && ['owner', 'admin', 'member'].includes(m.role),
+            )
+              ? userId
+              : undefined
+          }
+          loading={
+            [
+              dispatchQuery,
+              workUnitsQuery,
+              executionsQuery,
+              agentsQuery,
+              membersQuery,
+              projectQuery,
+            ].some((query) => query.isLoading) || agentsQuery.isFetchingNextPage
+          }
+          failed={
+            [
+              dispatchQuery,
+              workUnitsQuery,
+              executionsQuery,
+              agentsQuery,
+              membersQuery,
+              projectQuery,
+            ].some((query) => query.isError) || older.isError
+          }
+          hasMore={Boolean(firstCursor && (!older.data || older.hasNextPage))}
+          loadMore={() => void older.fetchNextPage()}
+          loadingMore={older.isFetching}
+          refresh={() =>
+            Promise.all([
+              taskQuery.refetch(),
+              executionsQuery.refetch(),
+              workUnitsQuery.refetch(),
+              dispatchQuery.refetch(),
+              coordinationQuery.refetch(),
+              ...(agentsQuery.isError ? [agentsQuery.refetch()] : []),
+              ...(membersQuery.isError ? [membersQuery.refetch()] : []),
+              ...(projectQuery.isError ? [projectQuery.refetch()] : []),
+            ])
+          }
+        />
         <details className="text-xs text-muted-foreground">
           <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
             Task reference
@@ -431,13 +627,18 @@ export function TaskDetailPage({
           </div>
         </details>
         <div className="flex flex-wrap items-center gap-2">
-          {dispatch?.can_launch ? (
+          {showStartReadyWork && !recoveryBlocked ? (
             <Button
               size="sm"
               disabled={launchTask.isPending}
               onClick={() => void dispatchAction('launch')}
             >
               Start ready work
+            </Button>
+          ) : null}
+          {planExecutionAction && !recoveryBlocked ? (
+            <Button size="sm" onClick={openCoordinationPlan}>
+              {planExecutionGuideLabel(planExecutionAction)}
             </Button>
           ) : null}
           {dispatch?.can_pause ? (
@@ -477,6 +678,12 @@ export function TaskDetailPage({
             resume.
           </p>
         ) : null}
+        {onlyCancelledWorkUnitHistory && !planExecutionAction ? (
+          <p className="text-xs text-muted-foreground">
+            Only cancelled WorkUnits remain in history. Start ready work is unavailable until you
+            prepare and execute a current plan or create new work in Advanced work.
+          </p>
+        ) : null}
         <CollapsibleSection title="Advanced Task controls" className="border-t pt-3">
           <div className="space-y-3 rounded-md bg-muted/20 p-3">
             <div>
@@ -487,7 +694,7 @@ export function TaskDetailPage({
             </div>
             <div className="flex flex-wrap gap-2">
               {(nextLifecycleStates[task.lifecycle.state] ?? [])
-                .filter((state) => state !== 'cancelled')
+                .filter((state) => state !== 'cancelled' && !recoveryBlocked)
                 .map((state) => (
                   <Button
                     key={state}
@@ -505,7 +712,7 @@ export function TaskDetailPage({
             </div>
           </div>
         </CollapsibleSection>
-        {dispatch?.blockers.length ? (
+        {launchBlockers.length ? (
           <section
             className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-100"
             aria-labelledby="dispatch-blockers-title"
@@ -514,9 +721,25 @@ export function TaskDetailPage({
               Work cannot start yet
             </h2>
             <ul className="mt-1 list-disc pl-5">
-              {dispatch.blockers.map((blocker) => (
+              {launchBlockers.map((blocker) => (
                 <li key={`${blocker.code}:${blocker.work_unit_id ?? ''}`}>
                   {launchBlockerMessage(blocker.code, blocker.message)}
+                  {blocker.work_unit_id ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="ml-2"
+                      onClick={() => {
+                        setFocusedWorkUnitId(blocker.work_unit_id)
+                        setActiveTab('work')
+                        requestAnimationFrame(() =>
+                          openTaskControl(`work-unit-${blocker.work_unit_id}`),
+                        )
+                      }}
+                    >
+                      Revisar este trabajo
+                    </Button>
+                  ) : null}
                   <details className="mt-1 text-xs">
                     <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                       Technical details
@@ -545,7 +768,7 @@ export function TaskDetailPage({
               className={`shrink-0 whitespace-nowrap border-b-2 px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${activeTab === tab ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground'}`}
               onClick={() => setActiveTab(tab)}
             >
-              {tabLabels[tab]}
+              {text(tab)}
             </button>
           ))}
         </nav>
@@ -654,22 +877,69 @@ export function TaskDetailPage({
 
       {activeTab === 'overview' ? (
         <div className="grid min-w-0 gap-4 lg:grid-cols-2">
-          <div className="min-w-0 lg:col-span-2">
+          <div className="min-w-0 space-y-4 lg:col-span-2">
             {coordinationQuery.data ? (
               <TaskJourneyPanel
+                key={task.id}
+                canManageReviewInputs={canManageAutonomy}
+                reviewContext={
+                  canManageAutonomy && !designInputs.isError ? designInputs.data : undefined
+                }
+                reviewContextError={designInputs.isError}
+                reviewFindingsQuery={openFindingsQuery}
                 task={task}
+                executions={executions}
+                onOpenFinding={(id) => {
+                  setActiveTab('review')
+                  setFindingId(id)
+                  window.history.pushState(window.history.state, '', `#review-finding-${id}`)
+                }}
                 coordination={coordinationQuery.data}
                 dispatch={dispatch}
                 workUnits={workUnits}
                 workUnitsState={workUnitsState}
                 onRetryWorkUnits={() => void workUnitsQuery.refetch()}
                 reviewLines={reviewLinesQuery.data ?? []}
+                reviewCheckpoints={reviewCheckpointsQuery.data?.items ?? []}
+                reviewCheckpointsState={
+                  reviewCheckpointsQuery.isError
+                    ? 'error'
+                    : reviewCheckpointsQuery.data === undefined
+                      ? 'loading'
+                      : 'loaded'
+                }
+                reviewCoverage={reviewCoverageQuery.data?.repositories ?? []}
+                reviewCoverageState={
+                  reviewCoverageQuery.isError
+                    ? 'error'
+                    : reviewCoverageQuery.data === undefined
+                      ? 'loading'
+                      : 'loaded'
+                }
                 gates={gatesQuery.data ?? []}
                 agents={agents}
                 members={members}
                 daemons={daemons}
                 onOpenAdvancedWork={() => setActiveTab('work')}
-                onOpenReview={() => setActiveTab('review')}
+                onOpenWorkUnit={(id) => {
+                  setFocusedTaskRoleId(null)
+                  setFocusedWorkUnitId(id)
+                  setActiveTab('work')
+                }}
+                onOpenTaskRole={(id) => {
+                  setFocusedWorkUnitId(null)
+                  setFocusedTaskRoleId(id ?? 'team')
+                  setActiveTab('work')
+                }}
+                onOpenReview={(checkpointId, target) => {
+                  setFocusedCheckpointId(checkpointId ?? null)
+                  setActiveTab('review')
+                  if (target) requestAnimationFrame(() => openTaskControl(target))
+                  else if (checkpointId)
+                    requestAnimationFrame(() =>
+                      openTaskControl(`review-checkpoint-${checkpointId}`),
+                    )
+                }}
                 onOpenResults={() => setActiveTab('artifacts')}
               />
             ) : coordinationQuery.isError ? (
@@ -682,457 +952,633 @@ export function TaskDetailPage({
               </p>
             )}
           </div>
-          <div className="min-w-0 lg:col-span-2">
-            <TaskCoordinationPanel
+          <div className={`min-w-0 ${coordinatorBudgetExhausted ? '' : 'lg:col-span-2'}`}>
+            <TaskHumanDecisionsPanel task={task} members={members} />
+          </div>
+          {task.repo_id && coordination ? (
+            <AcceptanceSummary
+              key={task.id}
+              refresh={() => void coordinationQuery.refetch()}
+              refreshing={coordinationQuery.isFetching}
               task={task}
-              agents={agents}
-              members={members}
-              daemons={daemons}
-              onOpenAdvancedWork={() => setActiveTab('work')}
+              overview={coordination}
+              canManage={canManageAutonomy}
+              onEdit={() => {
+                if (!showPrimaryCoordinationControls) setHistoryTask(taskId)
+                requestAnimationFrame(() => openTaskControl('task-check-editor'))
+              }}
+            />
+          ) : null}
+          <div className="min-w-0 lg:col-span-2">
+            <TaskRetryExhaustionsPanel
+              key={`retry:${task.id}`}
+              task={task}
+              canManage={canManageAutonomy}
+            />
+            <SavedTriageRecoveryPanel
+              key={coordination?.latest_request?.id}
+              taskId={task.id}
+              request={coordination?.latest_request}
+              canManage={canManageAutonomy}
             />
           </div>
           <div className="min-w-0 lg:col-span-2">
-            <TaskPhaseThreePanel task={task} />
+            <TaskAutonomyLimitsPanel
+              key={task.id}
+              taskId={task.id}
+              canManage={canManageAutonomy}
+              compact
+              usedTurns={coordination?.turn_count}
+              reviewUsage={reviewCoverageQuery.data?.repositories}
+              reviewLimit={
+                reviewPolicyQuery.data?.policy?.revision ===
+                reviewCoverageQuery.data?.review_policy_revision
+                  ? reviewPolicyQuery.data?.policy?.policy.max_checkpoints_per_repo
+                  : undefined
+              }
+              onReviewBudget={() => {
+                setActiveTab('review')
+                requestAnimationFrame(() => openTaskControl('task-review-budget'))
+              }}
+              authorityState={
+                membersQuery.isError
+                  ? 'error'
+                  : membersQuery.data === undefined
+                    ? 'loading'
+                    : 'loaded'
+              }
+              onRetryAuthority={() => void membersQuery.refetch()}
+            />
           </div>
-          <TaskRepositoryPanel task={task} />
-          <section className="min-w-0 space-y-3 rounded-lg border p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-semibold">Task status</h2>
-              <Badge variant="outline">{lifecycleLabels[task.lifecycle.state]}</Badge>
+          {showPrimaryCoordinationControls ? (
+            <div className="min-w-0 lg:col-span-2">
+              <TaskCoordinationPanel
+                task={task}
+                agents={agents}
+                members={members}
+                daemons={daemons}
+                onOpenAdvancedWork={() => setActiveTab('work')}
+                showAutonomyLimits={false}
+              />
             </div>
-            <p className="text-sm text-muted-foreground">
-              This is the Task’s durable overall state. Dispatch readiness and review results are
-              shown separately.
-            </p>
-            {task.lifecycle.reason_kind ? (
-              <details className="text-xs text-muted-foreground">
-                <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                  Lifecycle details
-                </summary>
-                <div className="mt-2 space-y-1 break-all">
-                  <p>Reason: {task.lifecycle.reason_kind}</p>
-                  {task.lifecycle.reason_ref ? <p>Reference: {task.lifecycle.reason_ref}</p> : null}
-                  <p>
-                    Task version {task.version} · lifecycle version {task.lifecycle.version}
-                  </p>
+          ) : null}
+          <details
+            key={taskId}
+            className="min-w-0 rounded-lg border p-4 lg:col-span-2"
+            onToggle={(event) => {
+              if (event.currentTarget.open) setHistoryTask(taskId)
+            }}
+          >
+            <summary onClick={() => setHistoryTask(taskId)} className="cursor-pointer font-medium">
+              Task details and history
+            </summary>
+            <div className="mt-4 grid min-w-0 gap-4 lg:grid-cols-2">
+              {historyRequested && !showPrimaryCoordinationControls ? (
+                <div className="min-w-0 lg:col-span-2">
+                  <TaskCoordinationPanel
+                    task={task}
+                    agents={agents}
+                    members={members}
+                    daemons={daemons}
+                    onOpenAdvancedWork={() => setActiveTab('work')}
+                    showAutonomyLimits={false}
+                  />
                 </div>
-              </details>
-            ) : null}
-          </section>
-          <section className="min-w-0 space-y-3 rounded-lg border p-4">
-            <div className="flex flex-wrap items-start justify-between gap-2">
-              <div className="min-w-0">
-                <h2 className="font-semibold">Team</h2>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Roles, eligible Actors, and the coordinator saved on this Task.
+              ) : null}
+              {historyRequested && (
+                <>
+                  <div className="min-w-0 lg:col-span-2">
+                    <TaskPhaseThreePanel task={task} />
+                  </div>
+                  <TaskRepositoryPanel task={task} />
+                </>
+              )}
+              <section className="min-w-0 space-y-3 rounded-lg border p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="font-semibold">Task status</h2>
+                  <Badge variant="outline">{lifecycleLabels[task.lifecycle.state]}</Badge>
+                </div>
+                <p className="text-sm text-muted-foreground">
+                  This is the Task’s durable overall state. Dispatch readiness and review results
+                  are shown separately.
                 </p>
-              </div>
-              <Link
-                to="/projects/$projectId/settings/$tab"
-                params={{ projectId: task.project_id, tab: 'workers' }}
-                className="inline-flex h-8 items-center justify-center rounded-md border border-input bg-card px-[9px] text-xs font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                Team &amp; templates
-              </Link>
-            </div>
-            {task.task_roles.length ? (
-              task.task_roles.map((role) => (
-                <article key={role.id} className="min-w-0 rounded-md border p-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h3 className="break-words text-sm font-medium">
-                      {role.configuration.display_label || role.role.replaceAll('_', ' ')}
-                    </h3>
-                    {role.configuration.capabilities.includes('orchestration') ? (
-                      <Badge variant="outline">Coordinator</Badge>
-                    ) : null}
-                  </div>
-                  <div className="mt-2 space-y-2">
-                    {role.members
-                      .filter((member) => member.status === 'active')
-                      .map((member) => (
-                        <ActorIdentity
-                          key={member.id}
-                          actor={member.actor_ref}
-                          agents={agents}
-                          members={members}
-                          daemons={daemons}
-                        />
-                      ))}
-                    {role.members
-                      .filter((member) => member.status !== 'active')
-                      .map((member) => (
-                        <div key={member.id} className="rounded border border-dashed p-2">
-                          <ActorIdentity
-                            actor={member.actor_ref}
-                            agents={agents}
-                            members={members}
-                            daemons={daemons}
-                          />
-                          <p className="ml-6 mt-1 text-xs text-muted-foreground">
-                            {member.status} membership
-                          </p>
-                        </div>
-                      ))}
-                    {!role.members.length ? (
-                      <p className="text-xs text-muted-foreground">
-                        No members are saved for this role.
-                      </p>
-                    ) : null}
-                  </div>
-                  <details className="mt-2 text-xs text-muted-foreground">
+                {task.lifecycle.reason_kind ? (
+                  <details className="text-xs text-muted-foreground">
                     <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                      Role reference
+                      Lifecycle details
                     </summary>
-                    <code className="mt-1 block break-all">{role.role}</code>
-                  </details>
-                </article>
-              ))
-            ) : (
-              <p className="text-sm text-muted-foreground">No roles are recorded on this Task.</p>
-            )}
-            {membersQuery.isError || agentsQuery.isError || daemonsQuery.isError ? (
-              <p role="status" className="text-xs text-muted-foreground">
-                Some team identity details could not be loaded; references remain available per
-                member.
-              </p>
-            ) : null}
-          </section>
-          <section className="min-w-0 space-y-3 rounded-lg border p-4 lg:col-span-2">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="font-semibold">Work and next step</h2>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Statuses below come from the live Task dispatch preflight.
-                </p>
-              </div>
-              <Button size="sm" variant="outline" onClick={() => setActiveTab('work')}>
-                Open advanced work setup
-              </Button>
-            </div>
-            {!workUnits.length ? (
-              <div className="rounded-md border border-dashed p-4">
-                <h3 className="text-sm font-medium">No work items prepared</h3>
-                <p className="mt-1 text-sm text-muted-foreground">
-                  This is a valid empty Task. Describe the objective in Plan and next step to
-                  prepare a proposal, or use Advanced work for manual roles and WorkUnits.
-                </p>
-              </div>
-            ) : (
-              <ul className="grid min-w-0 gap-2 md:grid-cols-2">
-                {(dispatch?.work_units ?? []).map((unit) => {
-                  const role = task.task_roles.find((item) => item.role === unit.role)
-                  const statusLabels: Record<string, string> = {
-                    ready: 'Ready to start',
-                    running: 'In progress',
-                    waiting_human: 'Waiting for a person',
-                    waiting_dependency: 'Waiting for prerequisite work',
-                    awaiting_acceptance: 'Result needs acceptance',
-                    awaiting_review_approval: 'Waiting for review approval',
-                    awaiting_integration: 'Waiting for integration',
-                    awaiting_recovery: 'Needs recovery',
-                    unassigned: 'Needs an assignment',
-                    blocked: 'Blocked',
-                    completed: 'Complete',
-                    cancelled: 'Cancelled',
-                  }
-                  return (
-                    <li key={unit.work_unit_id} className="min-w-0 rounded-md border p-3">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <h3 className="break-words text-sm font-medium">{unit.title}</h3>
-                          <p className="mt-0.5 text-xs text-muted-foreground">
-                            {role?.configuration.display_label || unit.role.replaceAll('_', ' ')}
-                          </p>
-                        </div>
-                        <Badge variant="outline">
-                          {statusLabels[unit.state] || 'Status unavailable'}
-                        </Badge>
-                      </div>
-                      {unit.assigned_actor ? (
-                        <ActorIdentity
-                          className="mt-2"
-                          actor={unit.assigned_actor}
-                          agents={agents}
-                          members={members}
-                          daemons={daemons}
-                        />
-                      ) : (
-                        <p className="mt-2 text-xs text-muted-foreground">No Actor assigned</p>
-                      )}
-                      {unit.reason ? (
-                        <p className="mt-2 text-xs text-muted-foreground">{unit.reason}</p>
+                    <div className="mt-2 space-y-1 break-all">
+                      <p>Reason: {task.lifecycle.reason_kind}</p>
+                      {task.lifecycle.reason_ref ? (
+                        <p>Reference: {task.lifecycle.reason_ref}</p>
                       ) : null}
+                      <p>
+                        Task version {task.version} · lifecycle version {task.lifecycle.version}
+                      </p>
+                    </div>
+                  </details>
+                ) : null}
+              </section>
+              <section className="min-w-0 space-y-3 rounded-lg border p-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <h2 className="font-semibold">Team</h2>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Roles, eligible Actors, and the coordinator saved on this Task.
+                    </p>
+                  </div>
+                  <Link
+                    to="/projects/$projectId/settings/$tab"
+                    params={{ projectId: task.project_id, tab: 'workers' }}
+                    className="inline-flex h-8 items-center justify-center rounded-md border border-input bg-card px-[9px] text-xs font-medium hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    Team &amp; templates
+                  </Link>
+                </div>
+                {task.task_roles.length ? (
+                  task.task_roles.map((role) => (
+                    <article key={role.id} className="min-w-0 rounded-md border p-3">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="break-words text-sm font-medium">
+                          {role.configuration.display_label || role.role.replaceAll('_', ' ')}
+                        </h3>
+                        {role.configuration.capabilities.includes('orchestration') ? (
+                          <Badge variant="outline">Coordinator</Badge>
+                        ) : null}
+                      </div>
+                      <div className="mt-2 space-y-2">
+                        {role.members
+                          .filter((member) => member.status === 'active')
+                          .map((member) => (
+                            <ActorIdentity
+                              key={member.id}
+                              actor={member.actor_ref}
+                              agents={agents}
+                              members={members}
+                              daemons={daemons}
+                            />
+                          ))}
+                        {role.members
+                          .filter((member) => member.status !== 'active')
+                          .map((member) => (
+                            <div key={member.id} className="rounded border border-dashed p-2">
+                              <ActorIdentity
+                                actor={member.actor_ref}
+                                agents={agents}
+                                members={members}
+                                daemons={daemons}
+                              />
+                              <p className="ml-6 mt-1 text-xs text-muted-foreground">
+                                {member.status} membership
+                              </p>
+                            </div>
+                          ))}
+                        {!role.members.length ? (
+                          <p className="text-xs text-muted-foreground">
+                            No members are saved for this role.
+                          </p>
+                        ) : null}
+                      </div>
                       <details className="mt-2 text-xs text-muted-foreground">
                         <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                          Work item reference
+                          Role reference
                         </summary>
-                        <div className="mt-1 flex min-w-0 items-center gap-1">
-                          <code className="min-w-0 break-all">{unit.work_unit_id}</code>
-                          <CopyReferenceButton value={unit.work_unit_id} label="WorkUnit ID" />
-                        </div>
+                        <code className="mt-1 block break-all">{role.role}</code>
                       </details>
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-            <CollapsibleSection
-              title="Review and integration checks"
-              badge={gatesQuery.data?.length}
-            >
-              {gatesQuery.isLoading ? (
-                <p className="text-sm text-muted-foreground">Loading checks…</p>
-              ) : null}
-              {gatesQuery.isError ? (
-                <p role="alert" className="text-sm text-destructive">
-                  Review and integration checks could not be loaded.
-                </p>
-              ) : null}
-              {gatesQuery.data?.map(({ gate, active_policy: policy }) => {
-                const evaluation = evaluations[gate.id]
-                const isMergeReadiness =
-                  gate.gate_kind === 'merge_readiness' &&
-                  gate.scope_kind === 'task' &&
-                  gate.scope_id === task.id &&
-                  gate.active_policy_revision != null &&
-                  gate.active_policy_revision === evaluation?.policy_revision
-                const evaluationIssues = Array.isArray(evaluation?.result.issues)
-                  ? evaluation.result.issues.filter(
-                      (issue): issue is string => typeof issue === 'string',
-                    )
-                  : []
-                return (
-                  <article key={gate.id} className="mt-3 space-y-3 rounded-md border p-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <strong>{gate.gate_kind.replaceAll('_', ' ')}</strong>
-                      <Badge variant="outline">
-                        policy revision {policy ? String(policy.revision) : 'unavailable'}
-                      </Badge>
-                      {policy && policy.schema_version >= 2 ? (
-                        <Badge variant="outline">schema v{policy.schema_version}</Badge>
-                      ) : null}
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={evaluateGate.isPending}
-                        onClick={() => void evaluate(gate.id)}
-                      >
-                        Evaluate current inputs
-                      </Button>
-                      <details className="text-xs text-muted-foreground">
-                        <summary className="cursor-pointer">Technical reference</summary>
-                        <code className="break-all">Gate {gate.id}</code>
-                      </details>
-                    </div>
-                    {readRequiredChecks(policy?.policy).length ? (
-                      <div className="text-xs text-muted-foreground">
-                        <p className="font-medium text-foreground">Required checks</p>
-                        <ul className="mt-1 list-disc space-y-1 pl-5">
-                          {readRequiredChecks(policy?.policy).map((check) => (
-                            <li
-                              key={`${check.check_key}:${check.definition_digest}`}
-                              className="break-all"
-                            >
-                              {check.check_key} must have {check.required_outcome}
-                              {check.definition_digest
-                                ? ` (digest ${check.definition_digest})`
-                                : ''}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    ) : null}
-                    {evaluation ? (
-                      <div className="space-y-2">
-                        <div className="flex flex-wrap items-center gap-2 text-xs">
-                          <Badge
-                            variant={evaluation.outcome === 'satisfied' ? 'outline' : 'destructive'}
-                          >
-                            {evaluation.outcome === 'satisfied'
-                              ? 'Exact inputs satisfy this check'
-                              : 'Exact inputs do not satisfy this check'}
+                    </article>
+                  ))
+                ) : (
+                  <p className="text-sm text-muted-foreground">
+                    No roles are recorded on this Task.
+                  </p>
+                )}
+                {membersQuery.isError || agentsQuery.isError || daemonsQuery.isError ? (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    Some team identity details could not be loaded; references remain available per
+                    member.
+                  </p>
+                ) : null}
+              </section>
+              <section className="min-w-0 space-y-3 rounded-lg border p-4 lg:col-span-2">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h2 className="font-semibold">Work and next step</h2>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Statuses below come from the live Task dispatch preflight.
+                    </p>
+                  </div>
+                  <Button size="sm" variant="outline" onClick={() => setActiveTab('work')}>
+                    Open advanced work setup
+                  </Button>
+                </div>
+                {workUnitsState === 'loading' ? (
+                  <div role="status" className="rounded-md border border-dashed p-4">
+                    <h3 className="text-sm font-medium">Loading work items…</h3>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      Forge will not treat the Task as empty while its WorkUnits are loading.
+                    </p>
+                  </div>
+                ) : workUnitsState === 'error' ? (
+                  <div role="alert" className="rounded-md border border-destructive/40 p-4 text-sm">
+                    <h3 className="font-medium">Work items could not be loaded</h3>
+                    <p className="mt-1 text-muted-foreground">
+                      The Task may still have recorded work. Retry before assuming that no WorkUnit
+                      exists.
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="mt-2"
+                      onClick={() => void workUnitsQuery.refetch()}
+                    >
+                      Retry WorkUnits
+                    </Button>
+                  </div>
+                ) : !workUnits.length ? (
+                  <div className="rounded-md border border-dashed p-4">
+                    <h3 className="text-sm font-medium">No work items prepared</h3>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      This is a valid empty Task. Describe the objective in Plan and next step to
+                      prepare a plan, then approve and execute it; or use Advanced work for manual
+                      roles and WorkUnits.
+                    </p>
+                  </div>
+                ) : (
+                  <ul className="grid min-w-0 gap-2 md:grid-cols-2">
+                    {historyRequested &&
+                      (dispatch?.work_units ?? []).map((unit) => {
+                        const role = task.task_roles.find((item) => item.role === unit.role)
+                        const statusLabels: Record<string, string> = {
+                          ready: 'Ready to start',
+                          running: 'In progress',
+                          waiting_human: 'Waiting for a person',
+                          waiting_dependency: 'Waiting for prerequisite work',
+                          awaiting_acceptance: 'Result needs acceptance',
+                          awaiting_review_approval: 'Waiting for review approval',
+                          awaiting_review_checkpoint: 'Waiting for prerequisite checkpoint review',
+                          awaiting_integration: 'Waiting for integration',
+                          awaiting_recovery: 'Needs recovery',
+                          unassigned: 'Needs an assignment',
+                          blocked: 'Blocked',
+                          completed: 'Complete',
+                          cancelled: 'Cancelled',
+                        }
+                        return (
+                          <li key={unit.work_unit_id} className="min-w-0 rounded-md border p-3">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <h3 className="break-words text-sm font-medium">{unit.title}</h3>
+                                <p className="mt-0.5 text-xs text-muted-foreground">
+                                  {role?.configuration.display_label ||
+                                    unit.role.replaceAll('_', ' ')}
+                                </p>
+                              </div>
+                              <Badge variant="outline">
+                                {statusLabels[unit.state] || 'Status unavailable'}
+                              </Badge>
+                            </div>
+                            {unit.assigned_actor ? (
+                              <ActorIdentity
+                                className="mt-2"
+                                actor={unit.assigned_actor}
+                                agents={agents}
+                                members={members}
+                                daemons={daemons}
+                              />
+                            ) : (
+                              <p className="mt-2 text-xs text-muted-foreground">
+                                No Actor assigned
+                              </p>
+                            )}
+                            {unit.reason ? (
+                              <p className="mt-2 text-xs text-muted-foreground">{unit.reason}</p>
+                            ) : null}
+                            <details className="mt-2 text-xs text-muted-foreground">
+                              <summary className="w-fit cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                                Work item reference
+                              </summary>
+                              <div className="mt-1 flex min-w-0 items-center gap-1">
+                                <code className="min-w-0 break-all">{unit.work_unit_id}</code>
+                                <CopyReferenceButton
+                                  value={unit.work_unit_id}
+                                  label="WorkUnit ID"
+                                />
+                              </div>
+                            </details>
+                          </li>
+                        )
+                      })}
+                  </ul>
+                )}
+                <CollapsibleSection
+                  title="Review and integration checks"
+                  badge={gatesQuery.data?.length}
+                >
+                  {gatesQuery.isLoading ? (
+                    <p className="text-sm text-muted-foreground">Loading checks…</p>
+                  ) : null}
+                  {gatesQuery.isError ? (
+                    <p role="alert" className="text-sm text-destructive">
+                      Review and integration checks could not be loaded.
+                    </p>
+                  ) : null}
+                  {gatesQuery.data?.map(({ gate, active_policy: policy }) => {
+                    const evaluation = evaluations[gate.id]
+                    const isMergeReadiness =
+                      gate.gate_kind === 'merge_readiness' &&
+                      gate.scope_kind === 'task' &&
+                      gate.scope_id === task.id &&
+                      gate.active_policy_revision != null &&
+                      gate.active_policy_revision === evaluation?.policy_revision
+                    const evaluationIssues = Array.isArray(evaluation?.result.issues)
+                      ? evaluation.result.issues.filter(
+                          (issue): issue is string => typeof issue === 'string',
+                        )
+                      : []
+                    return (
+                      <article key={gate.id} className="mt-3 space-y-3 rounded-md border p-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <strong>{gate.gate_kind.replaceAll('_', ' ')}</strong>
+                          <Badge variant="outline">
+                            policy revision {policy ? String(policy.revision) : 'unavailable'}
                           </Badge>
-                          {!evaluationIssues.length ? null : (
-                            <span className="text-muted-foreground">
-                              {evaluationIssues.length} recorded issue
-                              {evaluationIssues.length === 1 ? '' : 's'}
-                            </span>
-                          )}
+                          {policy && policy.schema_version >= 2 ? (
+                            <Badge variant="outline">schema v{policy.schema_version}</Badge>
+                          ) : null}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={evaluateGate.isPending}
+                            onClick={() => void evaluate(gate.id)}
+                          >
+                            Evaluate current inputs
+                          </Button>
+                          <details className="text-xs text-muted-foreground">
+                            <summary className="cursor-pointer">Technical reference</summary>
+                            <code className="break-all">Gate {gate.id}</code>
+                          </details>
                         </div>
-                        <details className="text-xs text-muted-foreground">
-                          <summary className="w-fit cursor-pointer">Evaluation reference</summary>
-                          <p className="mt-1 break-all">
-                            GateEvaluation {evaluation.id} · input digest {evaluation.input_digest}
-                          </p>
-                          {evaluationIssues.length ? (
+                        {readRequiredChecks(policy?.policy).length ? (
+                          <div className="text-xs text-muted-foreground">
+                            <p className="font-medium text-foreground">Required checks</p>
                             <ul className="mt-1 list-disc space-y-1 pl-5">
-                              {evaluationIssues.map((issue) => (
-                                <li key={issue} className="break-words">
-                                  {issue.replaceAll('_', ' ')}
+                              {readRequiredChecks(policy?.policy).map((check) => (
+                                <li
+                                  key={`${check.check_key}:${check.definition_digest}`}
+                                  className="break-all"
+                                >
+                                  {check.check_key} must have {check.required_outcome}
+                                  {check.definition_digest
+                                    ? ` (digest ${check.definition_digest})`
+                                    : ''}
                                 </li>
                               ))}
                             </ul>
-                          ) : null}
-                        </details>
-                      </div>
-                    ) : (
-                      <p className="text-xs text-muted-foreground">
-                        Evaluate the current immutable inputs before using this check for delivery.
+                          </div>
+                        ) : null}
+                        {evaluation ? (
+                          <div className="space-y-2">
+                            <div className="flex flex-wrap items-center gap-2 text-xs">
+                              <Badge
+                                variant={
+                                  evaluation.outcome === 'satisfied' ? 'outline' : 'destructive'
+                                }
+                              >
+                                {evaluation.outcome === 'satisfied'
+                                  ? 'Exact inputs satisfy this check'
+                                  : 'Exact inputs do not satisfy this check'}
+                              </Badge>
+                              {!evaluationIssues.length ? null : (
+                                <span className="text-muted-foreground">
+                                  {evaluationIssues.length} recorded issue
+                                  {evaluationIssues.length === 1 ? '' : 's'}
+                                </span>
+                              )}
+                            </div>
+                            <details className="text-xs text-muted-foreground">
+                              <summary className="w-fit cursor-pointer">
+                                Evaluation reference
+                              </summary>
+                              <p className="mt-1 break-all">
+                                GateEvaluation {evaluation.id} · input digest{' '}
+                                {evaluation.input_digest}
+                              </p>
+                              {evaluationIssues.length ? (
+                                <ul className="mt-1 list-disc space-y-1 pl-5">
+                                  {evaluationIssues.map((issue) => (
+                                    <li key={issue} className="break-words">
+                                      {issue.replaceAll('_', ' ')}
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : null}
+                            </details>
+                          </div>
+                        ) : (
+                          <p className="text-xs text-muted-foreground">
+                            Evaluate the current immutable inputs before using this check for
+                            delivery.
+                          </p>
+                        )}
+                        {isMergeReadiness &&
+                        evaluation?.outcome === 'satisfied' &&
+                        task.lifecycle.state === 'active' ? (
+                          <Button
+                            size="sm"
+                            disabled={transition.isPending}
+                            onClick={() => void transitionTo('ready_to_merge', evaluation.id)}
+                          >
+                            Mark ready for integration
+                          </Button>
+                        ) : null}
+                        {isMergeReadiness &&
+                        task.lifecycle.state === 'ready_to_merge' &&
+                        evaluation?.outcome === 'satisfied' ? (
+                          <Button
+                            size="sm"
+                            disabled={transition.isPending}
+                            onClick={() => void merge(task, evaluation)}
+                          >
+                            Admit integration
+                          </Button>
+                        ) : null}
+                      </article>
+                    )
+                  })}
+                  {!gatesQuery.isLoading && !gatesQuery.isError && !gatesQuery.data?.length ? (
+                    <p className="mt-3 text-sm text-muted-foreground">
+                      No active review or integration check is recorded.
+                    </p>
+                  ) : null}
+                  {!hasMergeReadinessGate &&
+                  reviewLinesQuery.data?.length &&
+                  task.lifecycle.state !== 'done' &&
+                  task.lifecycle.state !== 'cancelled' ? (
+                    <div className="mt-3 space-y-2 rounded-md border border-dashed p-3">
+                      <p className="text-sm">
+                        No <strong>merge readiness</strong> check exists for this Task. A correction
+                        can advance the review line, so the old work-item Gate may no longer cover
+                        the current result.
                       </p>
-                    )}
-                    {isMergeReadiness &&
-                    evaluation?.outcome === 'satisfied' &&
-                    task.lifecycle.state === 'active' ? (
+                      <p className="text-xs text-muted-foreground">
+                        This creates a Task-scoped Gate over review line revision{' '}
+                        {String(mergeGateReviewLine?.revision ?? 0)}
+                        {mergeGateReviewLine?.latest_verdict
+                          ? ` (${mergeGateReviewLine.latest_verdict.replaceAll('_', ' ')})`
+                          : ' (no verdict yet)'}
+                        . It evaluates exact review inputs; it does not run tests, review code,
+                        integrate, or merge.
+                      </p>
                       <Button
                         size="sm"
-                        disabled={transition.isPending}
-                        onClick={() => void transitionTo('ready_to_merge', evaluation.id)}
+                        variant="outline"
+                        disabled={creatingMergeGate}
+                        onClick={() => void createMergeReadinessGate()}
                       >
-                        Mark ready for integration
+                        {creatingMergeGate ? 'Creating check…' : 'Create merge-readiness check'}
                       </Button>
-                    ) : null}
-                    {isMergeReadiness &&
-                    task.lifecycle.state === 'ready_to_merge' &&
-                    evaluation?.outcome === 'satisfied' ? (
-                      <Button
-                        size="sm"
-                        disabled={transition.isPending}
-                        onClick={() => void merge(task, evaluation)}
-                      >
-                        Admit integration
-                      </Button>
-                    ) : null}
-                  </article>
-                )
-              })}
-              {!gatesQuery.isLoading && !gatesQuery.isError && !gatesQuery.data?.length ? (
-                <p className="mt-3 text-sm text-muted-foreground">
-                  No active review or integration check is recorded.
-                </p>
-              ) : null}
-              {!hasMergeReadinessGate &&
-              reviewLinesQuery.data?.length &&
-              task.lifecycle.state !== 'done' &&
-              task.lifecycle.state !== 'cancelled' ? (
-                <div className="mt-3 space-y-2 rounded-md border border-dashed p-3">
-                  <p className="text-sm">
-                    No <strong>merge readiness</strong> check exists for this Task. A correction can
-                    advance the review line, so the old work-item Gate may no longer cover the
-                    current result.
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    This creates a Task-scoped Gate over review line revision{' '}
-                    {String(mergeGateReviewLine?.revision ?? 0)}
-                    {mergeGateReviewLine?.latest_verdict
-                      ? ` (${mergeGateReviewLine.latest_verdict.replaceAll('_', ' ')})`
-                      : ' (no verdict yet)'}
-                    . It evaluates exact review inputs; it does not run tests, review code,
-                    integrate, or merge.
-                  </p>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={creatingMergeGate}
-                    onClick={() => void createMergeReadinessGate()}
-                  >
-                    {creatingMergeGate ? 'Creating check…' : 'Create merge-readiness check'}
+                    </div>
+                  ) : null}
+                </CollapsibleSection>
+              </section>
+              <section className="min-w-0 space-y-3 rounded-lg border p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-semibold">Review</h2>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Verdicts attach to exact results and revisions.
+                    </p>
+                  </div>
+                  <Button size="sm" variant="outline" onClick={() => setActiveTab('review')}>
+                    View review
                   </Button>
                 </div>
-              ) : null}
-            </CollapsibleSection>
-          </section>
-          <section className="min-w-0 space-y-3 rounded-lg border p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-semibold">Review</h2>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Verdicts attach to exact results and revisions.
-                </p>
-              </div>
-              <Button size="sm" variant="outline" onClick={() => setActiveTab('review')}>
-                View review
-              </Button>
-            </div>
-            {reviewLinesQuery.isLoading ? (
-              <p className="text-sm text-muted-foreground">Loading review status…</p>
-            ) : null}
-            {reviewLinesQuery.isError ? (
-              <p role="alert" className="text-sm text-destructive">
-                Review status could not be loaded.
-              </p>
-            ) : null}
-            {(reviewLinesQuery.data ?? []).map((line) => (
-              <div
-                key={line.id}
-                className="flex min-w-0 flex-wrap items-center gap-2 rounded-md border p-3 text-sm"
-              >
-                <Badge variant="outline">
-                  {line.latest_verdict === 'pass'
-                    ? 'Passed'
-                    : line.latest_verdict === 'request_changes'
-                      ? 'Changes requested'
-                      : line.latest_verdict?.replaceAll('_', ' ') || 'Awaiting review'}
-                </Badge>
-                <span>Revision {line.revision}</span>
-                <details className="ml-auto text-xs text-muted-foreground">
-                  <summary className="cursor-pointer">Review references</summary>
-                  <p className="mt-1 break-all">
-                    Review line {line.id} · result Artifact{' '}
-                    {line.current_result_artifact_id ?? 'not recorded'} · ReviewReport{' '}
-                    {line.latest_report_artifact_id ?? 'not recorded'}
+                {reviewLinesQuery.isLoading ? (
+                  <p className="text-sm text-muted-foreground">Loading review status…</p>
+                ) : null}
+                {reviewLinesQuery.isError ? (
+                  <p role="alert" className="text-sm text-destructive">
+                    Review status could not be loaded.
                   </p>
-                </details>
-              </div>
-            ))}
-            {!reviewLinesQuery.isLoading &&
-            !reviewLinesQuery.isError &&
-            !reviewLinesQuery.data?.length ? (
-              <p className="text-sm text-muted-foreground">No review result is recorded yet.</p>
-            ) : null}
-          </section>
-          <section className="min-w-0 space-y-3 rounded-lg border p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-semibold">Results</h2>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  Work completion and review approval are separate facts.
+                ) : null}
+                {(reviewLinesQuery.data ?? []).map((line) => (
+                  <div
+                    key={line.id}
+                    className="flex min-w-0 flex-wrap items-center gap-2 rounded-md border p-3 text-sm"
+                  >
+                    <Badge variant="outline">
+                      {line.latest_verdict === 'pass'
+                        ? 'Passed'
+                        : line.latest_verdict === 'request_changes'
+                          ? 'Changes requested'
+                          : line.latest_verdict?.replaceAll('_', ' ') || 'Awaiting review'}
+                    </Badge>
+                    <span>Revision {line.revision}</span>
+                    <details className="ml-auto text-xs text-muted-foreground">
+                      <summary className="cursor-pointer">Review references</summary>
+                      <p className="mt-1 break-all">
+                        Review line {line.id} · result Artifact{' '}
+                        {line.current_result_artifact_id ?? 'not recorded'} · ReviewReport{' '}
+                        {line.latest_report_artifact_id ?? 'not recorded'}
+                      </p>
+                    </details>
+                  </div>
+                ))}
+                {!reviewLinesQuery.isLoading &&
+                !reviewLinesQuery.isError &&
+                !reviewLinesQuery.data?.length ? (
+                  <p className="text-sm text-muted-foreground">No review result is recorded yet.</p>
+                ) : null}
+              </section>
+              <section className="min-w-0 space-y-3 rounded-lg border p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="font-semibold">Results</h2>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      Work completion and review approval are separate facts.
+                    </p>
+                  </div>
+                  <Button size="sm" variant="outline" onClick={() => setActiveTab('artifacts')}>
+                    View results
+                  </Button>
+                </div>
+                {workUnitsState === 'loading' ? (
+                  <p className="text-sm text-muted-foreground">Loading work results…</p>
+                ) : workUnitsState === 'error' ? (
+                  <div role="alert" className="rounded-md border border-destructive/40 p-3 text-sm">
+                    Work item results could not be loaded, so Forge does not claim that no work is
+                    complete.{' '}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void workUnitsQuery.refetch()}
+                    >
+                      Retry WorkUnits
+                    </Button>
+                  </div>
+                ) : workUnits.filter((unit) => unit.status === 'completed').length ? (
+                  <p className="text-sm">
+                    {workUnits.filter((unit) => unit.status === 'completed').length} of{' '}
+                    {workUnits.filter((unit) => unit.status !== 'cancelled').length} current work
+                    items are marked complete.
+                  </p>
+                ) : (
+                  <p className="text-sm text-muted-foreground">
+                    No completed work item is recorded yet.
+                  </p>
+                )}
+                <p className="text-xs text-muted-foreground">
+                  Inspect Artifacts and manifests in Results. A completed work item alone does not
+                  mean its review passed or the Task is done.
                 </p>
-              </div>
-              <Button size="sm" variant="outline" onClick={() => setActiveTab('artifacts')}>
-                View results
-              </Button>
+              </section>
             </div>
-            {workUnits.filter((unit) => unit.status === 'completed').length ? (
-              <p className="text-sm">
-                {workUnits.filter((unit) => unit.status === 'completed').length} of{' '}
-                {workUnits.length} work items are marked complete.
-              </p>
-            ) : (
-              <p className="text-sm text-muted-foreground">
-                No completed work item is recorded yet.
-              </p>
-            )}
-            <p className="text-xs text-muted-foreground">
-              Inspect Artifacts and manifests in Results. A completed work item alone does not mean
-              its review passed or the Task is done.
-            </p>
-          </section>
+          </details>
         </div>
       ) : null}
 
       {activeTab === 'work' ? (
-        <TaskWorkManagement
-          task={task}
-          workUnits={workUnits}
-          executions={executions}
-          onChanged={async () => {
-            await Promise.all([
-              taskQuery.refetch(),
-              workUnitsQuery.refetch(),
-              dispatchQuery.refetch(),
-            ])
-          }}
-        />
+        workUnitsState !== 'loaded' ? (
+          <section className="space-y-3 rounded-lg border p-4">
+            <h2 className="font-semibold">Work and dependencies</h2>
+            {workUnitsState === 'loading' ? (
+              <p role="status">Loading work items…</p>
+            ) : (
+              <>
+                <p role="alert">Work items could not be loaded</p>
+                <Button size="sm" variant="outline" onClick={() => void workUnitsQuery.refetch()}>
+                  Retry WorkUnits
+                </Button>
+              </>
+            )}
+          </section>
+        ) : (
+          <TaskWorkManagement
+            key={`${task.id}:${focusedWorkUnitId ?? ''}:${focusedTaskRoleId ?? ''}`}
+            task={task}
+            initialTaskRoleId={focusedTaskRoleId}
+            initialWorkUnitId={focusedWorkUnitId}
+            dispatch={dispatch}
+            teamStale={coordinationQuery.data?.blockers.some(
+              (blocker) => blocker.code === 'coordination.authorization_stale',
+            )}
+            onOpenCoordination={() => {
+              setActiveTab('overview')
+              if (!showPrimaryCoordinationControls) setHistoryTask(taskId)
+              requestAnimationFrame(() => openTaskControl('task-coordination-authorization'))
+            }}
+            workUnits={workUnits}
+            executions={executions}
+            onChanged={async () => {
+              await Promise.all([
+                taskQuery.refetch(),
+                workUnitsQuery.refetch(),
+                dispatchQuery.refetch(),
+                coordinationQuery.refetch(),
+              ])
+            }}
+          />
+        )
       ) : null}
 
       {activeTab === 'executions' ? (
@@ -1155,44 +1601,152 @@ export function TaskDetailPage({
               {dispatch.work_units.filter((unit) => unit.state === 'ready').length} ready WorkUnits
             </p>
           ) : null}
-          {executions.map((execution) => (
-            <article key={execution.id} className="space-y-1 rounded-md border p-3 text-sm">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="outline">{execution.status}</Badge>
-                <span>
-                  {task.task_roles.find((role) => role.role === execution.role)?.configuration
-                    .display_label ?? execution.role.replaceAll('_', ' ')}
-                </span>
-                <details className="ml-auto text-xs text-muted-foreground">
-                  <summary className="cursor-pointer">Technical references</summary>
-                  <div className="mt-1 space-y-1 break-all">
-                    <p>Execution {execution.id}</p>
-                    <p>
-                      Actor {execution.actor_ref?.kind ?? 'unavailable'}:
-                      {execution.actor_ref?.id ?? 'unavailable'}
-                    </p>
-                    <p>
-                      Harness session {execution.harness_session_id ?? 'none'} · Workspace{' '}
-                      {execution.workspace_id ?? 'none'}
-                    </p>
-                  </div>
-                </details>
-              </div>
-            </article>
-          ))}
-          {executions.length === 0 ? (
+          <Input
+            aria-label="Filter loaded activity"
+            placeholder="Filter loaded activity by work, status, model or ID"
+            value={activitySearch}
+            onChange={(event) => setActivitySearch(event.target.value)}
+          />
+          {history
+            .filter((execution) =>
+              [
+                execution.id,
+                execution.role,
+                execution.status,
+                execution.work_unit_id,
+                workUnits.find((unit) => unit.id === execution.work_unit_id)?.title,
+                execution.executor_config_snapshot?.model,
+              ]
+                .join(' ')
+                .toLocaleLowerCase()
+                .includes(activitySearch.trim().toLocaleLowerCase()),
+            )
+            .map((execution) => (
+              <article
+                key={execution.id}
+                className="min-w-0 space-y-1 rounded-md border p-3 text-sm"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <strong className="break-words">
+                    {workUnits.find((unit) => unit.id === execution.work_unit_id)?.title ??
+                      (execution.work_unit_id
+                        ? `WorkUnit ${execution.work_unit_id.slice(0, 8)}`
+                        : execution.role.replaceAll('_', ' '))}
+                  </strong>
+                  <time dateTime={execution.created_at} className="text-xs text-muted-foreground">
+                    {new Date(execution.created_at).toLocaleString()}
+                  </time>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline">{execution.status}</Badge>
+                  {typeof execution.executor_config_snapshot?.model === 'string' ? (
+                    <span>{execution.executor_config_snapshot.model}</span>
+                  ) : null}
+                  {execution.work_unit_id ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setFocusedTaskRoleId(null)
+                        setFocusedWorkUnitId(execution.work_unit_id)
+                        setActiveTab('work')
+                      }}
+                    >
+                      View work
+                    </Button>
+                  ) : null}
+                  <span>
+                    {task.task_roles.find((role) => role.role === execution.role)?.configuration
+                      .display_label ?? execution.role.replaceAll('_', ' ')}
+                  </span>
+                  <details className="ml-auto text-xs text-muted-foreground">
+                    <summary className="cursor-pointer">Technical references</summary>
+                    <div className="mt-1 space-y-1 break-all">
+                      <p>Execution {execution.id}</p>
+                      {execution.after_sha ? <p>Result · {execution.after_sha}</p> : null}
+                      {execution.error ? <p>{execution.error}</p> : null}
+                      <p>
+                        Actor {execution.actor_ref?.kind ?? 'unavailable'}:
+                        {execution.actor_ref?.id ?? 'unavailable'}
+                      </p>
+                      <p>
+                        Harness session {execution.harness_session_id ?? 'none'} · Workspace{' '}
+                        {execution.workspace_id ?? 'none'}
+                      </p>
+                    </div>
+                  </details>
+                </div>
+              </article>
+            ))}
+          {older.isError ? <p role="alert">Earlier activity could not be loaded.</p> : null}
+          {firstCursor && (!older.data || older.hasNextPage) ? (
+            <Button
+              variant="outline"
+              disabled={older.isFetching}
+              onClick={() => void older.fetchNextPage()}
+            >
+              {older.isFetching ? 'Loading activity…' : 'Load earlier activity'}
+            </Button>
+          ) : null}
+          {executionsQuery.isError ? (
+            <p role="alert">Could not load activity.</p>
+          ) : executions.length === 0 && !executionsQuery.isLoading ? (
             <p className="text-sm text-muted-foreground">No Execution records are available.</p>
           ) : null}
         </section>
       ) : null}
 
-      {activeTab === 'artifacts' ? <TaskArtifactsPanel taskId={task.id} /> : null}
+      {activeTab === 'artifacts' ? (
+        <div className="space-y-4">
+          <TaskReviewContextPanel key={task.id} task={task} canManage={canManageAutonomy} />
+          <TaskArtifactsPanel taskId={task.id} />
+        </div>
+      ) : null}
 
       {activeTab === 'review' ? (
         <section className="space-y-4">
           <TaskReviewCoveragePanel
             taskId={task.id}
+            focusedCheckpointId={focusedCheckpointId}
+            workUnitsState={workUnitsState}
+            workUnits={workUnits}
+            agents={agents}
+            members={members}
+            daemons={daemons}
+            coordination={coordinationQuery.data}
+            onOpenWorkUnit={(id) => {
+              setFocusedTaskRoleId(null)
+              setFocusedWorkUnitId(id)
+              setActiveTab('work')
+            }}
+            onOpenSavedAnswer={() => {
+              setActiveTab('overview')
+              requestAnimationFrame(() => openTaskControl('task-human-decisions'))
+            }}
+            canManage={canManageAutonomy}
             projectPolicy={projectQuery.data?.default_review_policy ?? null}
+          />
+          <details id="task-review-budget" className="rounded-lg border p-4">
+            <summary>Review policy and budget</summary>
+            <ReviewPolicyEditor
+              key={task.id}
+              projectId={task.project_id}
+              taskId={task.id}
+              canManage={canManageAutonomy}
+              reviewerRoles={task.task_roles
+                .filter((role) => role.configuration.capabilities.includes('formal_review'))
+                .map((role) => role.role)}
+            />
+          </details>
+          <TaskReviewFindingsPanel
+            taskId={task.id}
+            onOpenInputs={() => {
+              setFindingId(null)
+              setActiveTab('overview')
+              window.history.replaceState(window.history.state, '', '#task-review-inputs')
+              requestAnimationFrame(() => openTaskControl('task-review-inputs'))
+            }}
+            focusedFindingId={findingFromHash() ? findingId : null}
           />
           <div className="rounded-lg border p-4">
             <h2 className="font-semibold">Review Executions</h2>
@@ -1254,7 +1808,9 @@ export function TaskDetailPage({
                 </details>
               </article>
             ))}
-            {!reviewLinesQuery.isLoading && (reviewLinesQuery.data?.length ?? 0) === 0 ? (
+            {!reviewLinesQuery.isLoading &&
+            !reviewLinesQuery.isError &&
+            (reviewLinesQuery.data?.length ?? 0) === 0 ? (
               <p className="text-sm text-muted-foreground">
                 No durable review line is recorded yet.
               </p>
@@ -1328,13 +1884,22 @@ export function TaskDetailPage({
               />
             </div>
           ))}
-          {!reviewsQuery.isLoading && reviews.length === 0 ? (
+          {!reviewsQuery.isLoading && !reviewsQuery.isError && reviews.length === 0 ? (
             <p className="rounded-lg border p-4 text-sm text-muted-foreground">
               No Review Execution is recorded.
             </p>
           ) : null}
           <section className="space-y-2 rounded-lg border p-4">
             <h3 className="font-semibold">ValidationRuns and Evidence</h3>
+            {validationsQuery.isLoading ? <p role="status">Loading validation evidence…</p> : null}
+            {validationsQuery.isError ? (
+              <p role="alert" className="text-sm text-destructive">
+                Validation evidence could not be loaded.{' '}
+                <Button size="sm" variant="outline" onClick={() => void validationsQuery.refetch()}>
+                  Retry validation evidence
+                </Button>
+              </p>
+            ) : null}
             {validations.map((run) => (
               <article key={run.id} className="space-y-1 rounded border p-3 text-xs">
                 <div className="flex flex-wrap gap-2">
@@ -1359,7 +1924,9 @@ export function TaskDetailPage({
                 </details>
               </article>
             ))}
-            {validations.length === 0 ? (
+            {!validationsQuery.isLoading &&
+            !validationsQuery.isError &&
+            validations.length === 0 ? (
               <p className="text-sm text-muted-foreground">No ValidationRun is recorded.</p>
             ) : null}
           </section>
@@ -1371,6 +1938,15 @@ export function TaskDetailPage({
       {activeTab === 'history' ? (
         <section className="space-y-3 rounded-lg border p-4">
           <h2 className="font-semibold">TaskLifecycle transition facts</h2>
+          {transitionsQuery.isLoading ? <p role="status">Loading Task history…</p> : null}
+          {transitionsQuery.isError ? (
+            <p role="alert" className="text-sm text-destructive">
+              Task history could not be loaded.{' '}
+              <Button size="sm" variant="outline" onClick={() => void transitionsQuery.refetch()}>
+                Retry Task history
+              </Button>
+            </p>
+          ) : null}
           {(transitionsQuery.data ?? []).map((fact) => (
             <article key={fact.id} className="space-y-1 rounded-md border p-3 text-sm">
               <div className="flex flex-wrap gap-2">
@@ -1393,13 +1969,16 @@ export function TaskDetailPage({
               <p className="text-xs text-muted-foreground">{fact.created_at}</p>
             </article>
           ))}
-          {(transitionsQuery.data?.length ?? 0) === 0 ? (
+          {!transitionsQuery.isLoading &&
+          !transitionsQuery.isError &&
+          (transitionsQuery.data?.length ?? 0) === 0 ? (
             <p className="text-sm text-muted-foreground">No lifecycle transitions are recorded.</p>
           ) : null}
         </section>
       ) : null}
     </main>
   )
+  return <RepositoryCatalogProvider projectId={task.project_id}>{page}</RepositoryCatalogProvider>
 }
 
 export function ReviewExecutionCard({

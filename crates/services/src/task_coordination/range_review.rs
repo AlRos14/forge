@@ -48,16 +48,73 @@ fn db_disposition(disposition: api_types::TaskReviewDisposition) -> ReviewFindin
         api_types::TaskReviewDisposition::Recheck => ReviewFindingDisposition::Recheck,
         api_types::TaskReviewDisposition::Human => ReviewFindingDisposition::Human,
         api_types::TaskReviewDisposition::Defer => ReviewFindingDisposition::Defer,
+        api_types::TaskReviewDisposition::WaitForEvidence => {
+            ReviewFindingDisposition::WaitForEvidence
+        }
+        api_types::TaskReviewDisposition::WaitForDesign => ReviewFindingDisposition::WaitForDesign,
     }
 }
 
 fn disposition_rank(disposition: api_types::TaskReviewDisposition) -> u8 {
     match disposition {
         api_types::TaskReviewDisposition::Defer => 0,
-        api_types::TaskReviewDisposition::Recheck => 1,
-        api_types::TaskReviewDisposition::Correct => 2,
-        api_types::TaskReviewDisposition::Human => 3,
+        api_types::TaskReviewDisposition::WaitForEvidence => 1,
+        api_types::TaskReviewDisposition::WaitForDesign => 2,
+        api_types::TaskReviewDisposition::Recheck => 3,
+        api_types::TaskReviewDisposition::Correct => 4,
+        api_types::TaskReviewDisposition::Human => 5,
     }
+}
+
+/// A later report may repeat the exact unresolved input. Never turn a
+/// current hold or missing prerequisite into speculative work. New defects
+/// use their own IDs. The writer validates the exact hold again at commit.
+fn retain_range_prerequisite(decision: &mut RangeFindingDecisionV3, finding: &Value) -> Result<()> {
+    use api_types::TaskReviewDisposition as Route;
+    if finding["keep_open"] == true {
+        decision.disposition = Route::Human;
+        decision.rationale =
+            "The existing Human decision to keep this finding open still applies.".to_owned();
+        decision.instructions.clear();
+    } else if let Some(wait) = finding.get("waiting").filter(|w| !w.is_null()) {
+        // An independent search may establish a specific missing permission.
+        // Asking for that authority never grants it or schedules a correction.
+        if wait["searched"] == true && decision.disposition == Route::Human {
+            return Ok(());
+        }
+        decision.disposition = match wait["disposition"].as_str() {
+            Some("wait_for_evidence") => Route::WaitForEvidence,
+            Some("wait_for_design") => Route::WaitForDesign,
+            _ => return Err(invalid_plan("unknown range prerequisite")),
+        };
+        decision.instructions = wait["resume_when"]
+            .as_str()
+            .ok_or_else(|| invalid_plan("missing range resume condition"))?
+            .to_owned();
+        decision.rationale = decision.instructions.clone();
+        if wait["unchanged_inputs"] == true {
+            decision.rationale = crate::task_rework::recurrence::UNCHANGED.to_owned();
+        }
+    } else if (decision.disposition == Route::Recheck
+        && finding["recurrence"]["rechecked_unchanged"] == true)
+        || (decision.disposition == Route::Correct
+            && finding["recurrence"]["unchanged_corrections"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 2)
+    {
+        decision.disposition = Route::WaitForEvidence;
+        decision.rationale = crate::task_rework::recurrence::UNCHANGED.to_owned();
+        decision.instructions = "Resume with a changed integrated range or attach new evidence reproducing this finding to the review context. The team must verify the failing case and a valid control before another attempt.".to_owned();
+    }
+    if decision.disposition.is_wait()
+        && (decision.instructions.trim().is_empty() || decision.instructions.len() > 1024)
+    {
+        return Err(invalid_plan(
+            "a range wait requires a concrete resume condition of 1 to 1024 bytes",
+        ));
+    }
+    Ok(())
 }
 
 impl TaskCoordinationService {
@@ -204,14 +261,52 @@ impl TaskCoordinationService {
                 _ => {}
             }
         }
-        if actual_human != expected_human || actual_correct != expected_correct {
+        if !expected_human.is_subset(&actual_human) || actual_correct != expected_correct {
             return Err(output_not_permitted(
                 "the Human decision finding set no longer matches persisted range triage",
             ));
         }
+        let report = ReviewRangeReportRepo::get_review_range_report(&*self.db, report_id)
+            .await?
+            .filter(|report| {
+                report.task_id == request.task_id && report.report_digest == report_digest
+            })
+            .ok_or_else(|| ServiceError::not_found("ReviewRangeReport", report_id.to_owned()))?;
+        let rework = crate::task_rework::TaskReworkService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.event_bus),
+        );
+        let mut human_findings = Vec::with_capacity(actual_human.len());
+        for finding_id in &actual_human {
+            let finding = ReviewLedgerRepo::get_review_finding(&*self.db, finding_id)
+                .await?
+                .filter(|finding| {
+                    finding.task_id == request.task_id && finding.repo_id == report.repo_id
+                })
+                .ok_or_else(|| {
+                    output_not_permitted(
+                        "persisted Human range triage finding is missing from the exact report",
+                    )
+                })?;
+            human_findings.push(finding);
+        }
+        let held_now = rework
+            .held_human_findings(paused, &report, &human_findings)
+            .await?;
+        let held_now_ids = held_now.keys().cloned().collect::<BTreeSet<_>>();
+        if actual_human.iter().any(|finding_id| {
+            !expected_human.contains(finding_id) && !held_now_ids.contains(finding_id)
+        }) {
+            return Err(output_not_permitted(
+                "the range Human decision no longer covers every Human-routed finding",
+            ));
+        }
+        // An explicit new Human answer applies to its exact bound set. A prior
+        // hold must never subtract findings from a subsequent `correct` answer.
+        let answerable = expected_human.clone();
         let mut selected = expected_correct;
         if answered_option_id == "correct" {
-            selected.extend(expected_human);
+            selected.extend(answerable.iter().cloned());
         }
         let user_id = decision.answered_by_user_id.as_deref().ok_or_else(|| {
             output_not_permitted("range Human decision has no authenticated answerer")
@@ -253,17 +348,12 @@ impl TaskCoordinationService {
             let lifecycle = TaskLifecycleRepo::get_task_lifecycle(&*self.db, &task.id)
                 .await?
                 .ok_or_else(|| ServiceError::not_found("task lifecycle", task.id.clone()))?;
-            let report = ReviewRangeReportRepo::get_review_range_report(&*self.db, report_id)
-                .await?
-                .ok_or_else(|| {
-                    ServiceError::not_found("ReviewRangeReport", report_id.to_owned())
-                })?;
             let review_work_unit =
                 db::WorkUnitRepo::get_by_id(&*self.db, &report.review_work_unit_id)
                     .await?
                     .filter(|unit| unit.task_id == task.id)
                     .ok_or_else(|| invalid_plan("range ReviewReport WorkUnit is missing"))?;
-            let instructions = selected
+            let mut instructions = selected
                 .iter()
                 .map(|id| {
                     format!(
@@ -275,37 +365,56 @@ impl TaskCoordinationService {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let result = crate::task_rework::TaskReworkService::new(
-                Arc::clone(&self.db),
-                Arc::clone(&self.event_bus),
-            )
-            .request_manual_range_rework_for_findings(
-                crate::collaboration_service::CollaborationActorSource::Human(user_id.to_owned()),
-                crate::task_rework::RequestReworkInput {
-                    task_id: task.id.clone(),
-                    expected_task_version: task.version,
-                    expected_lifecycle_version: lifecycle.version,
-                    review_report_artifact_id: report_id.to_owned(),
-                    reviewed_work_unit_id: review_work_unit.id,
-                    reviewed_work_unit_version: review_work_unit.version,
-                    correction_title: "Human-approved range correction".to_owned(),
-                    correction_scope: instructions,
-                    correction_role_id: String::new(),
-                    correction_actor: None,
-                    review_title: String::new(),
-                    review_scope: String::new(),
-                    review_actor: None,
-                    idempotency_key: format!("human-decision:{}", decision.id),
-                    expected_source_configuration_json: None,
-                },
-                Some(selected),
-            )
-            .await?;
+            if let Some(note) = decision
+                .answer_note
+                .as_deref()
+                .filter(|note| !note.trim().is_empty())
+            {
+                instructions.push_str(&format!(
+                    "\n\nHuman decision instructions ({}):\n{note}\n\nThese instructions do not widen the Task's authorized scope or external-action permissions.",
+                    decision.id,
+                ));
+            }
+            let result = rework
+                .request_manual_range_rework_for_findings(
+                    crate::collaboration_service::CollaborationActorSource::Human(
+                        user_id.to_owned(),
+                    ),
+                    crate::task_rework::RequestReworkInput {
+                        task_id: task.id.clone(),
+                        expected_task_version: task.version,
+                        expected_lifecycle_version: lifecycle.version,
+                        review_report_artifact_id: report_id.to_owned(),
+                        reviewed_work_unit_id: review_work_unit.id,
+                        reviewed_work_unit_version: review_work_unit.version,
+                        correction_title: "Human-approved range correction".to_owned(),
+                        correction_scope: instructions,
+                        correction_role_id: String::new(),
+                        correction_actor: None,
+                        review_title: String::new(),
+                        review_scope: String::new(),
+                        review_actor: None,
+                        idempotency_key: format!("human-decision:{}", decision.id),
+                        expected_source_configuration_json: None,
+                    },
+                    Some(selected),
+                    Some((
+                        db::ReviewCorrectionBatchSource::HumanDecisionCorrect,
+                        decision.id.clone(),
+                    )),
+                )
+                .await?;
             correction_work_units = result
                 .correction_work_units
-                .into_iter()
-                .map(|unit| unit.id)
+                .iter()
+                .map(|unit| unit.id.clone())
                 .collect();
+        }
+        if answered_option_id == "keep_open" && !answerable.is_empty() {
+            let answerable_ids = answerable.iter().cloned().collect::<Vec<_>>();
+            rework
+                .ensure_keep_open_holds_for_decision(decision, &report, &answerable_ids)
+                .await?;
         }
 
         let now = now_rfc3339();
@@ -367,7 +476,7 @@ impl TaskCoordinationService {
                 "the range ReviewFindings output exceeds 64 KiB",
             ));
         }
-        let response: RangeReviewDecisionV3 = serde_json::from_str(output).map_err(|_| {
+        let mut response: RangeReviewDecisionV3 = serde_json::from_str(output).map_err(|_| {
             invalid_plan("range ReviewFindings requires its schema 3 typed JSON envelope")
         })?;
         if response.schema_version != 3
@@ -434,7 +543,14 @@ impl TaskCoordinationService {
             expected.insert(id.to_owned(), (severity.to_owned(), ordinal));
         }
         let mut decisions = BTreeMap::<String, RangeFindingDecisionV3>::new();
-        for decision in response.range_review.findings.iter().cloned() {
+        for decision in &mut response.range_review.findings {
+            let finding = required
+                .iter()
+                .find(|value| value["finding_id"].as_str() == Some(decision.finding_id.as_str()))
+                .ok_or_else(|| {
+                    invalid_plan("range triage names a finding outside its exact context")
+                })?;
+            retain_range_prerequisite(decision, finding)?;
             let Some((severity, _)) = expected.get(&decision.finding_id) else {
                 return Err(invalid_plan(
                     "range triage names a finding outside its exact context",
@@ -477,7 +593,7 @@ impl TaskCoordinationService {
 
         let coordination = self.require_coordination(&request.task_id).await?;
         let envelope = self.envelope(&coordination)?;
-        let outputs =
+        let mut outputs =
             coordinator_outputs::parse_outputs(response.outputs, &envelope, allowed_outputs)
                 .map_err(ServiceError::from)?;
         if outputs.iter().any(|output| {
@@ -498,7 +614,30 @@ impl TaskCoordinationService {
                     .map(|decision| (*ordinal, decision.clone()))
             })
             .collect::<Vec<_>>();
-        let human_finding_ids = ordered
+        let waiting = ordered
+            .iter()
+            .any(|(_, decision)| decision.disposition.is_wait());
+        let held = required.iter().any(|finding| finding["keep_open"] == true);
+        if waiting
+            && ordered.iter().any(|(_, d)| {
+                d.disposition.is_wait() && d.rationale == crate::task_rework::recurrence::UNCHANGED
+            })
+        {
+            outputs.retain(|output| {
+                !matches!(output, CoordinatorOutput::RequestRangeReview(r)
+                if Some(r.repo_id.as_str()) == context["range"]["repo_id"].as_str())
+            });
+        }
+        if (waiting || held)
+            && outputs
+                .iter()
+                .any(|output| matches!(output, CoordinatorOutput::RequestRangeReview(_)))
+        {
+            return Err(output_not_permitted(
+                "a prerequisite wait cannot request another range review",
+            ));
+        }
+        let all_human_finding_ids = ordered
             .iter()
             .filter(|(_, decision)| decision.disposition == api_types::TaskReviewDisposition::Human)
             .map(|(_, decision)| decision.finding_id.clone())
@@ -526,6 +665,58 @@ impl TaskCoordinationService {
             .await?
             .ok_or_else(|| ServiceError::not_found("ReviewRangeReport", report_id.to_owned()))?;
         let now = now_rfc3339();
+        let rework = crate::task_rework::TaskReworkService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.event_bus),
+        );
+        let mut held_findings = BTreeMap::new();
+        if !all_human_finding_ids.is_empty() {
+            let mut human_findings = Vec::with_capacity(all_human_finding_ids.len());
+            for finding_id in &all_human_finding_ids {
+                let finding = ReviewLedgerRepo::get_review_finding(&*self.db, finding_id)
+                    .await?
+                    .filter(|finding| {
+                        finding.task_id == request.task_id && finding.repo_id == report.repo_id
+                    })
+                    .ok_or_else(|| {
+                        invalid_plan("Human-routed range finding is missing from the exact report")
+                    })?;
+                human_findings.push(finding);
+            }
+            held_findings = rework
+                .held_human_findings(request, &report, &human_findings)
+                .await?;
+        }
+        if required.iter().any(|finding| {
+            finding["keep_open"] == true
+                && finding["finding_id"]
+                    .as_str()
+                    .is_some_and(|id| decisions.contains_key(id) && !held_findings.contains_key(id))
+        }) {
+            return Err(invalid_plan(
+                "the current keep-open decision changed during triage",
+            ));
+        }
+        let held_human_ids = held_findings.keys().cloned().collect::<BTreeSet<_>>();
+        let human_finding_ids = all_human_finding_ids
+            .iter()
+            .filter(|finding_id| !held_human_ids.contains(*finding_id))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut hold_uses = Vec::with_capacity(held_findings.len());
+        for (finding_id, hold) in &held_findings {
+            hold_uses.push(db::CreateReviewFindingHoldUse {
+                id: db::new_uuid_v4(),
+                hold_id: hold.id.clone(),
+                task_id: request.task_id.clone(),
+                request_id: request.id.clone(),
+                report_artifact_id: report_id.to_owned(),
+                execution_id: execution.id.clone(),
+                authorization_version: request.authorization_version,
+                finding_id: finding_id.clone(),
+                created_at: now.clone(),
+            });
+        }
         let finding_rows = ordered
             .iter()
             .map(|(_, decision)| ReviewFindingTriage {
@@ -544,11 +735,9 @@ impl TaskCoordinationService {
         let has_correct = ordered
             .iter()
             .any(|(_, decision)| decision.disposition == api_types::TaskReviewDisposition::Correct);
-        let corrections = if has_correct && human_finding_ids.is_empty() {
-            Some(
-                self.build_range_corrections(request, execution, &report, &context, &ordered, &now)
-                    .await?,
-            )
+        let corrections = if has_correct {
+            self.build_range_corrections(request, execution, &report, &context, &ordered, &now)
+                .await?
         } else {
             None
         };
@@ -586,22 +775,14 @@ impl TaskCoordinationService {
                 "correct": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Correct).count(),
                 "recheck": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Recheck).count(),
                 "human": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Human).count(),
+                "held_human": held_human_ids.len(),
+                "wait_for_evidence": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::WaitForEvidence).count(),
+                "wait_for_design": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::WaitForDesign).count(),
                 "defer": finding_rows.iter().filter(|row| row.disposition == ReviewFindingDisposition::Defer).count(),
             }),
             &now,
         );
         let events = vec![event.clone()];
-        let mut published_events = events.clone();
-        if let Some(recheck) = recheck.as_ref() {
-            published_events.extend(recheck.events.iter().cloned());
-        }
-        if let Some(corrections) = corrections.as_ref() {
-            published_events.extend(corrections.events.iter().cloned());
-        }
-        let event_dedupe_keys = published_events
-            .iter()
-            .map(|event| event.dedupe_key.clone().unwrap_or_else(|| event.id.clone()))
-            .collect::<Vec<_>>();
         let fresh_request =
             TaskCoordinationRepo::get_task_coordination_request(&*self.db, &request.id)
                 .await?
@@ -613,7 +794,7 @@ impl TaskCoordinationService {
                 .ok_or_else(|| {
                     invalid_plan("range triage request is no longer running on this Execution")
                 })?;
-        let write = ApplyReviewTriage {
+        let mut write = ApplyReviewTriage {
             aggregate: CreateTaskReviewTriage {
                 review_report_artifact_id: report_id.to_owned(),
                 task_id: request.task_id.clone(),
@@ -622,12 +803,19 @@ impl TaskCoordinationService {
                 authorization_version: request.authorization_version,
                 disposition: db_disposition(aggregate_disposition),
                 rationale: aggregate_rationale,
-                instructions: String::new(),
+                instructions: ordered
+                    .iter()
+                    .find(|(_, d)| {
+                        d.disposition == aggregate_disposition && d.disposition.is_wait()
+                    })
+                    .map(|(_, d)| d.instructions.clone())
+                    .unwrap_or_default(),
                 decision_digest,
                 review_work_unit_id: Some(report.review_work_unit_id.clone()),
-                created_at: now,
+                created_at: now.clone(),
             },
             findings: finding_rows,
+            hold_uses,
             corrections,
             recheck,
             expected_request_version: fresh_request.version,
@@ -655,6 +843,18 @@ impl TaskCoordinationService {
                     "; {} more are included in the linked report.",
                     human_finding_ids.len() - listed
                 ));
+            }
+            let mut human_finding_digests = serde_json::Map::new();
+            for finding_id in &human_finding_ids {
+                let finding = ReviewLedgerRepo::get_review_finding(&*self.db, finding_id)
+                    .await?
+                    .filter(|finding| {
+                        finding.task_id == request.task_id && finding.repo_id == report.repo_id
+                    })
+                    .ok_or_else(|| {
+                        invalid_plan("Human-routed range finding is missing from the exact report")
+                    })?;
+                human_finding_digests.insert(finding_id.clone(), serde_json::json!(finding.digest));
             }
             let ask = crate::coordinator_outputs::AskHumanOutput {
                 question,
@@ -700,6 +900,8 @@ impl TaskCoordinationService {
                                 "review_report_artifact_id": report_id,
                                 "report_digest": report_digest,
                                 "human_finding_ids": human_finding_ids,
+                                "human_finding_digests": human_finding_digests,
+                                "held_human_finding_ids": held_human_ids.iter().cloned().collect::<Vec<_>>(),
                                 "correct_finding_ids": correct_finding_ids,
                             }),
                         },
@@ -710,10 +912,50 @@ impl TaskCoordinationService {
         let write_result = async {
             self.apply_request_range_review_outputs(request, execution, &outputs)
                 .await?;
-            ReviewLedgerRepo::apply_review_triage(&*self.db, write).await?;
-            Ok::<(), ServiceError>(())
+            // A concurrent triage may win the pending-owner fence after our
+            // preflight. Rebuild the correction set from durable ownership and
+            // retry the same triage receipt. The frozen response is never lost,
+            // no rework round is consumed, and the deferred finding remains in
+            // its exact triage row for later current-report recovery.
+            for attempt in 0..4 {
+                match ReviewLedgerRepo::apply_review_triage(&*self.db, write.clone()).await {
+                    Ok(()) => return Ok::<(), ServiceError>(()),
+                    Err(db::DbError::ReviewCorrectionOwnerActive) if attempt < 3 => {
+                        write.corrections = Box::pin(self.build_range_corrections(
+                            request, execution, &report, &context, &ordered, &now,
+                        ))
+                        .await?;
+                    }
+                    Err(db::DbError::ReviewCorrectionOwnerActive) => {
+                        // Preserve the completed triage as the durable deferral
+                        // even if another owner keeps winning the fence. Recovery
+                        // materializes from these exact rows when the owner clears.
+                        tracing::warn!(
+                            task_id = %request.task_id,
+                            review_report_artifact_id = %report_id,
+                            "range triage deferred its correction set after repeated concurrent owner fences"
+                        );
+                        write.corrections = None;
+                        ReviewLedgerRepo::apply_review_triage(&*self.db, write.clone()).await?;
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(())
         }
         .await;
+        let mut published_events = write.events.clone();
+        if let Some(recheck) = write.recheck.as_ref() {
+            published_events.extend(recheck.events.iter().cloned());
+        }
+        if let Some(corrections) = write.corrections.as_ref() {
+            published_events.extend(corrections.events.iter().cloned());
+        }
+        let event_dedupe_keys = published_events
+            .iter()
+            .map(|event| event.dedupe_key.clone().unwrap_or_else(|| event.id.clone()))
+            .collect::<Vec<_>>();
         if let (Err(error), Some(raised)) = (&write_result, raised.as_ref()) {
             let paused = matches!(
                 error,
@@ -745,7 +987,409 @@ impl TaskCoordinationService {
             self.apply_propose_replan(request, execution, output)
                 .await?;
         }
+        if let Err(error) = human_decisions
+            .reconcile_redundant_range_human_decisions(&request.task_id, 100)
+            .await
+        {
+            tracing::warn!(
+                task_id = request.task_id,
+                %error,
+                "redundant range Human question reconciliation remains pending"
+            );
+        }
         Ok(())
+    }
+
+    /// Recover a range report that was already triaged under the old mixed
+    /// behavior: materialize missing correct-finding corrections from the
+    /// persisted schema-3 triage (no model rerun, no coordination turn) and
+    /// reuse valid prior keep_open holds. A redundant still-open Human question
+    /// is superseded only through the explicit HumanDecision domain operation
+    /// and only when every Human ID in its binding has a valid hold.
+    pub(super) async fn recover_triaged_range_reports(&self, limit: i64) -> Result<usize> {
+        // A held question can outlive its report HEAD and need no correction.
+        // Only rebuild work for reports the correction writer can still admit.
+        let rows = sqlx::query(
+            "SELECT triage.review_report_artifact_id, triage.task_id
+             FROM task_review_triage triage
+             JOIN review_range_question_reconciliation_source source
+               ON source.report_artifact_id = triage.review_report_artifact_id
+              AND source.task_id = triage.task_id
+              AND source.execution_id = triage.execution_id
+              AND source.authorization_version = triage.authorization_version
+             WHERE triage.disposition = 'human'
+               AND (
+                   EXISTS (
+                       SELECT 1 FROM human_decision_request decision
+                       WHERE decision.task_id = source.task_id AND decision.state = 'open'
+                         AND decision.source_kind = 'coordination_request'
+                         AND decision.source_id = source.request_id
+                         AND decision.authorization_version = source.authorization_version
+                         AND json_array_length(decision.resume_binding_json,
+                                               '$.source_subject.human_finding_ids') > 0
+                         AND NOT EXISTS (
+                             SELECT 1 FROM json_each(decision.resume_binding_json,
+                                                     '$.source_subject.human_finding_ids') named
+                             WHERE NOT EXISTS (
+                                 SELECT 1 FROM review_finding_hold_current hold
+                                 WHERE hold.finding_id = named.value AND hold.task_id = source.task_id
+                                   AND hold.repo_id = source.repo_id
+                             )
+                         )
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM review_finding_triage correct_triage
+                       JOIN review_range_correction_request_current current_source
+                         ON current_source.request_id = correct_triage.request_id
+                       WHERE correct_triage.request_id = source.request_id
+                         AND correct_triage.disposition = 'correct'
+                         AND NOT EXISTS (
+                             SELECT 1 FROM review_correction_link link
+                             WHERE link.report_artifact_id = correct_triage.report_artifact_id
+                               AND link.task_id = correct_triage.task_id
+                               AND link.finding_id = correct_triage.finding_id
+                         )
+                   )
+               )
+             ORDER BY triage.created_at, triage.review_report_artifact_id
+             LIMIT ?",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut recovered = 0;
+        for row in rows {
+            let task_id: String = row.try_get("task_id")?;
+            let report_id: String = row.try_get("review_report_artifact_id")?;
+            match self
+                .recover_triaged_range_report(&task_id, &report_id)
+                .await
+            {
+                Ok(true) => recovered += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        task_id,
+                        review_report_artifact_id = report_id,
+                        %error,
+                        "triaged range recovery remains pending after a source-local error"
+                    );
+                }
+            }
+        }
+        Ok(recovered)
+    }
+
+    pub(super) async fn recover_triaged_range_report(
+        &self,
+        task_id: &str,
+        report_id: &str,
+    ) -> Result<bool> {
+        let request_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT triage.request_id FROM review_finding_triage triage
+             JOIN task_coordination_request request
+               ON request.id = triage.request_id AND request.task_id = triage.task_id
+             WHERE triage.report_artifact_id = ? AND triage.task_id = ?
+               AND request.kind = 'review_findings' AND request.state = 'triaged'
+             ORDER BY triage.request_id",
+        )
+        .bind(report_id)
+        .bind(task_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let [request_id] = request_ids.as_slice() else {
+            return Ok(false);
+        };
+        let Some(request) =
+            TaskCoordinationRepo::get_task_coordination_request(&*self.db, request_id)
+                .await?
+                .filter(|request| request.task_id == task_id)
+        else {
+            return Ok(false);
+        };
+        let triage: (String, i64, String) = sqlx::query_as(
+            "SELECT execution_id, authorization_version, decision_digest
+             FROM task_review_triage
+             WHERE review_report_artifact_id = ? AND task_id = ?",
+        )
+        .bind(report_id)
+        .bind(task_id)
+        .fetch_one(self.db.pool())
+        .await?;
+        if triage.1 != request.authorization_version {
+            return Ok(false);
+        }
+        let Some(execution) = db::ExecutionRepo::get_by_id(&*self.db, &triage.0).await? else {
+            return Ok(false);
+        };
+        if execution.task_id != task_id || execution.actor_ref().is_none() {
+            return Ok(false);
+        }
+        let Some(report) = ReviewRangeReportRepo::get_review_range_report(&*self.db, report_id)
+            .await?
+            .filter(|report| report.task_id == task_id)
+        else {
+            return Ok(false);
+        };
+        let rework = crate::task_rework::TaskReworkService::new(
+            Arc::clone(&self.db),
+            Arc::clone(&self.event_bus),
+        );
+        let context = rework.exact_review_findings_context(&request).await?;
+        let context_findings = context
+            .get("findings")
+            .and_then(Value::as_array)
+            .ok_or_else(|| invalid_plan("recovery range context has no findings"))?;
+        let rows = sqlx::query(
+            "SELECT finding_id, disposition, rationale, instructions
+             FROM review_finding_triage
+             WHERE request_id = ? AND task_id = ? AND report_artifact_id = ?
+               AND execution_id = ? AND authorization_version = ?
+             ORDER BY finding_id",
+        )
+        .bind(&request.id)
+        .bind(task_id)
+        .bind(report_id)
+        .bind(&triage.0)
+        .bind(triage.1)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut ordered = Vec::with_capacity(rows.len());
+        let mut human_findings = Vec::new();
+        let mut missing_correct = BTreeSet::new();
+        for row in rows {
+            let finding_id: String = row.try_get("finding_id")?;
+            let disposition: String = row.try_get("disposition")?;
+            let rationale: String = row.try_get("rationale")?;
+            let instructions: String = row.try_get("instructions")?;
+            let finding = context_findings
+                .iter()
+                .find(|finding| {
+                    finding.get("finding_id").and_then(Value::as_str) == Some(finding_id.as_str())
+                })
+                .ok_or_else(|| {
+                    invalid_plan("recovered triage finding is absent from its exact context")
+                })?;
+            let ordinal = finding
+                .get("ordinal")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| invalid_plan("recovered triage finding has no ordinal"))?;
+            let disposition = match disposition.as_str() {
+                "correct" => api_types::TaskReviewDisposition::Correct,
+                "recheck" => api_types::TaskReviewDisposition::Recheck,
+                "human" => api_types::TaskReviewDisposition::Human,
+                "defer" => api_types::TaskReviewDisposition::Defer,
+                _ => return Err(invalid_plan("recovered triage disposition is invalid")),
+            };
+            if disposition == api_types::TaskReviewDisposition::Human {
+                let finding = ReviewLedgerRepo::get_review_finding(&*self.db, &finding_id)
+                    .await?
+                    .filter(|finding| {
+                        finding.task_id == task_id && finding.repo_id == report.repo_id
+                    })
+                    .ok_or_else(|| {
+                        invalid_plan("recovered Human finding is missing from the exact report")
+                    })?;
+                human_findings.push(finding);
+            }
+            if disposition == api_types::TaskReviewDisposition::Correct {
+                let linked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM review_correction_link
+                     WHERE report_artifact_id = ? AND task_id = ? AND finding_id = ?)",
+                )
+                .bind(report_id)
+                .bind(task_id)
+                .bind(&finding_id)
+                .fetch_one(self.db.pool())
+                .await?;
+                if !linked {
+                    missing_correct.insert(finding_id.clone());
+                }
+            }
+            ordered.push((
+                ordinal,
+                RangeFindingDecisionV3 {
+                    finding_id,
+                    disposition,
+                    rationale,
+                    instructions,
+                },
+            ));
+        }
+        ordered.sort_by_key(|(ordinal, _)| *ordinal);
+        let held = rework
+            .valid_range_holds(&request, &report, &human_findings)
+            .await?;
+        let mut changed = false;
+        let now = now_rfc3339();
+        for (finding_id, hold) in &held {
+            ReviewLedgerRepo::record_review_finding_hold_use(
+                &*self.db,
+                db::CreateReviewFindingHoldUse {
+                    id: db::new_uuid_v4(),
+                    hold_id: hold.id.clone(),
+                    task_id: task_id.to_owned(),
+                    request_id: request.id.clone(),
+                    report_artifact_id: report_id.to_owned(),
+                    execution_id: execution.id.clone(),
+                    authorization_version: request.authorization_version,
+                    finding_id: finding_id.clone(),
+                    created_at: now.clone(),
+                },
+            )
+            .await?;
+            changed = true;
+        }
+        // Retire duplicate questions before an independent correction can
+        // defer or fail. The writer checks every bound finding in one transaction.
+        let open_decisions = sqlx::query(
+            "SELECT id, version FROM human_decision_request
+             WHERE task_id = ? AND source_kind = 'coordination_request'
+               AND source_id = ? AND state = 'open'
+             ORDER BY created_at, id",
+        )
+        .bind(task_id)
+        .bind(&request.id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let human_decisions =
+            HumanDecisionService::new(Arc::clone(&self.db), Arc::clone(&self.event_bus));
+        for row in open_decisions {
+            let decision_id: String = row.try_get("id")?;
+            let version: i64 = row.try_get("version")?;
+            let Some(decision) =
+                db::HumanDecisionRepo::get_human_decision_request(&*self.db, &decision_id).await?
+            else {
+                continue;
+            };
+            let binding: ResumeBinding = serde_json::from_str(&decision.resume_binding_json)
+                .map_err(|_| invalid_plan("redundant Human decision binding is invalid"))?;
+            let human_ids = binding
+                .source_subject
+                .get("human_finding_ids")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<BTreeSet<_>>()
+                })
+                .unwrap_or_default();
+            if !human_ids.is_empty() && human_ids.iter().all(|id| held.contains_key(id)) {
+                human_decisions
+                    .supersede_held_range_decision(&decision.id, version)
+                    .await?;
+                changed = true;
+            }
+        }
+        if !missing_correct.is_empty() {
+            let current: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM review_range_correction_request_current
+                 WHERE request_id = ? AND task_id = ? AND report_artifact_id = ?)",
+            )
+            .bind(&request.id)
+            .bind(task_id)
+            .bind(report_id)
+            .fetch_one(self.db.pool())
+            .await?;
+            if !current {
+                return Ok(changed);
+            }
+            let corrections = ordered
+                .iter()
+                .filter(|(_, decision)| {
+                    decision.disposition == api_types::TaskReviewDisposition::Correct
+                        && missing_correct.contains(&decision.finding_id)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let built = self
+                .build_range_corrections(
+                    &request,
+                    &execution,
+                    &report,
+                    &context,
+                    &corrections,
+                    &now,
+                )
+                .await?;
+            if let Some(mut built) = built {
+                let round_exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM review_rework_round
+                 WHERE report_artifact_id = ? AND task_id = ?)",
+                )
+                .bind(report_id)
+                .bind(task_id)
+                .fetch_one(self.db.pool())
+                .await?;
+                if round_exists {
+                    let batch_id = db::new_uuid_v4();
+                    let finding_digest = sha256_hex(
+                        serde_json::to_string(&missing_correct.iter().cloned().collect::<Vec<_>>())
+                            .map_err(|error| ServiceError::invalid_operation(error.to_string()))?
+                            .as_bytes(),
+                    );
+                    for event in &mut built.events {
+                        if event.event_type == "task.rework_requested" {
+                            event.dedupe_key = Some(format!(
+                                "task.rework_requested:range-review:{}:{}",
+                                report_id, batch_id
+                            ));
+                        }
+                    }
+                    let work_unit_ids = built
+                        .work_units
+                        .iter()
+                        .map(|unit| unit.id.clone())
+                        .collect::<Vec<_>>();
+                    let actor = execution
+                        .actor_ref()
+                        .ok_or_else(|| invalid_plan("recovery Execution has no Actor"))?;
+                    match ReviewLedgerRepo::apply_review_correction_batch(
+                        &*self.db,
+                        db::ApplyReviewCorrectionBatch {
+                            batch: db::CreateReviewCorrectionBatch {
+                                id: batch_id,
+                                task_id: task_id.to_owned(),
+                                report_artifact_id: report_id.to_owned(),
+                                request_id: request.id.clone(),
+                                round: built.round.round,
+                                triage_execution_id: triage.0.clone(),
+                                triage_authorization_version: triage.1,
+                                triage_decision_digest: triage.2.clone(),
+                                source_kind: db::ReviewCorrectionBatchSource::RecoveryTriage,
+                                source_id: request.id.clone(),
+                                finding_ids: missing_correct.iter().cloned().collect(),
+                                work_unit_ids,
+                                idempotency_key: format!(
+                                    "recovery-range-correction:{report_id}:{finding_digest}"
+                                ),
+                                created_by: actor,
+                                created_at: now.clone(),
+                            },
+                            work_units: built.work_units,
+                            dependencies: built.dependencies,
+                            links: built.links,
+                            max_rework_rounds: built.max_rework_rounds,
+                            events: built.events,
+                        },
+                    )
+                    .await
+                    {
+                        Ok(_) => changed = true,
+                        Err(db::DbError::ReviewCorrectionOwnerActive) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                } else {
+                    match ReviewLedgerRepo::apply_review_corrections(&*self.db, built).await {
+                        Ok(_) => changed = true,
+                        Err(db::DbError::ReviewCorrectionOwnerActive) => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+        }
+        Ok(changed)
     }
 
     async fn build_range_corrections(
@@ -756,7 +1400,7 @@ impl TaskCoordinationService {
         context: &Value,
         ordered: &[(i64, RangeFindingDecisionV3)],
         now: &str,
-    ) -> Result<ApplyReviewCorrections> {
+    ) -> Result<Option<ApplyReviewCorrections>> {
         #[derive(Clone)]
         struct Group {
             repo_id: String,
@@ -780,10 +1424,42 @@ impl TaskCoordinationService {
             .iter()
             .map(|integration| (integration.id.as_str(), integration.started_at.as_str()))
             .collect::<BTreeMap<_, _>>();
+        let latest_integrated_head = rows
+            .integrations
+            .iter()
+            .filter(|integration| {
+                matches!(
+                    integration.outcome,
+                    WorkUnitRepositoryIntegrationOutcome::Success
+                        | WorkUnitRepositoryIntegrationOutcome::Unchanged
+                )
+            })
+            .max_by(|left, right| (&left.started_at, &left.id).cmp(&(&right.started_at, &right.id)))
+            .and_then(|integration| integration.target_after_sha.clone())
+            .ok_or_else(|| invalid_plan("range correction requires a current integrated HEAD"))?;
+        let report_head = crate::review_range::correction_barrier::reviewed_head(
+            &self.db,
+            &report.range_id,
+            &request.task_id,
+            &report.repo_id,
+        )
+        .await?
+        .ok_or_else(|| invalid_plan("range correction report has no reviewed HEAD"))?;
+        // Automatic triage may materialize only for the exact head it reviewed.
+        // A report left over after a later integration is stale; newer failing
+        // review evidence must be produced instead. Human-authorized historical
+        // recovery keeps its separate explicit path.
+        if report_head != latest_integrated_head {
+            return Ok(None);
+        }
+        let mut seen_findings = BTreeSet::new();
         let mut groups = BTreeMap::<(String, Option<String>), Group>::new();
         for (_, decision) in ordered.iter().filter(|(_, decision)| {
             decision.disposition == api_types::TaskReviewDisposition::Correct
         }) {
+            if !seen_findings.insert(decision.finding_id.clone()) {
+                continue;
+            }
             let finding = context_findings
                 .iter()
                 .find(|finding| {
@@ -791,6 +1467,17 @@ impl TaskCoordinationService {
                         == Some(decision.finding_id.as_str())
                 })
                 .ok_or_else(|| invalid_plan("corrected finding is absent from exact context"))?;
+            if crate::review_range::correction_barrier::existing_owner(
+                &self.db,
+                &request.task_id,
+                &report.repo_id,
+                &decision.finding_id,
+            )
+            .await?
+            .is_some()
+            {
+                continue;
+            }
             let locations = finding
                 .get("locations")
                 .and_then(Value::as_array)
@@ -860,27 +1547,24 @@ impl TaskCoordinationService {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
+            let mut instructions = decision.instructions.clone();
+            if let Some(count) = finding["recurrence"]["integrated_corrections"]
+                .as_u64()
+                .filter(|n| *n > 0)
+            {
+                instructions.push_str(&format!("\nRecurrence review ({count} earlier related integrations). Verify the common cause in the authorized scope. Treat cited lines as examples. Inspect sibling paths for the same invariant, distinguish independent causes and preserve other assigned work. Where related, repair the shared boundary once and prove the invariant across affected variants with a failing regression and a valid control through the actual validation path. Report the affected paths and evidence per finding or the exact missing input. Never substitute simulated external proof."));
+            }
             group.findings.push((
                 decision.finding_id.clone(),
                 title.to_owned(),
-                decision.instructions.clone(),
+                instructions,
                 path_lines,
             ));
         }
         if groups.is_empty() {
-            return Err(invalid_plan(
-                "correct dispositions produced no correction groups",
-            ));
+            return Ok(None);
         }
-        let base_commit = rows
-            .integrations
-            .iter()
-            .filter(|integration| {
-                integration.outcome == WorkUnitRepositoryIntegrationOutcome::Success
-            })
-            .max_by(|left, right| (&left.started_at, &left.id).cmp(&(&right.started_at, &right.id)))
-            .and_then(|integration| integration.target_after_sha.clone())
-            .ok_or_else(|| invalid_plan("range correction requires a current integrated HEAD"))?;
+        let base_commit = latest_integrated_head.clone();
         let roles = db::TaskRoleRepo::list_by_task(&*self.db, &request.task_id).await?;
         let memberships =
             db::RoleMembershipRepo::list_by_task(&*self.db, &request.task_id, false).await?;
@@ -987,7 +1671,7 @@ impl TaskCoordinationService {
                 .collect::<Vec<_>>()
                 .join("\n\n");
             let scope = format!(
-                "Correct the attributed commit-range findings {finding_titles} in repository {}. Work from the current integrated HEAD; do not reopen or modify the original WorkUnit.",
+                "Correct the attributed commit-range findings {finding_titles} in repository {}. Work from the current integrated HEAD. Keep the approved design, repair only these defects and verify each one. Do not reopen the original WorkUnit, broaden permissions or build replacement infrastructure for unavailable evidence.",
                 group.repo_id
             );
             let work_unit = CreateWorkUnit {
@@ -1033,17 +1717,8 @@ impl TaskCoordinationService {
             work_units.push(work_unit);
         }
         let consumed: i64 = sqlx::query_scalar(
-            "SELECT (SELECT COUNT(*) FROM task_rework_receipt WHERE task_id = ?)
-                  + (SELECT COUNT(*) FROM review_rework_round WHERE task_id = ?)
-                  + (SELECT COUNT(*) FROM task_review_triage triage WHERE triage.task_id = ?
-                       AND (triage.disposition = 'recheck' OR EXISTS (
-                           SELECT 1 FROM review_finding_triage finding_triage
-                           WHERE finding_triage.report_artifact_id = triage.review_report_artifact_id
-                             AND finding_triage.disposition = 'recheck'
-                       )))",
+            "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id = ?), 0)",
         )
-        .bind(&request.task_id)
-        .bind(&request.task_id)
         .bind(&request.task_id)
         .fetch_one(self.db.pool())
         .await?;
@@ -1058,7 +1733,8 @@ impl TaskCoordinationService {
         .fetch_one(self.db.pool())
         .await?;
         if round_number > max_rounds {
-            return Err(ServiceError::conflict(
+            return Err(coordination_error(
+                "coordination.rework_budget_exhausted",
                 "range correction and recheck round budget is exhausted",
             ));
         }
@@ -1104,14 +1780,14 @@ impl TaskCoordinationService {
             }),
             now,
         ));
-        Ok(ApplyReviewCorrections {
+        Ok(Some(ApplyReviewCorrections {
             round,
             work_units,
             dependencies,
             links,
             max_rework_rounds: max_rounds,
             events,
-        })
+        }))
     }
 }
 
@@ -1131,4 +1807,69 @@ fn fallback_role(roles: &[db::TaskRole]) -> Result<(String, Option<db::ActorRef>
         });
     }
     Ok((role.role.clone(), None))
+}
+
+#[cfg(test)]
+mod prerequisite_tests {
+    use super::*;
+    use api_types::TaskReviewDisposition as Route;
+
+    #[test]
+    fn p0_only_exact_unchanged_actions_wait_and_human_holds_win() {
+        let signal = json!({"recurrence":{"integrated_corrections":8,"unchanged_corrections":0,"rechecked_unchanged":false}});
+        let mut decision = RangeFindingDecisionV3 {
+            finding_id: "one".into(),
+            disposition: Route::Correct,
+            rationale: "repair".into(),
+            instructions: "verify".into(),
+        };
+        retain_range_prerequisite(&mut decision, &signal).unwrap();
+        assert_eq!(decision.disposition, Route::Correct);
+        let same = json!({"recurrence":{"unchanged_corrections":2,"rechecked_unchanged":true}});
+        for route in [Route::Correct, Route::Recheck] {
+            decision.disposition = route;
+            retain_range_prerequisite(&mut decision, &same).unwrap();
+            assert_eq!(decision.disposition, Route::WaitForEvidence);
+            assert!(decision.instructions.contains("changed integrated range"));
+        }
+        let mut held = same;
+        held["keep_open"] = json!(true);
+        decision.disposition = Route::Recheck;
+        retain_range_prerequisite(&mut decision, &held).unwrap();
+        assert_eq!(decision.disposition, Route::Human);
+    }
+
+    #[test]
+    fn unchanged_prerequisites_override_speculative_actions_and_require_a_condition() {
+        let mut decision = RangeFindingDecisionV3 {
+            finding_id: "finding".to_owned(),
+            disposition: Route::Correct,
+            rationale: "repair".to_owned(),
+            instructions: "build a substitute".to_owned(),
+        };
+        let prior = json!({"waiting": {
+            "disposition": "wait_for_evidence", "resume_when": "A signed recording is attached."
+        }});
+        retain_range_prerequisite(&mut decision, &prior).unwrap();
+        assert_eq!(decision.disposition, Route::WaitForEvidence);
+        assert_eq!(decision.instructions, "A signed recording is attached.");
+        let mut searched = prior.clone();
+        searched["waiting"]["searched"] = json!(true);
+        decision.disposition = Route::Human;
+        retain_range_prerequisite(&mut decision, &searched).unwrap();
+        assert_eq!(decision.disposition, Route::Human);
+        retain_range_prerequisite(&mut decision, &prior).unwrap();
+        assert_eq!(decision.disposition, Route::WaitForEvidence);
+        decision.disposition = Route::Correct;
+        retain_range_prerequisite(&mut decision, &searched).unwrap();
+        assert_eq!(decision.disposition, Route::WaitForEvidence);
+        for bad in [" ".to_owned(), "x".repeat(1025)] {
+            decision.instructions = bad;
+            assert!(retain_range_prerequisite(&mut decision, &json!({})).is_err());
+        }
+        decision.disposition = Route::Recheck;
+        retain_range_prerequisite(&mut decision, &json!({"keep_open":true})).unwrap();
+        assert_eq!(decision.disposition, Route::Human);
+        assert!(decision.instructions.is_empty());
+    }
 }

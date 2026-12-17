@@ -606,6 +606,7 @@ impl ProjectCopilotService {
             logs_path: logs_path.to_string_lossy().into_owned(),
             heartbeat_interval_seconds: 30,
             max_turns: Some(32),
+            availability_probe: false,
             log_sender: None,
         };
 

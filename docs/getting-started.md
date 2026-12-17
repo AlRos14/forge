@@ -220,6 +220,26 @@ creating WorkUnits by hand:
 
 If the Task has no eligible coordinator, the overview names the missing team requirement and links to Advanced work. The UI offers only coordinator candidates whose current harness adapter and host satisfy the capability checks; unsupported combinations fail before the turn is admitted.
 
+### Following the team
+
+Start in **Plan** for a project-wide view. Select a task and expand the work
+groups in **Overview** to inspect what is complete and what is waiting.
+**Open findings** takes you to the review evidence. The decision to create
+corrections or keep a finding open only governs follow-up work. Neither
+option grants external access. An open P0 or P1 continues to block acceptance
+even when the team can work on independent items.
+
+### Recovering interrupted work
+
+When multiple attempts stop and Forge needs an explicit choice, open the
+Task and find **Interrupted work** at the top. Check the names and assignments.
+Use **Recover** for one item or **Recover these … items** for the listed group.
+Each recovery starts a new session with the same assigned Agent and existing
+work scope. The first accepted attempt clears the ambiguous block. The browser
+refreshes the Task between attempts and stops on an error. Previously admitted
+attempts are preserved. Check Activity for actual execution progress.
+Resuming dispatch alone does not select an interrupted attempt.
+
 ### Coordinator verification and Human decisions
 
 A coordinator can request deterministic validation only for a check key and definition digest already pinned in the Task authorization envelope. Forge runs the immutable catalog command against the exact accepted result or integration subject; the coordinator cannot supply a command or report a passing result. A schema-version-2 Gate can require a passing run for exact pinned checks. When a check or comparison needs review, Forge creates a source-bound coordinator request. A Human decision is answered through the Task interface or the versioned Human decision REST route.

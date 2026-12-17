@@ -7,6 +7,27 @@ without a plan. Project Copilot may suggest a plan from free-form instructions,
 conversation, diagrams, lists, or project material; it returns a typed proposal
 with source provenance. Humans do not have to author JSON.
 
+## Reading progress
+
+**Plan** counts tasks with lifecycle `done` against all non-cancelled tasks
+registered in Forge. Cancelled tasks remain available in history. Readiness
+for a new launch is separate from ongoing work, delivery and the number of
+running executions. Progress filters change what you see. In the batch
+panel, the phase filter limits authorization to visible selected tasks.
+
+Open a task to see its **Task progress** breakdown. Both pages count planned
+work across materialized plans. A one-item integration recovery therefore
+cannot replace the full task plan. Reviews, corrections, recoveries and
+other work each have their own totals. Select a group to search its work
+and open the exact work item. Bars count work items, with no estimate of
+effort or remaining time. A completed review can still have open findings.
+While the full list loads, the overview shows any known P0 and P1 counts
+from repository coverage. Review events refresh the list. For lists longer
+than 100 findings the fallback refresh runs once a minute while visible.
+For a range review, the next step follows a correction linked from a finding
+whose WorkUnit identifies that review report as its source. A result-based
+review has its own automation receipt. Neither record closes a finding.
+
 ## Graph and proposals
 
 `GET /projects/{id}/plan` includes every visible, non-deleted Task and every
@@ -35,6 +56,15 @@ proposal records the plan and creates or maps Tasks; it never authorizes worker
 activity.
 
 ## Batch authorization and readiness
+
+Use **Plan up to a task** to preview a goal and its direct and indirect
+dependencies, including inferred edges across phases. Clear **Include the
+goal** for prerequisites alone. The preview lists skipped tasks by status.
+**Replace selection** shows all phases and selects only eligible tasks.
+Selected cards and their connecting edges are highlighted. Adjust the
+selection and concurrency before choosing **Authorize**. A graph version
+change requires clearing or replacing the selection first. Previewing a
+chain cannot start work, change the DAG or publish a pull request.
 
 A current Project owner or admin explicitly authorizes a selected phase or Task
 batch and sets `max_parallel_tasks`. That cap is independent of WorkUnit slots.

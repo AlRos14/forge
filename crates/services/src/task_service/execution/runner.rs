@@ -3,6 +3,34 @@ use std::path::Path;
 
 const EXECUTION_LOG_BATCH_MAX_ENTRIES: usize = 50;
 const EXECUTION_LOG_BATCH_MAX_WAIT: Duration = Duration::from_millis(500);
+const ACTIVITY_WRITE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Coalesce noisy logs, but also persist the last observation in a burst
+/// if the process then goes quiet. Never manufacture activity on a timer.
+struct ExecutionActivity {
+    pending: Option<String>,
+    deadline: tokio::time::Instant,
+}
+
+impl ExecutionActivity {
+    fn new() -> Self {
+        Self {
+            pending: None,
+            deadline: tokio::time::Instant::now(),
+        }
+    }
+
+    async fn flush(&mut self, db: &SqliteDb, id: &str) {
+        let Some(timestamp) = self.pending.take() else {
+            return;
+        };
+        if let Err(error) = ExecutionRepo::update_last_activity_at(db, id, &timestamp).await {
+            tracing::warn!(execution_id = %id, %error, "failed to update execution activity timestamp");
+            self.pending = Some(timestamp);
+        }
+        self.deadline = tokio::time::Instant::now() + ACTIVITY_WRITE_INTERVAL;
+    }
+}
 
 /// Merge the Execution Git identity into `runtime_env`. Existing identity
 /// keys are replaced so Agent-authored configuration cannot supply a human
@@ -254,6 +282,12 @@ impl TaskService {
                 accepted: false,
             });
         }
+        if execution.work_unit_id.is_some() {
+            let task = TaskRepo::get_by_id(&*self.db, &execution.task_id, false)
+                .await?
+                .ok_or_else(|| ServiceError::not_found("task", execution.task_id.clone()))?;
+            self.ensure_task_runnable(&task).await?;
+        }
         // Remote and local adapters both require the scheduler-issued lease;
         // checking at this boundary closes the gap between execution-row
         // creation and adapter launch/recovery.
@@ -303,7 +337,12 @@ impl TaskService {
             .verify_execution_handoff_workspace_base(&execution)
             .await?;
             let provider = self.execution_provider_for_execution(&execution).await?;
-            let params = self.execution_start_params(&execution).await?;
+            let mut params = self.execution_start_params(&execution).await?;
+            // Only the exact durable Human probe authorization may cross the
+            // trusted provider boundary. Ordinary Starts keep the default.
+            params.availability_probe = self
+                .execution_availability_probe_authorized(&execution)
+                .await?;
             if snapshot_credential_ref(&params.executor_config)?.is_some() {
                 ensure_snapshot_credential_transport(provider.as_ref(), &params.executor_config)?;
                 if self.credential_env.is_none() {
@@ -312,11 +351,12 @@ impl TaskService {
                     ));
                 }
             }
-            Ok::<_, ServiceError>((execution, provider, params))
+            let capture = crate::development_capture::prepare(&self.db, &execution).await?;
+            Ok::<_, ServiceError>((execution, provider, params, capture))
         }
         .await;
 
-        let (execution, provider, params) = match prepared {
+        let (execution, provider, mut params, capture) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 let failure_message = error.to_string();
@@ -340,10 +380,13 @@ impl TaskService {
             barrier.wait().await;
         }
 
-        let claim = ExecutionRepo::claim_provider_start(
+        let claim = ExecutionRepo::claim_provider_start_checked(
             &*self.db,
             &execution.id,
             provider_start_receipt_event(&execution, "execution.provider_start_attempted"),
+            capture
+                .as_ref()
+                .map(crate::development_capture::Prepared::check),
         )
         .await;
         let claim = match claim {
@@ -422,7 +465,21 @@ impl TaskService {
             db::ProviderStartClaim::Claimed => {}
         }
 
-        let result = provider.start(params).await;
+        // The remote provider consumes params. The embedded provider rebuilds
+        // its prompt from durable records and uses the same lookup below.
+        let result = async {
+            if let Some(prepared) = capture {
+                crate::development_capture::collect(&self.db, &execution.id, prepared).await?;
+            }
+            if let Some(grant) =
+                crate::development_capture::instructions(&self.db, &execution.id).await?
+            {
+                let description = params.prompt["description"].as_str().unwrap_or_default();
+                params.prompt["description"] = json!(format!("{description}\n\n{grant}"));
+            }
+            provider.start(params).await
+        }
+        .await;
         let outcome_event_type = match &result {
             Ok(result) if result.accepted => "execution.provider_start_accepted",
             Ok(_) => "execution.provider_start_rejected",
@@ -820,7 +877,13 @@ impl TaskService {
         .await
         .map_err(ServiceError::from)?;
 
-        let description = execution_description(&execution, &task);
+        let mut description = execution_description(&execution, &task);
+        if let Some(grant) =
+            crate::development_capture::instructions(&self.db, &execution.id).await?
+        {
+            description.push_str("\n\n");
+            description.push_str(&grant);
+        }
 
         let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<executors::LogEntry>();
         let max_turns_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -837,7 +900,7 @@ impl TaskService {
         let log_max_turns_exceeded = Arc::clone(&max_turns_exceeded);
         let log_assistant_turn_count = Arc::clone(&assistant_turn_count);
         tokio::spawn(async move {
-            let mut last_db_update: Option<std::time::Instant> = None;
+            let mut activity = ExecutionActivity::new();
             let mut last_usage_persist: Option<std::time::Instant> = None;
             let mut assistant_turn_count = 0_u32;
             let mut pending_batch: Vec<executors::LogEntry> = Vec::new();
@@ -870,44 +933,26 @@ impl TaskService {
             };
 
             loop {
-                let next_entry = if let Some(deadline) = flush_deadline {
-                    tokio::select! {
-                        biased;
-                        maybe_entry = log_rx.recv() => maybe_entry,
-                        _ = tokio::time::sleep_until(deadline) => {
-                            flush_batch(&mut pending_batch);
-                            flush_deadline = None;
-                            continue;
-                        }
+                let next_entry = tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(activity.deadline), if activity.pending.is_some() => {
+                        activity.flush(&activity_db, &sse_execution_id).await;
+                        continue;
                     }
-                } else {
-                    log_rx.recv().await
+                    _ = tokio::time::sleep_until(flush_deadline.unwrap_or(activity.deadline)), if flush_deadline.is_some() => {
+                        flush_batch(&mut pending_batch);
+                        flush_deadline = None;
+                        continue;
+                    }
+                    maybe_entry = log_rx.recv() => maybe_entry,
                 };
 
                 let Some(entry) = next_entry else {
                     flush_batch(&mut pending_batch);
+                    activity.flush(&activity_db, &sse_execution_id).await;
                     break;
                 };
-
-                if last_db_update
-                    .map(|instant| instant.elapsed() >= Duration::from_secs(30))
-                    .unwrap_or(true)
-                {
-                    if let Err(error) = ExecutionRepo::update_last_activity_at(
-                        activity_db.as_ref(),
-                        &sse_execution_id,
-                        &entry.timestamp,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            execution_id = %sse_execution_id,
-                            %error,
-                            "failed to update execution activity timestamp"
-                        );
-                    }
-                    last_db_update = Some(std::time::Instant::now());
-                }
+                activity.pending = Some(entry.timestamp.clone());
                 if let Some(account_usage) = super::account_usage_from_log_entry(&entry) {
                     let should_persist = last_usage_persist
                         .map(|instant| instant.elapsed() >= Duration::from_secs(5))
@@ -1033,6 +1078,9 @@ impl TaskService {
                 ..Default::default()
             })
         } else {
+            let availability_probe = self
+                .execution_availability_probe_authorized(&execution_before_launch)
+                .await?;
             executor
                 .execute(ExecutionContext {
                     invocation,
@@ -1049,6 +1097,7 @@ impl TaskService {
                     worktree_path: worktree_path.clone(),
                     description,
                     agent_config,
+                    availability_probe,
                     logs_path: logs_path.clone(),
                     heartbeat_interval_seconds: 30,
                     max_turns,
@@ -1300,7 +1349,7 @@ impl TaskService {
                 None => {
                     result.status = ExecutionOutcome::Failed;
                     result.error = Some(
-                        "completed Review Execution did not return a complete structured result"
+                        "completed Review Execution result could not be materialized: coordination review.report.invalid_findings: missing complete structured result"
                             .to_owned(),
                     );
                 }
@@ -1994,7 +2043,7 @@ impl TaskService {
                     "repository results require the exact WorkUnit WorkspaceGroup",
                 ));
             }
-            let working_context = self.resolve_execution_working_context(&execution).await?;
+            let working_context = self.resolve_execution_result_context(&execution).await?;
             self.verify_read_only_group_members(&execution, &working_context)
                 .await?;
             if formal_review {
@@ -2011,7 +2060,7 @@ impl TaskService {
             }
             return Ok(Vec::new());
         } else {
-            let _working_context = self.resolve_execution_working_context(&execution).await?;
+            let _working_context = self.resolve_execution_result_context(&execution).await?;
             let workspaces =
                 WorkUnitWorkspaceRepo::list_by_work_unit_id(&*self.db, work_unit_id).await?;
             let primary_repo_id = TaskRepo::get_by_id(&*self.db, &execution.task_id, false)
@@ -2214,6 +2263,7 @@ impl TaskService {
             executor_config,
             prompt: json!({ "description": description }),
             invocation,
+            availability_probe: false,
             max_turns,
         })
     }
@@ -2434,6 +2484,40 @@ impl TaskService {
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn quiet_execution_flush_persists_last_observation_and_respects_terminal_state() {
+        let db = SqliteDb::new(db::create_sqlite_pool("sqlite::memory:").await.unwrap());
+        sqlx::raw_sql(
+            "CREATE TABLE execution (id TEXT, status TEXT, last_activity_at TEXT, updated_at TEXT);
+             INSERT INTO execution VALUES ('run','running',NULL,NULL);",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let mut activity = ExecutionActivity::new();
+        let observed = "2026-01-02T03:04:05+00:00";
+        activity.pending = Some(observed.to_owned());
+        activity.flush(&db, "run").await;
+        assert!(activity.pending.is_none());
+        assert!(activity.deadline > tokio::time::Instant::now());
+        activity.pending = Some("2026-01-02T03:04:26+00:00".to_owned());
+        activity.flush(&db, "run").await;
+        activity.flush(&db, "run").await;
+        sqlx::query("UPDATE execution SET status='completed',updated_at='final'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        activity.pending = Some("late".to_owned());
+        activity.flush(&db, "run").await;
+        let (stamp, updated): (String, String) =
+            sqlx::query_as("SELECT last_activity_at,updated_at FROM execution WHERE id='run'")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(stamp, "2026-01-02T03:04:26+00:00");
+        assert_eq!(updated, "final");
+    }
 
     #[test]
     fn usage_provider_and_model_come_from_execution_snapshot() {
