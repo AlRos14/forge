@@ -110,7 +110,7 @@ export function stalledTarget(
     overview.task_version !== task.version ||
     overview.dispatch.state !== 'running' ||
     lifecycle.state !== 'blocked' ||
-    lifecycle.reason_kind !== 'executor_failed' ||
+    (lifecycle.reason_kind !== 'executor_failed' && lifecycle.reason_kind !== 'crash_recovery') ||
     !lifecycle.reason_ref ||
     task.lifecycle.version !== lifecycle.version ||
     task.lifecycle.state !== lifecycle.state ||

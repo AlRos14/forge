@@ -5,7 +5,7 @@ SELECT e.work_unit_id, e.agent_id, a.selected_profile_id
 FROM execution e
 JOIN task t ON t.id = e.task_id AND t.deleted_at IS NULL AND t.failed_json IS NULL
 JOIN task_lifecycle l ON l.task_id = t.id AND l.state = 'blocked'
-    AND l.reason_kind = 'executor_failed' AND l.reason_ref = e.id
+    AND l.reason_ref = e.id
 JOIN task_dispatch d ON d.task_id = t.id AND d.state = 'running'
 JOIN work_unit w ON w.id = e.work_unit_id AND w.task_id = t.id
     AND w.status = 'open' AND w.version = e.work_unit_version AND w.role = e.role
@@ -22,11 +22,23 @@ JOIN harness_session s ON s.id = e.harness_session_id AND s.agent_id = a.id
     AND s.harness_kind = p.executor_type AND s.profile_id = p.id
     AND s.workspace_id IS e.workspace_id
 WHERE e.task_id = ?1 AND e.id = ?2 AND e.actor_kind = 'agent' AND e.actor_id = a.id
-  AND e.status = 'failed' AND e.stop_reason = 'execution_stalled'
-  AND e.stopped_by = 'system:heartbeat_monitor' AND e.resume_policy = 'manual'
+  AND e.resume_policy = 'manual'
+  AND (
+      (l.reason_kind = 'executor_failed' AND e.status = 'failed'
+       AND e.stop_reason = 'execution_stalled' AND e.stopped_by = 'system:heartbeat_monitor'
+       AND json_extract(t.blocked_json, '$.execution_id') = e.id)
+      OR
+      (l.reason_kind = 'crash_recovery' AND e.status = 'cancelled'
+       AND e.stop_reason = 'crash_recovery' AND e.stopped_by = 'system:crash_recovery'
+       AND t.blocked_json IS NULL
+       AND json_extract(t.error_annotation, '$.type') = 'recovery_required'
+       AND json_extract(t.error_annotation, '$.blocking_reason') = l.reason_kind
+       AND json_extract(t.error_annotation, '$.blocked_by') = e.stopped_by
+       AND json_extract(t.error_annotation, '$.artifact.kind') = 'execution'
+       AND json_extract(t.error_annotation, '$.artifact.id') = e.id)
+  )
   AND e.after_sha IS NULL AND length(trim(e.prompt)) > 0
   AND ((s.status = 'pending' AND s.external_session_id IS NULL) OR s.status IN ('ended', 'failed'))
-  AND json_extract(t.blocked_json, '$.execution_id') = e.id
   AND json_extract(t.error_annotation, '$.blocked_execution_id') = e.id
   AND EXISTS (SELECT 1 FROM json_each(t.error_annotation, '$.recovery_actions') WHERE value = 'reexecute')
   AND NOT EXISTS (SELECT 1 FROM execution_session_migration_issue WHERE execution_id = e.id)

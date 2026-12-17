@@ -1293,7 +1293,13 @@ immutable and an old exhaustion requires its existing exact retry-override flow.
 The existing `POST /tasks/{task_id}/executions/{execution_id}/recovery` also
 accepts a failed repository worker when the heartbeat monitor recorded
 `execution_stalled` with manual recovery and the exact blocking annotation
-allows re-execution. The coordination overview exposes
+allows re-execution. After a server restart, the same action is available
+for a single `crash_recovery` block when the system cancelled the exact
+repository worker with manual policy and no resumable session. Its recovery
+annotation must permit re-execution. Both cases require a confirmed provider
+start, unchanged Agent profile, retained workspaces, released leases and no
+newer attempt or captured result. Admission rechecks these conditions before
+clearing the block. The coordination overview exposes
 `execution.fresh_recovery` with the WorkUnit and Actor to the authorized
 operator. Use the lifecycle's exact `reason_ref` as the parent Execution.
 Send the same expected versions and idempotency key as for crash recovery.

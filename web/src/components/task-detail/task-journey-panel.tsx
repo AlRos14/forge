@@ -340,7 +340,9 @@ export function TaskJourneyPanel({
   )
   const workerFailed =
     coordination.lifecycle.state === 'blocked' &&
-    coordination.lifecycle.reason_kind === 'executor_failed'
+    (coordination.lifecycle.reason_kind === 'executor_failed' ||
+      (coordination.lifecycle.reason_kind === 'crash_recovery' &&
+        coordination.blockers.some((item) => item.code === 'execution.fresh_recovery')))
   const transport =
     workerFailed && coordination.dispatch.state === 'running'
       ? coordination.blockers.find((item) => item.code === 'execution.transport_recovery')

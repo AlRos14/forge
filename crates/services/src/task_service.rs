@@ -1228,9 +1228,15 @@ impl TaskService {
             }
             match lifecycle.state {
                 db::TaskLifecycleState::Blocked if explicit.ambiguous_reason_ref.is_none() => {
-                    if lifecycle.reason_kind.as_deref() != Some("executor_failed")
+                    // A restart records only a recovery annotation. The admission
+                    // transaction rechecks its exact source and workspace leases.
+                    let exact_block = match lifecycle.reason_kind.as_deref() {
+                        Some("executor_failed") => task.blocked_json.is_some(),
+                        Some("crash_recovery") => task.blocked_json.is_none(),
+                        _ => false,
+                    };
+                    if !exact_block
                         || lifecycle.reason_ref.as_deref() != Some(blocked_execution_id)
-                        || task.blocked_json.is_none()
                         || task.error_annotation.is_none()
                         || input.harness_session_id.is_some()
                     {

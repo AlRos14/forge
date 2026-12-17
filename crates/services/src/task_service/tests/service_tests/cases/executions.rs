@@ -5587,14 +5587,16 @@ async fn blocked_recovery_fixture_for_executor(
     requires_workspace: bool,
     executor_type: &str,
 ) -> BlockedRecoveryFixture {
-    blocked_worker_fixture(requires_workspace, executor_type, false).await
+    let reason = db::StopReason::ExecutorFailed;
+    blocked_worker_fixture(requires_workspace, executor_type, reason).await
 }
 
 async fn blocked_worker_fixture(
     requires_workspace: bool,
     executor_type: &str,
-    stalled: bool,
+    reason: db::StopReason,
 ) -> BlockedRecoveryFixture {
+    let stalled = reason == db::StopReason::ExecutionStalled;
     let db = Arc::new(sqlite_db().await);
     let event_bus = Arc::new(EventBus::new(32));
     let workspace_root = TempDir::new().expect("recovery workspace root creates");
@@ -5708,7 +5710,7 @@ async fn blocked_worker_fixture(
         (execution, None)
     };
 
-    if stalled {
+    if stalled || reason == db::StopReason::CrashRecovery {
         let lifecycle_service = crate::task_lifecycle::TaskLifecycleService::new(
             Arc::clone(&db),
             Arc::clone(&event_bus),
@@ -5748,6 +5750,33 @@ async fn blocked_worker_fixture(
         .await
         .expect("WorkUnit lookup succeeds")
         .expect("WorkUnit exists");
+    if reason == db::StopReason::CrashRecovery {
+        crate::CrashRecovery::new(Arc::clone(&db), event_bus)
+            .run()
+            .await
+            .unwrap();
+        let task = TaskRepo::get_by_id(&*db, &task.id, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let lifecycle = TaskLifecycleRepo::get_task_lifecycle(&*db, &task.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lifecycle.reason_kind.as_deref(), Some("crash_recovery"));
+        assert!(task.blocked_json.is_none());
+        return BlockedRecoveryFixture {
+            db,
+            service,
+            task,
+            lifecycle,
+            parent,
+            work_unit,
+            workspace,
+            _repo_dir: repo_dir,
+            _workspace_root: workspace_root,
+        };
+    }
     let now = now_rfc3339();
     db::ExecutionRepo::update(
         &*db,
@@ -6130,7 +6159,16 @@ async fn recovery_admission_rechecks_role_membership_inside_lifecycle_transactio
 
 #[tokio::test]
 async fn stalled_worker_recovery_preserves_dirty_workspace_and_admits_one_fresh_child() {
-    let fixture = blocked_worker_fixture(true, "opencode", true).await;
+    assert_fresh_worker_recovery(db::StopReason::ExecutionStalled).await;
+}
+
+#[tokio::test]
+async fn stalled_worker_recovery_after_restart_preserves_the_single_interrupted_workspace() {
+    assert_fresh_worker_recovery(db::StopReason::CrashRecovery).await;
+}
+
+async fn assert_fresh_worker_recovery(reason: db::StopReason) {
+    let fixture = blocked_worker_fixture(true, "opencode", reason).await;
     let parent = &fixture.parent;
     let workspace = fixture.workspace.as_ref().unwrap();
     let file = std::path::Path::new(&workspace.worktree_path).join("retained.txt");
@@ -6202,6 +6240,7 @@ async fn stalled_worker_recovery_preserves_dirty_workspace_and_admits_one_fresh_
     assert_eq!(std::fs::read_to_string(file).unwrap(), "unfinished work");
     assert_eq!(child.task.lifecycle_state, TaskLifecycleState::Active);
     assert!(child.task.blocked_json.is_none());
+    assert!(child.task.error_annotation.is_none());
     let lease: String = sqlx::query_scalar(
         "SELECT workspace_id FROM workspace_lease WHERE execution_id=? AND status='active'",
     )

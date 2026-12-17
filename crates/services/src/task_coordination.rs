@@ -1219,7 +1219,10 @@ impl TaskCoordinationService {
              WHERE checkpoint.task_id=? GROUP BY checkpoint.repo_id
              HAVING COUNT(*)>=json_extract(policy.policy_json,'$.max_checkpoints_per_repo')",
         ).bind(&task.id).fetch_all(self.db.pool()).await?;
-        if lifecycle.reason_kind.as_deref() == Some("executor_failed") {
+        if matches!(
+            lifecycle.reason_kind.as_deref(),
+            Some("executor_failed" | "crash_recovery")
+        ) {
             if let Some(source) = lifecycle.reason_ref.as_deref().filter(|_| mutable) {
                 if let Some((unit, agent, _)) = self
                     .db
@@ -1236,6 +1239,8 @@ impl TaskCoordinationService {
                     });
                 }
             }
+        }
+        if lifecycle.reason_kind.as_deref() == Some("executor_failed") {
             if let Some((attempt, budget, retry_at)) = sqlx::query_as::<_, (i64, i64, String)>(
                 "SELECT attempt_number, retry_budget, retry_at FROM worker_transport_recovery WHERE task_id=?",
             )

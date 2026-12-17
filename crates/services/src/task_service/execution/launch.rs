@@ -99,8 +99,11 @@ impl TaskService {
         if lifecycle.version != request.expected_lifecycle_version {
             return Err(db::DbError::VersionConflict.into());
         }
+        let lost_session = stalled
+            || (lifecycle.state == db::TaskLifecycleState::Blocked
+                && lifecycle.reason_kind.as_deref() == Some("crash_recovery"));
         let ambiguous_reason_ref = match lifecycle.state {
-            db::TaskLifecycleState::Blocked if stalled => {
+            db::TaskLifecycleState::Blocked if lost_session => {
                 if self
                     .db
                     .stalled_worker_recovery(&task_id, &parent_execution_id, &requested_by)
@@ -171,7 +174,7 @@ impl TaskService {
         let agent = AgentRepo::get_by_id(&*self.db, &agent_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("agent", agent_id.clone()))?;
-        if stalled && !executor_snapshot_matches_current_agent(&parent_execution, &agent) {
+        if lost_session && !executor_snapshot_matches_current_agent(&parent_execution, &agent) {
             return Err(db::DbError::VersionConflict.into());
         }
         if agent.paused {
@@ -208,7 +211,7 @@ impl TaskService {
             Some(context) => format!("[User context: {context}]"),
             None => source_prompt.to_owned(),
         };
-        let summary = if stalled {
+        let summary = if lost_session {
             format!("The previous attempt stopped and its session cannot be resumed. Inspect the retained changes and evidence in the same WorkUnit before proceeding. Preserve existing work. Do not repeat external operations or change scope, permissions or review criteria.\n\n{summary}")
         } else {
             summary

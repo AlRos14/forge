@@ -282,6 +282,14 @@ function stalledPanel() {
   }
 }
 
+it('offers a new session for the exact interrupted worker after a server restart', () => {
+  const props = stalledPanel()
+  props.coordination.lifecycle.reason_kind = 'crash_recovery'
+  renderPanel(props)
+  expect(screen.getByText('Check retained changes')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'Continue in a new session' })).toBeTruthy()
+})
+
 it('offers one new session for the exact stalled attempt without fetching old execution pages', async () => {
   recover
     .mockReset()
