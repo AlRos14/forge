@@ -160,6 +160,8 @@ jobs:
           cache-on-failure: true
       - name: Selected profile and strict session recovery
         run: |
+          cargo test --locked -p services --lib stalled_worker_recovery_
+          cargo test --locked -p services --lib explicit_multi_work_unit_recovery_
           cargo test --locked -p services --lib follow_up_after_selected_profile_change
           cargo test --locked -p services --lib follow_up_rejects_ended_harness_session
 

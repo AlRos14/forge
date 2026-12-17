@@ -6135,6 +6135,33 @@ async fn stalled_worker_recovery_preserves_dirty_workspace_and_admits_one_fresh_
     let workspace = fixture.workspace.as_ref().unwrap();
     let file = std::path::Path::new(&workspace.worktree_path).join("retained.txt");
     std::fs::write(&file, "unfinished work").unwrap();
+    let target = fixture
+        .db
+        .stalled_worker_recovery(&fixture.task.id, &parent.id, "test-account")
+        .await
+        .unwrap();
+    if target.is_none() {
+        let evidence: String = sqlx::query_scalar(
+            "SELECT json_object(
+                'worker',json_array(e.status,e.stop_reason,e.stopped_by,e.resume_policy,e.work_unit_version=w.version,w.requires_integration,length(e.prompt)),
+                'block',json_array(l.state,l.reason_kind,l.reason_ref=e.id,d.state,json_extract(t.error_annotation,'$.blocked_execution_id')=e.id,json_extract(t.blocked_json,'$.execution_id')=e.id,json_extract(t.error_annotation,'$.recovery_actions')),
+                'profile',json_array(a.owner_id='test-account',s.status,s.external_session_id IS NULL,s.workspace_id IS e.workspace_id,p.id=s.profile_id,p.model IS json_extract(e.executor_config_snapshot_json,'$.model'),p.permission_policy IS json_extract(e.executor_config_snapshot_json,'$.permission_policy')),
+                'lease',json_array(wl.status,wl.work_unit_id=w.id,wl.assigned_principal_id=a.id,ws.status),
+                'events',(SELECT group_concat(event_type) FROM domain_event WHERE entity_id=e.id)
+            ) FROM execution e JOIN work_unit w ON w.id=e.work_unit_id
+              JOIN task t ON t.id=e.task_id JOIN task_lifecycle l ON l.task_id=t.id
+              JOIN task_dispatch d ON d.task_id=t.id JOIN agent_identity a ON a.id=e.agent_id
+              JOIN agent_profile p ON p.id=a.selected_profile_id
+              LEFT JOIN harness_session s ON s.id=e.harness_session_id
+              LEFT JOIN workspace_lease wl ON wl.execution_id=e.id
+              LEFT JOIN workspace ws ON ws.id=wl.workspace_id WHERE e.id=?",
+        )
+        .bind(&parent.id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .unwrap();
+        panic!("missing stalled recovery source: {evidence}");
+    }
     let request = api_types::RecoverWorkUnitExecutionRequest {
         work_unit_id: fixture.work_unit.id.clone(),
         expected_task_version: fixture.task.version,
