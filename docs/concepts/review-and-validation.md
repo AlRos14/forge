@@ -218,6 +218,23 @@ read file contents or check external credentials.
 
 ### Recurrent review findings
 
+Inspect variants of the same defect together. A reviewer can group affected
+locations with the same demonstrated cause, severity and remedy while keeping
+each existing finding ID and its own resolution. A correction should exercise
+the affected variants together, within its assigned scope.
+
+An automatic plan boundary review can cover two adjacent corrections in one
+range. Only the first successful automatic correction directly after the
+covered frontier can wait, and only for an already assigned correction in the
+same Task and repository with an overlapping finding path. The dispatcher has
+20 seconds to start the next worker. An active worker can extend the wait to
+20 minutes from integration, including up to 20 seconds for its result to land.
+The next integration ends the wait. The scheduler checks again on ordinary
+events and recovery scans. Explicit requests, rechecks and existing checkpoint
+reservations retain their exact subjects. An overlap is a scheduling hint
+only. Each required checkpoint still needs independent review of its exact
+range before any dependent work is released.
+
 The coordinator sees evidence from up to 2,048 recent history rows within
 the same Task, repository, authorization and checkpoint policy. A previously
 integrated correction for the exact finding or two related integrations on

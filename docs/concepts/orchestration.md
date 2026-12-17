@@ -128,6 +128,16 @@ a generic wake: the deterministic plan materialization path is the only creator
 for that approved plan, and an approved but unmaterialized plan rejects
 event-driven WorkUnit creation.
 
+For an automatically assigned range correction, Forge can receive three
+success events for one result. When the current coordinator owns the exact
+triage, dispatch and automatic review are active and integration is authorized,
+the completed worker, completed WorkUnit and successful automatic integration
+do not spend three generic coordinator turns. Their events remain available in
+history. The dispatcher still integrates the result and the independent report
+still goes through its own triage. Failures, conflicts, addressed messages,
+manual work and stale or missing bindings retain normal handling. This rule
+never refunds a turn already admitted.
+
 Each wake is a new orchestrator Execution. The target architecture permits
 resuming a compatible task-scoped HarnessSession; PR6 always uses Start with a
 fresh, Execution-bound HarnessSession. The Execution remains independently

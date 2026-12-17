@@ -297,6 +297,9 @@ fn render(input: &RangePromptInput<'_>) -> String {
          1. Account for correctness, security and the Task scope over the entire range. Tie findings to a concrete defect, requirement or invariant, with evidence. Separate missing provider proof from implementation errors. Keep unchanged gaps as still_open under the original ID. Optional enhancements belong in the P3 backlog. Do not prescribe new infrastructure or expand scope to satisfy an unavailable prerequisite.\n\
          2. Read the repository's `AGENTS.md` and `CLAUDE.md` at the head commit, and check every MUST (and MUST NOT) rule that applies to the changed paths. Each violation is a finding naming the rule in `invariant`.\n",
     );
+    prompt.push_str(
+        "Check each affected invariant across sibling paths in this range in one pass. For a reproducible shared cause with the same severity and remedy, report all affected locations together within the schema bounds. Include a negative case and a valid control where feasible. Preserve separate defects, every applicable rule and every frozen ID. Resolve each input individually, including P2, and distinguish missing evidence from a demonstrated implementation defect. A single fixed example cannot establish that the shared cause is fixed.\n",
+    );
     if input.external_provider_contrast {
         prompt.push_str(
             "3. This is an R2 review. For every integration with an external provider touched by the range, require contrast against recorded real provider responses (fixtures or recordings captured from the real provider) present as Task evidence or in the repository. Invented or mock-only responses do not satisfy this; its absence is a finding.\n",
@@ -402,6 +405,8 @@ mod tests {
             "Open findings frozen as input to this review",
             "finding_id `finding-1` [P1]",
             "resolutions name only the input findings above",
+            "report all affected locations together",
+            "Resolve each input individually, including P2",
             "recorded real provider responses",
             "MUST (and MUST NOT)",
             "\"schema_version\":2",

@@ -902,6 +902,31 @@ impl ReviewScheduler {
         .await?)
     }
 
+    async fn related_correction_in_progress(
+        &self,
+        rows: &ReviewCoverageRows,
+        frontier: &str,
+    ) -> Result<bool> {
+        let Some(latest) = latest_success(&rows.integrations) else {
+            return Ok(false);
+        };
+        if latest.target_before_sha != frontier
+            || rows.checkpoints.iter().any(|c| {
+                Some(&c.head_commit) == latest.target_after_sha.as_ref()
+                    && c.state == ReviewCheckpointState::Queued
+            })
+        {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(include_str!("related_correction.sql"))
+            .bind(&latest.id)
+            .bind(&latest.task_id)
+            .bind(&latest.repo_id)
+            .bind(frontier)
+            .fetch_one(self.db.pool())
+            .await?)
+    }
+
     async fn automatic_trigger(
         &self,
         task_id: &str,
@@ -1059,6 +1084,11 @@ impl ReviewScheduler {
                         // the outstanding boundary in the current delta even
                         // while downstream consumers have other prerequisites.
                         if head != frontier && latest_head != frontier {
+                            // Share the next review with an adjacent correction.
+                            // Existing reservations and explicit requests stay exact.
+                            if self.related_correction_in_progress(rows, frontier).await? {
+                                return Ok(None);
+                            }
                             return Ok(Some((
                                 ReviewCheckpointReason::AfterWorkUnit,
                                 latest_head.to_owned(),

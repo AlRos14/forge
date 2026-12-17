@@ -1015,6 +1015,23 @@ impl OrchestratorRuntime {
         }
         let coordination = TaskCoordinationRepo::get_task_coordination(&*self.db, task_id).await?;
         if let Some(c) = coordination.as_ref() {
+            // The dispatcher integrates this correction and the range scheduler
+            // requests independent review. Only the typed report needs triage.
+            if c.mode == db::TaskCoordinationMode::PrepareAndExecute
+                && matches!(
+                    event.event_type.as_str(),
+                    "execution.completed" | "work_unit.completed" | "work_unit.integration_succeeded"
+                )
+                && sqlx::query_scalar::<_, bool>(include_str!(
+                    "orchestrator_runtime/correction_notification.sql"
+                ))
+                .bind(&event.id)
+                .bind(task_id)
+                .fetch_one(self.db.pool())
+                .await?
+            {
+                return Ok(None);
+            }
             let guided_defaults = serde_json::from_str::<Value>(&c.envelope_json)
                 .ok()
                 .and_then(|value| {
@@ -4947,6 +4964,7 @@ mod tests {
     };
     use sqlx::Row;
 
+    mod correction_pair;
     mod project_batch_tests;
 
     #[test]

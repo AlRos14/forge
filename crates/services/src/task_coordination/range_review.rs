@@ -1552,7 +1552,7 @@ impl TaskCoordinationService {
                 .as_u64()
                 .filter(|n| *n > 0)
             {
-                instructions.push_str(&format!("\nRecurrence review ({count} earlier related integrations). Verify the common cause in the authorized scope. Where related, repair the shared boundary and prove the invariant with a failing regression and a valid control through the actual validation path. Report the evidence or exact missing input. Never substitute simulated external proof."));
+                instructions.push_str(&format!("\nRecurrence review ({count} earlier related integrations). Verify the common cause in the authorized scope. Treat cited lines as examples. Inspect sibling paths for the same invariant, distinguish independent causes and preserve other assigned work. Where related, repair the shared boundary once and prove the invariant across affected variants with a failing regression and a valid control through the actual validation path. Report the affected paths and evidence per finding or the exact missing input. Never substitute simulated external proof."));
             }
             group.findings.push((
                 decision.finding_id.clone(),

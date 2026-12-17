@@ -71,6 +71,14 @@ the cancellation and any generated serial edge removal together with their
 system events. These events need no additional coordinator turn. This preserves
 INV-016, INV-018, INV-020, INV-030, INV-033 and INV-038.
 
+The wake classifier leaves successful, automatically coordinated range
+corrections to deterministic integration and review scheduling. A bounded
+wait may combine adjacent corrections before reserving an automatic boundary
+review. Neither mechanism changes execution authority, finding identity,
+coverage or the Gate. See [review scheduling](concepts/review-and-validation.md#recurrent-review-findings)
+and [wakeups](concepts/orchestration.md#event-driven-wakeups) for INV-018,
+INV-022, INV-029, INV-030 and INV-033.
+
 
 Local integration continuation preserves INV-016/INV-017 (exact WorkUnit
 scope and serialized workspaces), INV-018 (independent review), INV-030
