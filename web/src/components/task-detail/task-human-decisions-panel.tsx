@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { DecisionAttention } from './decision-attention'
 import { captureLabel, checkCaptureReadiness } from './capture-readiness'
 import { useProgressText } from '@/components/work-progress'
 import { toast } from 'sonner'
@@ -163,6 +164,7 @@ export { parseReviewFindingQuestion } from './human-decision-summary'
 import {
   parseReviewFindingQuestion,
   groupHumanDecisionRequests,
+  previousReviewAnswers,
   isPriorRangeQuestion,
   pendingRangeAuthorization,
   humanDecisionSummary,
@@ -349,18 +351,36 @@ export function TaskHumanDecisionCard({
   const selected = decision.options.find((option) => option.id === optionId)
   const chosen = decision.options.find((option) => option.id === decision.answered_option_id)
   const reviewFindingQuestion = parseReviewFindingQuestion(decision)
+  const reviewSource =
+    reviewFindingQuestion &&
+    !decision.capture_finding_id &&
+    decision.source_kind === 'coordination_request'
+      ? reviewFindingQuestion
+      : null
+  const recordedTriage = exactReviewTriage(
+    coordinationQuery.data?.review_triage,
+    reviewSource?.reportId,
+    decision.raised_by_execution_id,
+  )
+  // Older decisions may need their source to resolve the coordinator execution.
   const reviewSourceRequest = useTaskCoordinationRequestQuery(
     task.id,
-    decision.source_kind === 'coordination_request' ? decision.source_id : null,
+    reviewSource && !recordedTriage ? decision.source_id : null,
   )
   const reviewFindingTriage =
-    reviewFindingQuestion && reviewSourceRequest.data?.kind === 'review_findings'
+    recordedTriage ??
+    (reviewSource &&
+    reviewSourceRequest.data?.kind === 'review_findings' &&
+    reviewSourceRequest.data.review_report_artifact_id === reviewSource.reportId &&
+    reviewSourceRequest.data.id === decision.source_id &&
+    (!decision.raised_by_execution_id ||
+      decision.raised_by_execution_id === reviewSourceRequest.data.execution_id)
       ? exactReviewTriage(
           coordinationQuery.data?.review_triage,
-          reviewSourceRequest.data.review_report_artifact_id,
+          reviewSource.reportId,
           reviewSourceRequest.data.execution_id,
         )
-      : null
+      : null)
   const captureAvailable = Boolean(
     open &&
     decision.capture_finding_id &&
@@ -543,6 +563,14 @@ export function TaskHumanDecisionCard({
       id={`human-decision-${decision.id}`}
       className="min-w-0 space-y-3 rounded-md border p-3"
       data-testid="human-decision-card"
+      data-answerable={
+        open &&
+        decision.options.some((option) =>
+          canAnswerDecisionOption(option.authority_effect, canAuthority),
+        )
+          ? 'true'
+          : undefined
+      }
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0 space-y-1">
@@ -551,7 +579,7 @@ export function TaskHumanDecisionCard({
               ? progress('captureQuestion')
               : reviewFindingQuestion
                 ? open
-                  ? 'Review findings need your decision'
+                  ? progress('reviewDecision')
                   : 'Review findings'
                 : decision.question}
           </p>
@@ -639,14 +667,14 @@ export function TaskHumanDecisionCard({
               <p className="text-xs text-muted-foreground">{progress('captureNoSecrets')}</p>
             </div>
           ) : null}
-          {optionsList}
-
           {decision.recommendation_rationale ? (
             <p className="break-words text-sm text-muted-foreground">
-              <span className="font-medium text-foreground">Why this is recommended:</span>{' '}
+              <span className="font-medium text-foreground">{progress('decisionReason')}</span>{' '}
               {decision.recommendation_rationale}
             </p>
           ) : null}
+
+          {optionsList}
 
           {reviewFindingQuestion ? (
             <DecisionTechnicalDetails
@@ -667,22 +695,27 @@ export function TaskHumanDecisionCard({
           ) : null}
 
           <div className="space-y-2">
-            <Textarea
-              aria-label="Note (optional)"
-              value={note}
-              onChange={(event) => setNote(event.target.value)}
-              placeholder="Optional note recorded with your answer"
-            />
+            <details>
+              <summary className="w-fit cursor-pointer text-sm text-muted-foreground">
+                {progress(note.trim() ? 'noteIncluded' : 'addDecisionNote')}
+              </summary>
+              <Textarea
+                className="mt-2"
+                aria-label={progress('addDecisionNote')}
+                value={note}
+                onChange={(event) => setNote(event.target.value)}
+              />
+            </details>
             <Button
               size="sm"
               disabled={!canSubmit || answer.isPending}
               onClick={() => void submit()}
             >
               {answer.isPending
-                ? 'Recording…'
+                ? progress('recordingDecision')
                 : authorizeCapture
                   ? progress('captureSubmit')
-                  : 'Record answer'}
+                  : progress('recordDecision')}
             </Button>
           </div>
         </>
@@ -855,6 +888,7 @@ export function TaskHumanDecisionsPanel({
   )
   const summary = humanDecisionSummary(openItems)
   const groups = groupHumanDecisionRequests(openItems)
+  const previousAnswer = previousReviewAnswers(items)
   const closedItems = items.filter(
     (decision) => decision.state !== 'open' || isPriorRangeQuestion(decision, version),
   )
@@ -898,6 +932,16 @@ export function TaskHumanDecisionsPanel({
           </Button>
         </div>
       ) : null}
+      {items.length > 0 && !query.isError && (
+        <DecisionAttention
+          key={JSON.stringify([task.id, user?.id])}
+          taskId={task.id}
+          userId={user?.id}
+          answered={
+            new Set(items.filter((item) => item.state === 'answered').map((item) => item.id)).size
+          }
+        />
+      )}
       {closedItems
         .filter(
           (decision) =>
@@ -927,35 +971,40 @@ export function TaskHumanDecisionsPanel({
             : null}
         </p>
       ) : null}
-      {groups.map((group) => (
-        <div key={group[0].id} className="space-y-2">
-          <TaskHumanDecisionEntry
-            key={`${group[0].id}:${group[0].version}`}
-            task={task}
-            decision={group[0]}
-            canAuthority={canAuthority}
-          />
-          {group.length > 1 ? (
-            <details className="rounded border p-3 text-sm">
-              <summary className="cursor-pointer">
-                Otras solicitudes sobre estos mismos hallazgos ({group.length - 1})
-              </summary>
-              <p className="my-2 text-muted-foreground">
-                Pueden proceder de otra revisión. Se muestran juntas para facilitar la lectura; no
-                se ha respondido ni cerrado ninguna.
+      {groups.map((group) => {
+        const previous = previousAnswer(group[0])
+        return (
+          <div key={group[0].id} className="space-y-2">
+            {previous && (
+              <p className="break-words rounded-md bg-muted/40 p-2 text-sm">
+                {progress('priorDecision', { answer: previous })}
               </p>
-              {group.slice(1).map((decision) => (
-                <TaskHumanDecisionEntry
-                  key={`${decision.id}:${decision.version}`}
-                  task={task}
-                  decision={decision}
-                  canAuthority={canAuthority}
-                />
-              ))}
-            </details>
-          ) : null}
-        </div>
-      ))}
+            )}
+            <TaskHumanDecisionEntry
+              key={`${group[0].id}:${group[0].version}`}
+              task={task}
+              decision={group[0]}
+              canAuthority={canAuthority}
+            />
+            {group.length > 1 ? (
+              <details className="rounded border p-3 text-sm">
+                <summary className="cursor-pointer">
+                  {progress('relatedRequests', { total: group.length - 1 })}
+                </summary>
+                <p className="my-2 text-muted-foreground">{progress('separateRequests')}</p>
+                {group.slice(1).map((decision) => (
+                  <TaskHumanDecisionEntry
+                    key={`${decision.id}:${decision.version}`}
+                    task={task}
+                    decision={decision}
+                    canAuthority={canAuthority}
+                  />
+                ))}
+              </details>
+            ) : null}
+          </div>
+        )
+      })}
       {closedItems.length ? (
         <details
           className="min-w-0"

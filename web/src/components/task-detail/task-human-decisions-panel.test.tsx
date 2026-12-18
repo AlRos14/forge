@@ -14,6 +14,7 @@ import {
   describeDecisionContinuation,
 } from './task-human-decisions-panel'
 
+const lookup = vi.hoisted(() => vi.fn())
 const probe = vi.hoisted(() => vi.fn())
 vi.mock('./capture-readiness', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./capture-readiness')>()),
@@ -51,13 +52,16 @@ vi.mock('@/api/hooks', () => ({
     isFetching: false,
     refetch: vi.fn(),
   }),
-  useTaskCoordinationRequestQuery: () => ({
-    data: answer.coordinationRequest,
-    isLoading: false,
-    isError: false,
-    isFetching: false,
-    refetch: vi.fn(),
-  }),
+  useTaskCoordinationRequestQuery: (_taskId: string, id: string | null) => {
+    if (id) lookup(id)
+    return {
+      data: id ? answer.coordinationRequest : null,
+      isLoading: false,
+      isError: false,
+      isFetching: false,
+      refetch: vi.fn(),
+    }
+  },
   useTaskReviewFindingsQuery: () => ({
     data: { items: answer.findings },
     isLoading: answer.findingsLoading,
@@ -68,6 +72,7 @@ vi.mock('@/api/hooks', () => ({
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
 
 beforeEach(() => {
+  lookup.mockReset()
   answer.items = []
   answer.findings = []
   answer.findingsLoading = false
@@ -232,6 +237,19 @@ describe('TaskHumanDecisionCard', () => {
     expect(call.decisionId).toBe('decision-1')
     expect(call.body.expected_version).toBe(3)
     expect(call.body.option_id).toBe('a')
+  })
+
+  it('keeps an optional note visible as included even when collapsed', async () => {
+    answer.mutateAsync.mockResolvedValue({})
+    render(<TaskHumanDecisionCard task={task} decision={decision()} canAuthority />)
+    const toggle = screen.getByText('Note (optional)')
+    expect((toggle.parentElement as HTMLDetailsElement).open).toBe(false)
+    fireEvent.click(toggle)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'my reason' } })
+    fireEvent.click(screen.getByText(/Note included/))
+    fireEvent.click(screen.getByRole('button', { name: 'Record answer' }))
+    await waitFor(() => expect(answer.mutateAsync).toHaveBeenCalled())
+    expect(answer.mutateAsync.mock.calls[0][0].body.note).toBe('my reason')
   })
 
   it('shows a conflict message on 409 instead of a generic failure', async () => {
@@ -498,6 +516,36 @@ describe('TaskHumanDecisionCard', () => {
     expect(screen.queryByText('Review findings need your decision')).not.toBeNull()
   })
 
+  it('resolves a missing execution from the exact source only and skips unrelated lookups', () => {
+    answer.coordination = { authorization_version: 1, review_triage: [reviewTriage()] }
+    const source = continuationRequest({
+      id: 'source-1',
+      kind: 'review_findings',
+      review_report_artifact_id: reviewReportId,
+      execution_id: 'coordinator-1',
+    })
+    answer.coordinationRequest = source
+    const question = reviewFindingDecision({
+      source_kind: 'coordination_request',
+      source_id: source.id,
+    })
+    const view = render(<TaskHumanDecisionCard task={task} decision={question} canAuthority />)
+    expect(lookup).toHaveBeenCalledWith(source.id)
+    expect(screen.getByText('The decision report rationale.')).toBeTruthy()
+    answer.coordinationRequest = { ...source, id: 'other' }
+    view.rerender(<TaskHumanDecisionCard task={task} decision={question} canAuthority />)
+    expect(screen.queryByText('The decision report rationale.')).toBeNull()
+    lookup.mockClear()
+    view.rerender(
+      <TaskHumanDecisionCard
+        task={task}
+        decision={decision({ source_kind: 'coordination_request' })}
+        canAuthority
+      />,
+    )
+    expect(lookup).not.toHaveBeenCalled()
+  })
+
   it('shows readable evidence and exact triage for a carried-forward finding', () => {
     const originalReportId = '44444444-4444-4444-8444-444444444444'
     const unrelatedReportId = '55555555-5555-4555-8555-555555555555'
@@ -586,6 +634,7 @@ describe('TaskHumanDecisionCard', () => {
     expect(screen.getAllByText('src/retry.ts').length).toBeGreaterThan(0)
     expect(screen.getByText('· lines 41-47')).toBeTruthy()
     expect(screen.getByText('The decision report rationale.')).toBeTruthy()
+    expect(lookup).not.toHaveBeenCalled()
     expect(screen.getByText('Keep the correction bounded to this finding.')).toBeTruthy()
     expect(screen.queryByText('Unrelated latest rationale.')).toBeNull()
     expect(screen.queryByText('Unrelated latest instructions.')).toBeNull()
@@ -677,6 +726,26 @@ describe('TaskHumanDecisionsPanel', () => {
     expect(document.getElementById('task-human-decisions')).toBeTruthy()
     expect(screen.getByText('Should we pause the rollout?')).toBeTruthy()
     expect(screen.getByRole('button', { name: 'Record answer' })).toBeTruthy()
+  })
+
+  it('shows the previous answer as history only, without selecting or sending it', () => {
+    answer.items = [
+      reviewFindingDecision({
+        id: 'old',
+        state: 'answered',
+        answered_option_id: 'b',
+        answered_at: '2026-12-08',
+      }),
+      reviewFindingDecision({ id: 'new', recommended_option_id: null, created_at: '2026-12-09' }),
+      decision({ id: 'obsolete', state: 'superseded' }),
+    ]
+    render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+    expect(screen.getByText(/Previous answer for these findings · Widen scope/)).toBeTruthy()
+    expect(screen.getByText(/Answers recorded on this task · 1/)).toBeTruthy()
+    expect(
+      (screen.getByRole('button', { name: 'Record answer' }) as HTMLButtonElement).disabled,
+    ).toBe(true)
+    expect(answer.mutateAsync).not.toHaveBeenCalled()
   })
 
   it('keeps answered decisions collapsed under the decision history disclosure', () => {
