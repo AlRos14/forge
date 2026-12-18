@@ -50,14 +50,60 @@ export function humanDecisionSummary(items: HumanDecisionResponse[]) {
   }
 }
 
+// The server may shorten long questions. Never infer the complete set from
+// a shared prefix, or carry an earlier answer into the new request.
+function findingSetKey(decision: HumanDecisionResponse) {
+  const parsed = parseReviewFindingQuestion(decision)
+  if (!parsed) return null
+  const listed = decision.question.replace(reviewFindingQuestionPrefix, '').trim().split(/\s+/)
+  if (
+    listed.length !== parsed.findingIds.length ||
+    listed.some((id, i) => id !== parsed.findingIds[i])
+  )
+    return null
+  return JSON.stringify([decision.task_id, parsed.findingIds.toSorted()])
+}
+
+export function previousReviewAnswers(items: HumanDecisionResponse[]) {
+  const history = new Map<string, HumanDecisionResponse[]>()
+  for (const decision of items) {
+    if (decision.state !== 'answered' || !decision.answered_at || !decision.answered_option_id)
+      continue
+    const key = findingSetKey(decision)
+    const time = Date.parse(decision.answered_at)
+    if (!key || !Number.isFinite(time)) continue
+    if (decision.capture_finding_id || decision.development_capture_scope) continue
+    const entries = history.get(key) ?? []
+    entries.push(decision)
+    history.set(key, entries)
+  }
+  for (const entries of history.values()) {
+    entries.sort((a, b) => Date.parse(b.answered_at ?? '') - Date.parse(a.answered_at ?? ''))
+  }
+  return (decision: HumanDecisionResponse) => {
+    const key = findingSetKey(decision)
+    if (!key || decision.capture_finding_id) return null
+    const created = Date.parse(decision.created_at)
+    const previous = history.get(key)?.find((item) => Date.parse(item.answered_at ?? '') <= created)
+    if (!previous) return null
+    return (
+      previous.options.find((option) => option.id === previous.answered_option_id)?.label ?? null
+    )
+  }
+}
+
 /** Presentation grouping only: source-specific answers and bindings remain separate. */
 export function groupHumanDecisionRequests(items: HumanDecisionResponse[]) {
   const groups = new Map<string, HumanDecisionResponse[]>()
   for (const decision of items) {
-    const parsed = parseReviewFindingQuestion(decision)
-    const key = parsed
+    const set = findingSetKey(decision)
+    const key = set
       ? JSON.stringify([
-          parsed.findingIds.toSorted(),
+          set,
+          decision.capture_finding_id,
+          decision.capture_instructions,
+          decision.recommended_option_id,
+          decision.recommendation_rationale,
           decision.authorization_version,
           decision.max_authority_effect,
           decision.options,

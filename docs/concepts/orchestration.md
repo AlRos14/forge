@@ -323,6 +323,20 @@ paths fail closed. See [OpenCode permissions](https://opencode.ai/docs/permissio
 
 ## Coordinator verification requests and human decisions
 
+In preparation, review, validation and PR feedback turns the coordinator
+receives the same guidance on when to ask for a decision. The team owns
+technical choices, tests, repairs and evidence preparation within approved
+limits. Severity sets priority. A request to the owner should explain which
+product choice, scope, permission or risk needs a decision, the smallest
+change, a recommendation, the consequence of waiting and an alternative.
+Keep unrelated work moving. Missing evidence can remain a range prerequisite.
+
+This guidance affects planning and triage only. A prompt or historical answer
+cannot grant access, replenish a budget or make an ambiguous write safe to
+repeat. Current typed outputs, role checks and explicit approvals still apply.
+A development capture retains its exact preflight and single-use consent.
+Forge does not issue reusable cloud permissions.
+
 Two typed coordinator outputs extend the bounded set (plan:
 [coordinator verification and PR loop](../plans/coordinator-verification-and-pr-loop.md)).
 They are implemented as pure parsers in `crates/services/src/coordinator_outputs/`

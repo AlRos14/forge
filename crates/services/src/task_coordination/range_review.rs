@@ -66,6 +66,21 @@ fn disposition_rank(disposition: api_types::TaskReviewDisposition) -> u8 {
     }
 }
 
+// The summary is shown next to the pending decision. A reused hold can
+// share its disposition but must never explain another finding's question.
+fn range_summary_rationale(
+    ordered: &[(i64, RangeFindingDecisionV3)],
+    disposition: api_types::TaskReviewDisposition,
+    held: &BTreeSet<String>,
+) -> String {
+    ordered
+        .iter()
+        .filter(|(_, decision)| decision.disposition == disposition)
+        .min_by_key(|(_, decision)| held.contains(&decision.finding_id))
+        .map(|(_, decision)| decision.rationale.clone())
+        .unwrap_or_else(|| "No unresolved range findings were supplied.".to_owned())
+}
+
 /// A later report may repeat the exact unresolved input. Never turn a
 /// current hold or missing prerequisite into speculative work. New defects
 /// use their own IDs. The writer validates the exact hold again at commit.
@@ -654,11 +669,6 @@ impl TaskCoordinationService {
             .map(|(_, decision)| decision.disposition)
             .max_by_key(|disposition| disposition_rank(*disposition))
             .unwrap_or(api_types::TaskReviewDisposition::Defer);
-        let aggregate_rationale = ordered
-            .iter()
-            .find(|(_, decision)| decision.disposition == aggregate_disposition)
-            .map(|(_, decision)| decision.rationale.clone())
-            .unwrap_or_else(|| "No unresolved range findings were supplied.".to_owned());
         let triage_digest = canonical_json(&response.range_review)?;
         let decision_digest = sha256_hex(triage_digest.as_bytes());
         let report = ReviewRangeReportRepo::get_review_range_report(&*self.db, report_id)
@@ -703,6 +713,7 @@ impl TaskCoordinationService {
             .filter(|finding_id| !held_human_ids.contains(*finding_id))
             .cloned()
             .collect::<Vec<_>>();
+        let rationale = range_summary_rationale(&ordered, aggregate_disposition, &held_human_ids);
         let mut hold_uses = Vec::with_capacity(held_findings.len());
         for (finding_id, hold) in &held_findings {
             hold_uses.push(db::CreateReviewFindingHoldUse {
@@ -802,7 +813,7 @@ impl TaskCoordinationService {
                 execution_id: execution.id.clone(),
                 authorization_version: request.authorization_version,
                 disposition: db_disposition(aggregate_disposition),
-                rationale: aggregate_rationale,
+                rationale,
                 instructions: ordered
                     .iter()
                     .find(|(_, d)| {
@@ -1813,6 +1824,34 @@ fn fallback_role(roles: &[db::TaskRole]) -> Result<(String, Option<db::ActorRef>
 mod prerequisite_tests {
     use super::*;
     use api_types::TaskReviewDisposition as Route;
+
+    #[test]
+    fn a_reused_hold_cannot_explain_a_new_owner_decision() {
+        let finding = |id: &str, disposition| RangeFindingDecisionV3 {
+            finding_id: id.into(),
+            disposition,
+            rationale: format!("reason for {id}"),
+            instructions: String::new(),
+        };
+        let ordered = [
+            (0, finding("saved", Route::Human)),
+            (1, finding("repair", Route::Correct)),
+            (2, finding("new", Route::Human)),
+        ];
+        let held = BTreeSet::from(["saved".to_owned()]);
+        assert_eq!(
+            range_summary_rationale(&ordered, Route::Human, &held),
+            "reason for new"
+        );
+        assert_eq!(
+            range_summary_rationale(&ordered[..2], Route::Human, &held),
+            "reason for saved"
+        );
+        assert_eq!(
+            range_summary_rationale(&ordered, Route::Correct, &held),
+            "reason for repair"
+        );
+    }
 
     #[test]
     fn p0_only_exact_unchanged_actions_wait_and_human_holds_win() {
