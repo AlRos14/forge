@@ -250,6 +250,15 @@ explicit prerequisites keep priority. Independent review remains required.
 
 ## Mixed findings and retained Human decisions
 
+A schema 3 coordinator can leave an unchanged evidence or design wait out
+of its reply. Forge restores the mandatory P0/P1 row from the latest
+applicable route and retains its exact resume condition before computing
+the triage digest. A newer action supersedes an older wait even if that
+older context matches again. The normal report, authority and coverage
+checks still apply. New findings, Human holds and evidence searches keep
+their existing decision paths. An omitted new P0/P1 fails validation.
+A carried wait cannot close a finding or authorize work.
+
 A commit-range triage applies each finding's disposition independently. Findings
 marked `correct` can create their exact scoped correction WorkUnits under the
 current Task authorization while other findings await Human input. A

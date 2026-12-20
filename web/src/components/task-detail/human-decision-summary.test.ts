@@ -88,7 +88,20 @@ describe('Human decision presentation', () => {
       past,
       { ...past, id: 'later', answered_at: '2026-12-12' },
     ])
-    expect(previous(current)).toBe('Wait')
+    expect(previous(current)).toEqual({
+      answer: 'Wait',
+      authorizationChanged: false,
+      reportChanged: false,
+    })
+    expect(previous({ ...current, authorization_version: 5 })?.authorizationChanged).toBe(true)
+    const otherReport = {
+      ...current,
+      question: current.question.replace(report, findings[1]),
+      evidence_links: [{ kind: 'review_report', id: findings[1], digest: null }],
+    }
+    expect(previous(otherReport)?.reportChanged).toBe(true)
+    expect(groupHumanDecisionRequests([current, otherReport])).toHaveLength(2)
+    expect(previous({ ...current, development_capture_scope: 'dev' })).toBeNull()
     expect(previous({ ...current, task_id: 'other' })).toBeNull()
     expect(previous({ ...current, question: current.question.replace(findings[0], '') })).toBeNull()
     expect(previous({ ...current, question: current.question + '; 3 more' })).toBeNull()

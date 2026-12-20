@@ -860,6 +860,96 @@ function TaskHumanDecisionEntry({
   )
 }
 
+const historyLabels = {
+  open: 'historyPrior',
+  answered: 'historyAnswered',
+  superseded: 'historySuperseded',
+  cancelled: 'cancelled',
+} as const
+
+// Historical cards subscribe to their own continuation and evidence. Keep only
+// the selected one mounted. Failed continuations remain actionable outside history.
+function DecisionHistory({
+  task,
+  items,
+  canAuthority,
+}: {
+  task: Task
+  items: HumanDecisionResponse[]
+  canAuthority: boolean
+}) {
+  const progress = useProgressText()
+  const [selected, setSelected] = useState<string | null>(null)
+  const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+  if (items.length === 1) {
+    return (
+      <TaskHumanDecisionEntry
+        key={items[0].id}
+        task={task}
+        decision={items[0]}
+        canAuthority={canAuthority}
+      />
+    )
+  }
+  return (
+    <ul className="divide-y rounded-md border">
+      {items.map((decision) => {
+        const expanded = selected === decision.id
+        const review = parseReviewFindingQuestion(decision)
+        const title =
+          decision.capture_title || (review ? progress('historyReview') : decision.question)
+        const answer =
+          decision.state === 'answered' &&
+          decision.options.find((option) => option.id === decision.answered_option_id)?.label
+        const when = decision.answered_at ?? decision.created_at
+        const stamp = Date.parse(when)
+        return (
+          <li key={decision.id}>
+            <button
+              type="button"
+              className="flex w-full flex-wrap items-baseline gap-x-3 gap-y-1 px-3 py-2 text-left text-sm hover:bg-muted/40"
+              aria-label={[
+                title,
+                answer,
+                progress(historyLabels[decision.state]),
+                Number.isFinite(stamp) && date.format(stamp),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+              aria-expanded={expanded}
+              onClick={() => setSelected(expanded ? null : decision.id)}
+            >
+              <span aria-hidden="true">{expanded ? '▾' : '▸'}</span>
+              <span className="min-w-0 flex-1 basis-48 break-words">
+                <span className="line-clamp-2">{title}</span>
+                {answer && <span className="font-medium">{answer}</span>}
+              </span>
+              <span className="text-xs text-muted-foreground">
+                {progress(historyLabels[decision.state])}
+              </span>
+              {Number.isFinite(stamp) && (
+                <time className="text-xs text-muted-foreground" dateTime={when}>
+                  {date.format(stamp)}
+                </time>
+              )}
+            </button>
+            {expanded && (
+              <div className="p-2">
+                <TaskHumanDecisionEntry
+                  key={decision.version}
+                  task={task}
+                  decision={decision}
+                  canAuthority={canAuthority}
+                />
+              </div>
+            )}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
 export function TaskHumanDecisionsPanel({
   task,
   members,
@@ -977,7 +1067,9 @@ export function TaskHumanDecisionsPanel({
           <div key={group[0].id} className="space-y-2">
             {previous && (
               <p className="break-words rounded-md bg-muted/40 p-2 text-sm">
-                {progress('priorDecision', { answer: previous })}
+                {progress('priorDecision', { answer: previous.answer })}
+                {previous.authorizationChanged && ' ' + progress('teamChangedSinceAnswer')}
+                {previous.reportChanged && ' ' + progress('reportChangedSinceAnswer')}
               </p>
             )}
             <TaskHumanDecisionEntry
@@ -1015,18 +1107,17 @@ export function TaskHumanDecisionsPanel({
             id={showHeading ? undefined : 'human-decisions-title'}
             className="cursor-pointer text-sm font-medium"
           >
-            Decision history ({closedItems.length})
+            {progress('decisionHistory', { total: closedItems.length })}
           </summary>
           <div className="mt-3 space-y-3">
-            {historyVisible &&
-              closedItems.map((decision) => (
-                <TaskHumanDecisionEntry
-                  key={`${decision.id}:${decision.version}`}
-                  task={task}
-                  decision={decision}
-                  canAuthority={canAuthority}
-                />
-              ))}
+            {historyVisible && (
+              <DecisionHistory
+                key={task.id}
+                task={task}
+                items={closedItems}
+                canAuthority={canAuthority}
+              />
+            )}
           </div>
         </details>
       ) : null}

@@ -53,6 +53,7 @@ export function humanDecisionSummary(items: HumanDecisionResponse[]) {
 // The server may shorten long questions. Never infer the complete set from
 // a shared prefix, or carry an earlier answer into the new request.
 function findingSetKey(decision: HumanDecisionResponse) {
+  if (decision.capture_finding_id || decision.development_capture_scope) return null
   const parsed = parseReviewFindingQuestion(decision)
   if (!parsed) return null
   const listed = decision.question.replace(reviewFindingQuestionPrefix, '').trim().split(/\s+/)
@@ -72,7 +73,6 @@ export function previousReviewAnswers(items: HumanDecisionResponse[]) {
     const key = findingSetKey(decision)
     const time = Date.parse(decision.answered_at)
     if (!key || !Number.isFinite(time)) continue
-    if (decision.capture_finding_id || decision.development_capture_scope) continue
     const entries = history.get(key) ?? []
     entries.push(decision)
     history.set(key, entries)
@@ -82,13 +82,24 @@ export function previousReviewAnswers(items: HumanDecisionResponse[]) {
   }
   return (decision: HumanDecisionResponse) => {
     const key = findingSetKey(decision)
-    if (!key || decision.capture_finding_id) return null
+    if (!key) return null
     const created = Date.parse(decision.created_at)
     const previous = history.get(key)?.find((item) => Date.parse(item.answered_at ?? '') <= created)
     if (!previous) return null
-    return (
-      previous.options.find((option) => option.id === previous.answered_option_id)?.label ?? null
-    )
+    const answer = previous.options.find(
+      (option) => option.id === previous.answered_option_id,
+    )?.label
+    if (!answer) return null
+    return {
+      answer,
+      authorizationChanged:
+        previous.authorization_version != null &&
+        decision.authorization_version != null &&
+        previous.authorization_version !== decision.authorization_version,
+      reportChanged:
+        parseReviewFindingQuestion(previous)?.reportId !==
+        parseReviewFindingQuestion(decision)?.reportId,
+    }
   }
 }
 
@@ -100,7 +111,7 @@ export function groupHumanDecisionRequests(items: HumanDecisionResponse[]) {
     const key = set
       ? JSON.stringify([
           set,
-          decision.capture_finding_id,
+          parseReviewFindingQuestion(decision)?.reportId,
           decision.capture_instructions,
           decision.recommended_option_id,
           decision.recommendation_rationale,
@@ -109,7 +120,9 @@ export function groupHumanDecisionRequests(items: HumanDecisionResponse[]) {
           decision.options,
         ])
       : decision.id
-    groups.set(key, [...(groups.get(key) ?? []), decision])
+    const group = groups.get(key)
+    if (group) group.push(decision)
+    else groups.set(key, [decision])
   }
   return [...groups.values()]
 }

@@ -1272,6 +1272,7 @@ async fn range_review_prompt_uses_persisted_subject_and_schema3_reaches_correcti
     assert!(prompt.contains("\"kind\":\"commit_range\""), "{prompt}");
     assert!(prompt.contains("base-sha"), "{prompt}");
     assert!(prompt.contains("wait_for_evidence"), "{prompt}");
+    assert!(prompt.contains("Omit unchanged waits"));
     assert!(prompt.contains("Severity alone never requires a Human"));
     assert!(prompt.contains("Never replay an uncertain write"));
     assert!(prompt.contains("wait_for_design"), "{prompt}");

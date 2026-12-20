@@ -733,14 +733,21 @@ describe('TaskHumanDecisionsPanel', () => {
       reviewFindingDecision({
         id: 'old',
         state: 'answered',
+        authorization_version: 1,
         answered_option_id: 'b',
         answered_at: '2026-12-08',
       }),
-      reviewFindingDecision({ id: 'new', recommended_option_id: null, created_at: '2026-12-09' }),
+      reviewFindingDecision({
+        id: 'new',
+        authorization_version: 2,
+        recommended_option_id: null,
+        created_at: '2026-12-09',
+      }),
       decision({ id: 'obsolete', state: 'superseded' }),
     ]
     render(<TaskHumanDecisionsPanel task={task} members={[]} />)
     expect(screen.getByText(/Previous answer for these findings · Widen scope/)).toBeTruthy()
+    expect(screen.getByText(/team authorization has changed since that answer/)).toBeTruthy()
     expect(screen.getByText(/Answers recorded on this task · 1/)).toBeTruthy()
     expect(
       (screen.getByRole('button', { name: 'Record answer' }) as HTMLButtonElement).disabled,
@@ -757,6 +764,33 @@ describe('TaskHumanDecisionsPanel', () => {
     fireEvent.click(summary)
     expect((summary.parentElement as HTMLDetailsElement).open).toBe(true)
     expect(screen.getByText('Chosen')).toBeTruthy()
+  })
+
+  it('opens a long history without looking up every old continuation', () => {
+    answer.items = Array.from({ length: 29 }, (_, i) =>
+      decision({
+        id: 'past-' + i,
+        state: 'answered',
+        answered_option_id: 'b',
+        continuation_failed: false,
+        question: 'Prior question ' + i,
+        resume_request_id: 'request-' + i,
+        answered_at: '2026-12-09T12:10:00Z',
+      }),
+    )
+    render(<TaskHumanDecisionsPanel task={task} members={[]} />)
+    fireEvent.click(screen.getByText('Decision history (29)'))
+    expect(screen.getAllByText('Widen scope')).toHaveLength(29)
+    expect(lookup).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByText('Prior question 3'))
+    expect(lookup).toHaveBeenCalledWith('request-3')
+    lookup.mockClear()
+    fireEvent.click(screen.getByText('Prior question 8'))
+    expect(lookup).toHaveBeenCalledWith('request-8')
+    expect(lookup).not.toHaveBeenCalledWith('request-3')
+    expect(screen.getAllByTestId('human-decision-card')).toHaveLength(1)
+    fireEvent.click(screen.getByRole('button', { name: /Prior question 8 / }))
+    expect(screen.queryByTestId('human-decision-card')).toBeNull()
   })
 
   it('never offers an old review decision while team authorization is loading', () => {
