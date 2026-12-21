@@ -362,6 +362,18 @@ impl HeartbeatMonitor {
         Ok(agents)
     }
 
+    // A previous candidate can take time to cancel. Revalidate each
+    // observation just before sending any destructive signal.
+    async fn still_stalled(&self, candidate: &Execution) -> Result<bool> {
+        Ok(ExecutionRepo::get_by_id(&*self.db, &candidate.id)
+            .await?
+            .is_some_and(|current| {
+                current.status == ExecutionStatus::Running
+                    && current.last_activity_at == candidate.last_activity_at
+                    && current.created_at == candidate.created_at
+            }))
+    }
+
     async fn check_stalled_executions(&self) -> Result<u64> {
         let stale_before = Utc::now()
             - ChronoDuration::from_std(self.execution_stall_timeout).unwrap_or_else(|_| {
@@ -372,6 +384,9 @@ impl HeartbeatMonitor {
         let mut stalled = 0;
 
         for execution in executions {
+            if !self.still_stalled(&execution).await? {
+                continue;
+            }
             if self.task_service.is_some()
                 || self.daemon_connections.is_some()
                 || self.task_executor.is_some()
@@ -2633,6 +2648,10 @@ mod tests {
             )
             .await
             .unwrap();
+        let scanned = ExecutionRepo::list_stalled_running(&*db, &now_rfc3339())
+            .await
+            .unwrap();
+        assert_eq!(scanned.len(), 1);
         let heartbeat = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
             .unwrap()
@@ -2642,6 +2661,7 @@ mod tests {
             .await
             .unwrap();
         let monitor = HeartbeatMonitor::new(Arc::clone(&db), event_bus);
+        assert!(!monitor.still_stalled(&scanned[0]).await.unwrap());
         assert_eq!(monitor.check_stalled_executions().await.unwrap(), 0);
         ExecutionRepo::update_last_activity_at(&*db, &execution.id, "1970-01-01T00:00:00+00:00")
             .await

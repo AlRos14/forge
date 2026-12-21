@@ -88,12 +88,28 @@ impl ReviewScheduler {
         self
     }
 
+    /// Planning preflight only. Actual checkpoint admission rechecks current
+    /// membership and independence against the frozen range contributors.
+    pub(crate) async fn reviewer_configuration_available(
+        &self,
+        task_id: &str,
+        policy: &ReviewPolicyDocument,
+    ) -> Result<bool> {
+        Ok(self
+            .reviewer_assignment(task_id, "", policy, &[])
+            .await?
+            .is_ok())
+    }
+
     /// Reconcile only events that can change review coverage or its triggers.
     pub async fn process_domain_event(&self, event: &DomainEvent) -> Result<usize> {
         if event.scope_type != "task" || !self.is_review_trigger(event).await? {
             return Ok(0);
         }
-        self.reconcile_task(&event.scope_id).await
+        match self.reconcile_task(&event.scope_id).await {
+            Err(error) if error_code(&error) == Some(CHECKPOINT_LIMIT) => Ok(0),
+            result => result,
+        }
     }
 
     /// Bounded durable scan; call periodically as well as on EventBus wakeups.
@@ -117,7 +133,15 @@ impl ReviewScheduler {
                 break;
             }
             for task_id in &batch {
-                created = created.saturating_add(self.reconcile_task(task_id).await?);
+                match self.reconcile_task(task_id).await {
+                    Ok(count) => created = created.saturating_add(count),
+                    Err(error) if error_code(&error) == Some(CHECKPOINT_LIMIT) => {
+                        // This repository has no review budget. Preserve its
+                        // coverage blocker without starving unrelated events,
+                        // terminal reconciliation or other Tasks.
+                    }
+                    Err(error) => return Err(error),
+                }
                 scanned += 1;
                 after = Some(task_id.clone());
                 *recovery_after = after.clone();
@@ -215,9 +239,26 @@ impl ReviewScheduler {
                                     latest_head,
                                 )
                                 .await?
-                                .map(|(reason, head)| (reason, head, None))
+                                .map(|(reason, head)| {
+                                    // A coordinator turn can race activation after
+                                    // reservation. Re-admit that exact charged row.
+                                    let queued = rows.checkpoints.iter().find(|c| {
+                                        c.state == ReviewCheckpointState::Queued
+                                            && c.policy_revision == policy.revision
+                                            && c.head_commit == head
+                                            && c.reasons.contains(&reason)
+                                    });
+                                    (reason, head, queued.cloned())
+                                })
                             };
                             if let Some((reason, head, existing_checkpoint)) = trigger {
+                                if head == latest_head && !crate::validation_post_integration::ready_for_automatic_review(
+                                    &self.db, self.event_bus.as_deref(), &task, &repository.repo_id,
+                                    &latest.target_workspace_id, &head,
+                                ).await? {
+                                    self.emit_coverage_changed(task_id, &repository.repo_id).await?;
+                                    continue;
+                                }
                                 if self.checkpoint_count(task_id, &repository.repo_id).await?
                                     >= i64::from(policy.policy.max_checkpoints_per_repo)
                                     && existing_checkpoint.is_none()
@@ -243,7 +284,12 @@ impl ReviewScheduler {
                                         Ok(Some(_)) => count += 1,
                                         Ok(None) => {}
                                         Err(error)
-                                            if error_code(&error) == Some(NOTHING_TO_REVIEW) => {}
+                                            if matches!(
+                                                error_code(&error),
+                                                Some(
+                                                    NOTHING_TO_REVIEW | "coordination.turn_running"
+                                                )
+                                            ) => {}
                                         Err(error) => reconciliation_error = Some(error),
                                     }
                                 }
@@ -386,7 +432,26 @@ impl ReviewScheduler {
                 .await?;
         if coverage.status == super::ReviewCoverageStatus::Unchanged
             || (coverage.frontier_commit.as_deref() == Some(head.as_str())
-                && coverage.ranges.iter().any(|range| range.valid_edge))
+                && coverage.ranges.iter().any(|range| range.valid_edge)
+                && !self
+                    .needs_policy_refresh(
+                        &checkpoint.task_id,
+                        &checkpoint.repo_id,
+                        &head,
+                        policy.revision,
+                        &latest,
+                    )
+                    .await?
+                && self
+                    .fresh_wait_context(
+                        &checkpoint.task_id,
+                        &checkpoint.repo_id,
+                        &head,
+                        policy.revision,
+                        &coverage.open_finding_ids,
+                    )
+                    .await?
+                    .is_none())
         {
             let now = db::now_rfc3339();
             let event = review_event(
@@ -555,7 +620,9 @@ impl ReviewScheduler {
                 state: ReviewCheckpointState::Queued,
                 reasons: vec![ReviewCheckpointReason::Recheck],
                 attempt,
-                base_commit: Some(range.base_commit),
+                // A queued checkpoint cannot carry a base or range. Admission
+                // re-derives both from coverage and the exact correction.
+                base_commit: None,
                 head_commit: range.head_commit,
                 range_id: None,
                 policy_revision: policy.revision,
@@ -595,6 +662,271 @@ impl ReviewScheduler {
         })
     }
 
+    /// An explicit boundary checkpoint must resolve repository membership from
+    /// the WorkUnit's selected writable repos, not by pairing every WorkUnit
+    /// with every declared repository.
+    async fn work_unit_writes_repository(
+        &self,
+        task_id: &str,
+        work_unit_id: &str,
+        repo_id: &str,
+    ) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM work_unit_effective_repository
+                 WHERE task_id = ? AND work_unit_id = ? AND repo_id = ?
+             )",
+        )
+        .bind(task_id)
+        .bind(work_unit_id)
+        .bind(repo_id)
+        .fetch_one(self.db.pool())
+        .await?)
+    }
+
+    /// A correction review must cover the Task's review base, not only the
+    /// failed boundary's delta. The initial request_changes range advanced the
+    /// coverage frontier but did not pass, so a delta-only correction range
+    /// could never satisfy the plan barrier. Integration recovery has the same
+    /// obligation: its original failed receipt cannot be finalized until this
+    /// full-base independent review passes.
+    async fn correction_review_base(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        head: &str,
+    ) -> Result<Option<String>> {
+        let is_correction: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM work_unit_repository_integration integration
+                 WHERE integration.task_id = ? AND integration.repo_id = ?
+                   AND (
+                       EXISTS (SELECT 1 FROM review_correction_link link
+                               WHERE link.task_id=integration.task_id AND link.repo_id=integration.repo_id
+                                 AND link.correction_work_unit_id=integration.work_unit_id)
+                       OR EXISTS (
+                           SELECT 1 FROM work_unit_integration_recovery recovery
+                           JOIN task_coordination_request request ON request.id=recovery.request_id
+                           JOIN task_coordination_materialization materialization
+                             ON materialization.plan_artifact_id=request.plan_artifact_id
+                            AND materialization.task_id=recovery.task_id
+                           WHERE recovery.task_id=integration.task_id
+                             AND integration.work_unit_id IN (SELECT value FROM json_each(materialization.work_unit_ids_json))
+                       )
+                   )
+                   AND integration.outcome IN ('success', 'unchanged')
+                   AND integration.target_after_sha IS NOT NULL
+                   AND (
+                       integration.target_after_sha = ?
+                       OR EXISTS (
+                           SELECT 1
+                           FROM work_unit_integration_reachable reachable
+                           WHERE reachable.task_id = integration.task_id
+                             AND reachable.repo_id = integration.repo_id
+                             AND reachable.start_commit = integration.target_after_sha
+                             AND reachable.head_commit = ?
+                       )
+                   )
+             )",
+        )
+        .bind(task_id)
+        .bind(repo_id)
+        .bind(head)
+        .bind(head)
+        .fetch_one(self.db.pool())
+        .await?;
+        if !is_correction {
+            return Ok(None);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT base_commit FROM task_review_base
+             WHERE task_id = ? AND repo_id = ?
+             ORDER BY revision DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .bind(repo_id)
+        .fetch_optional(self.db.pool())
+        .await?)
+    }
+
+    /// A typed recheck retains its exact frozen parent range. The deterministic
+    /// recheck id locates the parent; durable subject checks supply authority.
+    /// Human retries at a newer head retain the normal coverage-derived path.
+    async fn recheck_review_base(&self, checkpoint: &ReviewCheckpoint) -> Result<Option<String>> {
+        if let Some((parent_id, attempt)) = checkpoint
+            .id
+            .strip_prefix("review-recheck:")
+            .and_then(|value| value.rsplit_once(':'))
+        {
+            let parent = self
+                .db
+                .get_review_checkpoint(parent_id)
+                .await?
+                .filter(|parent| {
+                    parent.task_id == checkpoint.task_id
+                        && parent.repo_id == checkpoint.repo_id
+                        && parent.head_commit == checkpoint.head_commit
+                        && parent.attempt < checkpoint.attempt
+                        && attempt.parse::<i64>().ok() == Some(checkpoint.attempt)
+                })
+                .ok_or_else(|| {
+                    coordination(
+                        "review.report.subject_mismatch",
+                        "recheck parent differs from its frozen subject",
+                    )
+                })?;
+            let range_id = parent.range_id.as_deref().ok_or_else(|| {
+                coordination(
+                    "review.report.subject_mismatch",
+                    "recheck parent has no frozen range",
+                )
+            })?;
+            let range = self
+                .db
+                .get_review_range(range_id)
+                .await?
+                .filter(|range| {
+                    range.task_id == checkpoint.task_id
+                        && range.repo_id == checkpoint.repo_id
+                        && range.head_commit == checkpoint.head_commit
+                })
+                .ok_or_else(|| {
+                    coordination(
+                        "review.report.subject_mismatch",
+                        "recheck frozen range is unavailable",
+                    )
+                })?;
+            return Ok(Some(range.base_commit));
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(checkpoint.base_commit, range_row.base_commit)
+             FROM review_checkpoint checkpoint
+             LEFT JOIN review_range range_row ON range_row.id = checkpoint.range_id
+             WHERE checkpoint.task_id = ? AND checkpoint.repo_id = ?
+               AND checkpoint.head_commit = ?
+               AND checkpoint.state != 'queued'
+               AND COALESCE(checkpoint.base_commit, range_row.base_commit) IS NOT NULL
+             ORDER BY checkpoint.attempt DESC, checkpoint.created_at DESC, checkpoint.id DESC
+             LIMIT 1",
+        )
+        .bind(&checkpoint.task_id)
+        .bind(&checkpoint.repo_id)
+        .bind(&checkpoint.head_commit)
+        .fetch_optional(self.db.pool())
+        .await?)
+    }
+
+    /// A correction created from the failed review of a plan boundary is the
+    /// next exact boundary head. Planned boundary ids keep naming the original
+    /// WorkUnit, so the scheduler must follow the persisted correction links
+    /// rather than review the failed head again. Repeated failure and rework
+    /// chains are followed to their exact latest integrated correction; a
+    /// single link is not enough once a correction is reviewed again.
+    async fn corrected_boundary_head(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        boundary_head: &str,
+    ) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar(include_str!("corrected_boundary_head.sql"))
+                .bind(boundary_head)
+                .bind(task_id)
+                .bind(repo_id)
+                .fetch_optional(self.db.pool())
+                .await?,
+        )
+    }
+
+    // A changed Human snapshot may address a wait without changing Git.
+    // Automatic scheduling and coordinator requests cannot poll this path.
+    async fn fresh_wait_context(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        head: &str,
+        policy_revision: i64,
+        open_ids: &[String],
+    ) -> Result<Option<i64>> {
+        if open_ids.is_empty() {
+            return Ok(None);
+        }
+        Ok(sqlx::query_scalar(include_str!("fresh_wait_context.sql"))
+            .bind(task_id)
+            .bind(repo_id)
+            .bind(head)
+            .bind(policy_revision)
+            .bind(json!(open_ids).to_string())
+            .fetch_optional(self.db.pool())
+            .await?)
+    }
+
+    // Coverage counts historical reviewed edges. A plan prerequisite instead
+    // needs a passing path under the current policy. Refresh once from the
+    // pinned base when the only pass at this head predates that policy.
+    async fn needs_policy_refresh(
+        &self,
+        task_id: &str,
+        repo_id: &str,
+        head: &str,
+        revision: i64,
+        rows: &ReviewCoverageRows,
+    ) -> Result<bool> {
+        if rows.checkpoints.iter().any(|c| {
+            c.head_commit == head
+                && c.policy_revision == revision
+                && !matches!(
+                    c.state,
+                    ReviewCheckpointState::Blocked
+                        | ReviewCheckpointState::Superseded
+                        | ReviewCheckpointState::Queued
+                )
+        }) || !rows.checkpoints.iter().any(|c| {
+            c.head_commit == head
+                && c.policy_revision < revision
+                && c.state == ReviewCheckpointState::Reviewed
+                && rows.reports.iter().any(|report| {
+                    report.checkpoint_id == c.id && report.verdict == db::ReviewVerdict::Pass
+                })
+        }) {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM review_plan_checkpoint_candidate_barrier
+             WHERE task_id=? AND repo_id=? AND reviewed_pass=0)",
+        )
+        .bind(task_id)
+        .bind(repo_id)
+        .fetch_one(self.db.pool())
+        .await?)
+    }
+
+    async fn related_correction_in_progress(
+        &self,
+        rows: &ReviewCoverageRows,
+        frontier: &str,
+    ) -> Result<bool> {
+        let Some(latest) = latest_success(&rows.integrations) else {
+            return Ok(false);
+        };
+        if latest.target_before_sha != frontier
+            || rows.checkpoints.iter().any(|c| {
+                Some(&c.head_commit) == latest.target_after_sha.as_ref()
+                    && c.state == ReviewCheckpointState::Queued
+            })
+        {
+            return Ok(false);
+        }
+        Ok(sqlx::query_scalar(include_str!("related_correction.sql"))
+            .bind(&latest.id)
+            .bind(&latest.task_id)
+            .bind(&latest.repo_id)
+            .bind(frontier)
+            .fetch_one(self.db.pool())
+            .await?)
+    }
+
     async fn automatic_trigger(
         &self,
         task_id: &str,
@@ -626,38 +958,142 @@ impl ReviewScheduler {
             return Ok(None);
         };
 
-        if policy.policy.risk_class == db::ReviewRiskClass::R2 {
-            for checkpoint in self.db.list_active_review_plan_checkpoints(task_id).await? {
+        if frontier == latest_head
+            && self
+                .needs_policy_refresh(task_id, repo_id, latest_head, policy.revision, rows)
+                .await?
+        {
+            return Ok(Some((
+                ReviewCheckpointReason::AfterWorkUnit,
+                latest_head.to_owned(),
+            )));
+        }
+
+        // One independent lookup can cover all outstanding evidence on this
+        // head. The activation transaction rechecks authority and exact IDs.
+        if frontier == latest_head
+            && self
+                .db
+                .evidence_search_due(
+                    task_id,
+                    repo_id,
+                    latest_head,
+                    policy.revision,
+                    &coverage.open_finding_ids,
+                )
+                .await?
+        {
+            return Ok(Some((
+                ReviewCheckpointReason::EvidenceSearch,
+                latest_head.to_owned(),
+            )));
+        }
+
+        let plan_checkpoints = self.db.list_active_review_plan_checkpoints(task_id).await?;
+        if !plan_checkpoints.is_empty() {
+            for checkpoint in plan_checkpoints {
                 if !checkpoint.repository_ids.iter().any(|id| id == repo_id) {
                     continue;
                 }
-                let mut head = None;
+                let mut relevant_units = 0_usize;
                 let mut all_integrated = true;
+                let mut head: Option<(String, String, String)> = None;
                 for work_unit_id in &checkpoint.work_unit_ids {
+                    if !self
+                        .work_unit_writes_repository(task_id, work_unit_id, repo_id)
+                        .await?
+                    {
+                        continue;
+                    }
+                    relevant_units += 1;
                     let integration = rows
                         .integrations
                         .iter()
                         .filter(|row| {
                             row.work_unit_id == *work_unit_id
-                                && row.outcome == WorkUnitRepositoryIntegrationOutcome::Success
+                                && matches!(
+                                    row.outcome,
+                                    WorkUnitRepositoryIntegrationOutcome::Success
+                                        | WorkUnitRepositoryIntegrationOutcome::Unchanged
+                                )
                                 && row.target_after_sha.is_some()
                         })
                         .max_by(|left, right| {
                             (&left.started_at, &left.id).cmp(&(&right.started_at, &right.id))
                         });
                     if let Some(integration) = integration {
-                        head = integration.target_after_sha.as_deref();
+                        let after_sha = integration
+                            .target_after_sha
+                            .clone()
+                            .expect("successful integration has a target SHA");
+                        let order = (integration.started_at.clone(), integration.id.clone());
+                        if head
+                            .as_ref()
+                            .is_none_or(|current| (&order.0, &order.1) > (&current.0, &current.1))
+                        {
+                            head = Some((order.0, order.1, after_sha));
+                        }
                     } else {
                         all_integrated = false;
                         break;
                     }
                 }
-                if all_integrated {
-                    if let Some(head) = head.filter(|head| *head != frontier) {
-                        return Ok(Some((
-                            ReviewCheckpointReason::AfterWorkUnit,
-                            head.to_owned(),
-                        )));
+                if relevant_units > 0 && all_integrated {
+                    if let Some((_, _, mut head)) = head {
+                        if let Some(corrected) = self
+                            .corrected_boundary_head(task_id, repo_id, &head)
+                            .await?
+                        {
+                            head = corrected;
+                        }
+                        // A ready consumer is prepared from the current
+                        // integrated repository. Independent later commits
+                        // cannot leave it waiting for coverage the scheduler
+                        // would otherwise defer until Task completion.
+                        if head != latest_head {
+                            let candidates: Vec<String> = sqlx::query_scalar(
+                                "SELECT DISTINCT work_unit_id
+                                 FROM review_plan_checkpoint_candidate_barrier
+                                 WHERE task_id = ? AND plan_artifact_id = ?
+                                   AND plan_key = ? AND repo_id = ? AND reviewed_pass = 0",
+                            )
+                            .bind(task_id)
+                            .bind(&checkpoint.plan_artifact_id)
+                            .bind(&checkpoint.plan_key)
+                            .bind(repo_id)
+                            .fetch_all(self.db.pool())
+                            .await?;
+                            for candidate in candidates {
+                                if db::WorkUnitRepo::list_active_execution_ids(
+                                    &*self.db, &candidate,
+                                )
+                                .await?
+                                .is_empty()
+                                    && db::WorkUnitRepo::list_dependencies(&*self.db, &candidate)
+                                        .await?
+                                        .iter()
+                                        .all(|dependency| dependency.satisfied)
+                                {
+                                    head = latest_head.to_owned();
+                                    break;
+                                }
+                            }
+                        }
+                        // A pending automatic review of an older boundary would
+                        // be cancelled as stale on the very next tick. Include
+                        // the outstanding boundary in the current delta even
+                        // while downstream consumers have other prerequisites.
+                        if head != frontier && latest_head != frontier {
+                            // Share the next review with an adjacent correction.
+                            // Existing reservations and explicit requests stay exact.
+                            if self.related_correction_in_progress(rows, frontier).await? {
+                                return Ok(None);
+                            }
+                            return Ok(Some((
+                                ReviewCheckpointReason::AfterWorkUnit,
+                                latest_head.to_owned(),
+                            )));
+                        }
                     }
                 }
             }
@@ -767,7 +1203,48 @@ impl ReviewScheduler {
         let coverage = coverage_service
             .compute(task_id, repo_id, Some(head))
             .await?;
+        let at_frontier = coverage.frontier_commit.as_deref() == Some(head);
+        let expected_context_revision = if at_frontier
+            && coverage.status != super::ReviewCoverageStatus::Unchanged
+            && request
+                .as_ref()
+                .is_some_and(|r| r.source_kind == ReviewRequestSourceKind::Human)
+        {
+            self.fresh_wait_context(
+                task_id,
+                repo_id,
+                head,
+                policy.revision,
+                &coverage.open_finding_ids,
+            )
+            .await?
+        } else {
+            None
+        };
+        let evidence_search = reason == ReviewCheckpointReason::EvidenceSearch;
+        if evidence_search
+            && (!at_frontier
+                || !self
+                    .db
+                    .evidence_search_due(
+                        task_id,
+                        repo_id,
+                        head,
+                        policy.revision,
+                        &coverage.open_finding_ids,
+                    )
+                    .await?)
+        {
+            return Ok(None);
+        }
+        let refresh = evidence_search
+            || expected_context_revision.is_some()
+            || (at_frontier
+                && self
+                    .needs_policy_refresh(task_id, repo_id, head, policy.revision, &rows)
+                    .await?);
         if existing_checkpoint.is_none()
+            && !refresh
             && reason != ReviewCheckpointReason::Recheck
             && (coverage.status == super::ReviewCoverageStatus::Unchanged
                 || (coverage.frontier_commit.as_deref() == Some(head)
@@ -793,7 +1270,7 @@ impl ReviewScheduler {
                 ));
             }
         }
-        let base_commit = existing_checkpoint
+        let mut base_commit = existing_checkpoint
             .as_ref()
             .and_then(|checkpoint| checkpoint.base_commit.clone())
             .or_else(|| {
@@ -803,7 +1280,27 @@ impl ReviewScheduler {
                     .or(coverage.base_commit.as_deref())
                     .map(str::to_owned)
             });
-        let mut blocked_code = coverage.reason_code.clone();
+        if refresh {
+            base_commit.clone_from(&coverage.base_commit);
+        }
+        // Select the full correction/recovery range before choosing its
+        // independent reviewer, not only when freezing the range afterward.
+        if reason != ReviewCheckpointReason::Recheck {
+            if let Some(correction_base) =
+                self.correction_review_base(task_id, repo_id, head).await?
+            {
+                base_commit = Some(correction_base);
+            }
+        }
+        // Availability/attribution failures belong to their exact attempt.
+        // Recompute them from current authority and this range; only intrinsic
+        // base failures may prevent evaluating a new checkpoint.
+        let mut blocked_code = coverage.reason_code.clone().filter(|code| {
+            matches!(
+                code.as_str(),
+                BASE_UNKNOWN | "review.coverage.base_not_ancestor"
+            )
+        });
         let mut blocked_detail_json = None;
         let mut contributors = None;
         if blocked_code.is_none() {
@@ -831,6 +1328,11 @@ impl ReviewScheduler {
                 .reviewer_assignment(task_id, repo_id, &policy.policy, &facts.contributors)
                 .await?
             {
+                Ok(actor) if evidence_search && !matches!(actor, Some(ActorRef::Agent(_))) => {
+                    blocked_code = Some(REVIEWER_UNAVAILABLE.to_owned());
+                    blocked_detail_json = None;
+                    None
+                }
                 Ok(actor) => {
                     assigned_actor = actor;
                     Some(policy.policy.reviewer_role.clone())
@@ -845,6 +1347,14 @@ impl ReviewScheduler {
             None
         };
 
+        if expected_context_revision.is_some()
+            && self.has_active_checkpoint(task_id, repo_id).await?
+        {
+            return Err(coordination(
+                CHECKPOINT_ACTIVE,
+                "another review checkpoint is already active for this repository",
+            ));
+        }
         let now = db::now_rfc3339();
         let requested_attempt = retry
             .as_ref()
@@ -947,10 +1457,49 @@ impl ReviewScheduler {
             created_at: now.clone(),
             updated_at: now.clone(),
         });
-        let supersede = retry
+        let mut supersede = retry
             .as_ref()
             .map(|(id, version, _, _, _)| vec![(id.clone(), *version)])
             .unwrap_or_default();
+        // Under a current automatic grant, a fresh eligible assignment may
+        // replace obsolete preflight availability blocks. No cognitive review
+        // or verdict is retried or approved; every consumed checkpoint remains
+        // counted and each superseded version is checked transactionally.
+        if blocked_code.is_none()
+            && assigned_actor.is_some()
+            && request.is_none()
+            && retry.is_none()
+            && existing_checkpoint.is_none()
+            && policy.policy.trigger_mode == ReviewTriggerMode::Auto
+        {
+            let authorized = TaskCoordinationRepo::get_task_coordination(&*self.db, task_id)
+                .await?
+                .is_some_and(|coordination| {
+                    coordination.mode == TaskCoordinationMode::PrepareAndExecute
+                        && coordination.revoked_at.is_none()
+                        && !coordination.team_stale
+                });
+            if authorized {
+                let repo = RepoRepo::get_by_id(&*self.db, repo_id)
+                    .await?
+                    .ok_or_else(|| ServiceError::not_found("repo", repo_id.to_owned()))?;
+                let source = resolve_repo_source(&repo, &self.workspace_root).await?;
+                for old in rows.checkpoints.iter().filter(|old| {
+                    old.state == ReviewCheckpointState::Blocked
+                        && old.blocked_code.as_deref() == Some(REVIEWER_UNAVAILABLE)
+                        && old.range_id.is_none()
+                }) {
+                    if git::is_ancestor(Path::new(&source), &old.head_commit, head).await? {
+                        supersede.push((old.id.clone(), old.version));
+                        events.push(review_event(
+                            "review.checkpoint_state_changed", "review_checkpoint", &old.id, task_id,
+                            json!({"task_id":task_id,"repo_id":repo_id,"checkpoint_id":old.id,"from_state":"blocked","state":"superseded","version":old.version+1,"blocked_code":old.blocked_code,"reason":"current automatic reviewer assignment supersedes unavailable preflight"}),
+                            &now, None, Some(format!("review-checkpoint-transition:{}:{}",old.id,old.version+1)),
+                        ));
+                    }
+                }
+            }
+        }
         let mut checkpoint = if existing_checkpoint.is_some() {
             checkpoint
         } else {
@@ -1020,17 +1569,25 @@ impl ReviewScheduler {
         // Re-read after inserting the queued checkpoint: its coverage trigger
         // has advanced the revision used by activation's CAS.
         let rows_after_queue = self.db.load_review_coverage_rows(task_id, repo_id).await?;
-        let base_commit = checkpoint
+        // Queued rows deliberately have no base. Freeze the same range used
+        // for contributor checks and attempt numbering, even at the frontier.
+        let mut base_commit = checkpoint
             .base_commit
             .clone()
-            .or_else(|| {
-                coverage
-                    .frontier_commit
-                    .as_deref()
-                    .or(coverage.base_commit.as_deref())
-                    .map(str::to_owned)
-            })
+            .or(base_commit)
             .ok_or_else(|| coordination(BASE_UNKNOWN, "the Task review base is unknown"))?;
+        let recheck_base = if reason == ReviewCheckpointReason::Recheck {
+            self.recheck_review_base(&checkpoint).await?
+        } else {
+            None
+        };
+        if let Some(recheck_base) = recheck_base {
+            base_commit = recheck_base;
+        } else if let Some(correction_base) =
+            self.correction_review_base(task_id, repo_id, head).await?
+        {
+            base_commit = correction_base;
+        }
         let repo = RepoRepo::get_by_id(&*self.db, repo_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("repo", repo_id.to_owned()))?;
@@ -1123,7 +1680,11 @@ impl ReviewScheduler {
             id: reviewer_wu_id.clone(),
             task_id: task_id.to_owned(),
             parent_work_unit_id: None,
-            title: format!("Review {}..{}", short_sha(&base_commit), short_sha(head)),
+            title: if evidence_search {
+                format!("Find and verify existing evidence at {}", short_sha(head))
+            } else {
+                format!("Review {}..{}", short_sha(&base_commit), short_sha(head))
+            },
             scope: "Review this exact integrated repository range for findings and resolutions."
                 .to_owned(),
             execution_instructions: None,
@@ -1188,6 +1749,7 @@ impl ReviewScheduler {
                 checkpoint_id: checkpoint.id.clone(),
                 expected_version: checkpoint.version,
                 expected_coverage_revision: rows_after_queue.state_revision,
+                expected_context_revision,
                 range,
                 contributors: range_contributors,
                 work_unit,
@@ -1419,7 +1981,7 @@ impl ReviewScheduler {
 
     async fn checkpoint_count(&self, task_id: &str, repo_id: &str) -> Result<i64> {
         Ok(sqlx::query_scalar(
-            "SELECT COUNT(*) FROM review_checkpoint WHERE task_id = ? AND repo_id = ?",
+            "SELECT COUNT(*) FROM chargeable_review_checkpoint WHERE task_id = ? AND repo_id = ?",
         )
         .bind(task_id)
         .bind(repo_id)
@@ -1548,9 +2110,14 @@ impl ReviewScheduler {
                 coverage.revision
             )),
         );
+        let event_id = event.id.clone();
         let committed = DomainEventRepo::append_event(&*self.db, event).await?;
-        if let Some(event_bus) = self.event_bus.as_deref() {
-            DomainEventService::publish_committed_hint(event_bus, &committed);
+        // Reconciliation reuses an immutable event for an unchanged revision.
+        // Republishing that replay makes every browser refetch the whole Task.
+        if committed.id == event_id {
+            if let Some(event_bus) = self.event_bus.as_deref() {
+                DomainEventService::publish_committed_hint(event_bus, &committed);
+            }
         }
         Ok(())
     }
@@ -1676,6 +2243,51 @@ fn size_threshold_reached(size: &git::NumstatSummary, threshold: &db::ReviewSize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn p0_boundary_follows_latest_recovery_and_ignores_foreign_or_failed_results() {
+        let pool = db::create_sqlite_pool("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            r#"
+            CREATE TABLE review_range(id, task_id, repo_id, head_commit);
+            CREATE TABLE review_range_report(range_id, task_id, repo_id, report_artifact_id);
+            CREATE TABLE review_correction_link(report_artifact_id, task_id, repo_id, correction_work_unit_id);
+            CREATE TABLE work_unit_repository_integration(
+                task_id, repo_id, work_unit_id, target_after_sha, started_at, id, outcome);
+            CREATE TABLE work_unit_integration_recovery(task_id, request_id, source_work_unit_id);
+            CREATE TABLE task_coordination_request(id, plan_artifact_id);
+            CREATE TABLE task_coordination_materialization(task_id, plan_artifact_id, work_unit_ids_json);
+            INSERT INTO review_range VALUES ('a','t','r','base'),('b','t','r','first');
+            INSERT INTO review_range_report VALUES ('a','t','r','x'),('b','t','r','y');
+            INSERT INTO review_correction_link VALUES
+                ('x','t','r','w1'),('x','t','r','w1'),('y','t','r','w2');
+            INSERT INTO work_unit_integration_recovery VALUES ('t','request','w2');
+            INSERT INTO task_coordination_request VALUES ('request','plan');
+            INSERT INTO task_coordination_materialization VALUES ('t','plan','["w3","w4"]');
+            INSERT INTO work_unit_repository_integration VALUES
+                ('t','r','w1','first',1,'i1','success'),
+                ('t','r','w2','older',2,'i2','success'),
+                ('t','r','w3','tie',3,'i3','success'),
+                ('t','r','w4','final',3,'i4','unchanged'),
+                ('t','r','w4','failed',4,'i5','conflict'),
+                ('other','r','w3','unrelated',5,'i6','success'),
+                ('t','other','w4','unrelated',6,'i7','success');
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (start, expected) in [("base", "final"), ("first", "final"), ("empty", "empty")] {
+            let actual: String = sqlx::query_scalar(include_str!("corrected_boundary_head.sql"))
+                .bind(start)
+                .bind("t")
+                .bind("r")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn review_range_scheduler_events_do_not_embed_review_text_or_commits() {

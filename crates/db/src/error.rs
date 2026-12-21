@@ -48,6 +48,9 @@ pub enum DbError {
     #[error("a Task integration operation is already active")]
     TaskIntegrationOperationBusy,
 
+    #[error("the exact WorkUnit result was already integrated")]
+    WorkUnitIntegrationAlreadySucceeded,
+
     #[error("the coordinator replan repository-set base is stale")]
     TaskRepositoryReplanBaseStale,
 
@@ -131,6 +134,12 @@ pub enum DbError {
 
     #[error("Task quality-request budget is exhausted")]
     QualityRequestBudgetExhausted,
+
+    #[error("a same-repository range correction prerequisite or exact integrated base is pending")]
+    ReviewCorrectionPrerequisitePending,
+
+    #[error("an active or newer range correction already owns this finding")]
+    ReviewCorrectionOwnerActive,
 
     #[error("dependency gate")]
     DependencyGate,

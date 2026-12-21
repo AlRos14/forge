@@ -16,6 +16,8 @@ struct TaskProjection {
     lifecycle: String,
     dispatch: String,
     running: i64,
+    planned: i64,
+    completed: i64,
     plan_apply_incomplete: bool,
 }
 
@@ -33,7 +35,15 @@ impl ProjectPlanService {
         let document: ProjectPlanDocument = decode(row.try_get("document_json")?)?;
 
         let task_rows = sqlx::query(
-            "SELECT t.id,t.title,COALESCE(l.state,'backlog') AS lifecycle_state,
+            "WITH progress AS (
+                 SELECT w.task_id, COUNT(*) AS planned, SUM(w.status='completed') AS completed
+                 FROM task scope JOIN work_unit_progress w ON w.task_id=scope.id
+                 WHERE scope.project_id=?1 AND scope.deleted_at IS NULL
+                   AND w.status!='cancelled' AND w.progress_kind='planned'
+                 GROUP BY w.task_id
+             )
+             SELECT COALESCE(p.planned,0) AS planned, COALESCE(p.completed,0) AS completed,
+                    t.id,t.title,COALESCE(l.state,'backlog') AS lifecycle_state,
                     COALESCE(d.state,'idle') AS dispatch_state,
                     (SELECT COUNT(*) FROM execution e WHERE e.task_id=t.id AND e.status='running') AS running_executions,
                     EXISTS(SELECT 1 FROM project_plan_import_task i
@@ -46,7 +56,8 @@ impl ProjectPlanService {
              FROM task t
              LEFT JOIN task_lifecycle l ON l.task_id=t.id
              LEFT JOIN task_dispatch d ON d.task_id=t.id
-             WHERE t.project_id=? AND t.deleted_at IS NULL
+             LEFT JOIN progress p ON p.task_id=t.id
+             WHERE t.project_id=?1 AND t.deleted_at IS NULL
              ORDER BY t.created_at,t.id",
         )
         .bind(project_id)
@@ -61,6 +72,8 @@ impl ProjectPlanService {
                     lifecycle: row.try_get("lifecycle_state")?,
                     dispatch: row.try_get("dispatch_state")?,
                     running: row.try_get("running_executions")?,
+                    planned: row.try_get("planned")?,
+                    completed: row.try_get("completed")?,
                     plan_apply_incomplete: row.try_get("plan_apply_incomplete")?,
                 })
             })
@@ -255,6 +268,8 @@ impl ProjectPlanService {
                 unsatisfied_task_ids: unsatisfied.get(&task.id).cloned().unwrap_or_default(),
                 parallel_level: *level_by_task.get(&task.id).unwrap_or(&0),
                 running_executions: task.running,
+                planned_work_units: task.planned,
+                completed_planned_work_units: task.completed,
                 estimate_min_minutes: plan_node.and_then(|node| node.estimate_min_minutes),
                 estimate_max_minutes: plan_node.and_then(|node| node.estimate_max_minutes),
                 phase: plan_node.and_then(|node| node.phase.clone()),

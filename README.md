@@ -63,6 +63,7 @@ exposure.
 ## Documentation
 
 - [Architecture](docs/architecture.md)
+- [Operating Tasks from the UI](docs/concepts/task-operations.md)
 - [Task operating model](docs/concepts/task-operating-model.md)
 - [WorkUnits](docs/concepts/work-units.md)
 - [Review, validation, and Gates](docs/concepts/review-and-validation.md)

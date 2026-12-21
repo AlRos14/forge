@@ -127,6 +127,11 @@ pub struct ExecutionStartParams {
     #[ts(type = "unknown")]
     pub prompt: serde_json::Value,
     pub invocation: crate::HarnessInvocation,
+    /// Trusted one-shot availability probe for this exact Execution. Only the
+    /// server may set it from a durable Human request; it is never an Agent
+    /// configuration or arbitrary request field.
+    #[serde(default)]
+    pub availability_probe: bool,
     #[ts(type = "number | null")]
     pub max_turns: Option<u32>,
 }
@@ -375,6 +380,7 @@ mod tests {
             executor_config: serde_json::json!({"model":"test"}),
             prompt: serde_json::json!({"description":"continue"}),
             invocation,
+            availability_probe: false,
             max_turns: None,
         }
     }
@@ -394,6 +400,27 @@ mod tests {
             assert_eq!(decoded.invocation, invocation);
             assert_eq!(decoded.role, "coder");
         }
+    }
+
+    #[test]
+    fn execution_start_availability_probe_defaults_false_and_round_trips_true() {
+        let mut payload = serde_json::to_value(execution_start_params(HarnessInvocation::Start))
+            .expect("start params serialize");
+        assert_eq!(payload["availability_probe"], false);
+        payload
+            .as_object_mut()
+            .expect("start params object")
+            .remove("availability_probe");
+        let decoded: ExecutionStartParams =
+            serde_json::from_value(payload).expect("missing probe defaults");
+        assert!(!decoded.availability_probe);
+
+        let mut params = execution_start_params(HarnessInvocation::Start);
+        params.availability_probe = true;
+        let encoded = serde_json::to_value(params).expect("probe params serialize");
+        let decoded: ExecutionStartParams =
+            serde_json::from_value(encoded).expect("probe params deserialize");
+        assert!(decoded.availability_probe);
     }
 
     #[test]
@@ -486,6 +513,7 @@ mod tests {
             executor_config: serde_json::json!({"executor_type":"codex","config":{}}),
             prompt: serde_json::json!({"description":"start"}),
             invocation: crate::HarnessInvocation::Start,
+            availability_probe: false,
             max_turns: None,
         })
         .expect("Start payload serializes");

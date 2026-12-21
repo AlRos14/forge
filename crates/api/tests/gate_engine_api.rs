@@ -4,7 +4,7 @@ mod common;
 
 use api_types::{
     GateEvaluationResponse, GatePolicyRevisionResponse, GateResponse, TaskLifecycleResponse,
-    TaskResponse,
+    TaskResponse, TaskReviewPolicyResponse,
 };
 use axum::http::{Method, StatusCode};
 use common::{create_project_and_repo, json_request, setup_git_repo, test_app, TestDir};
@@ -282,11 +282,6 @@ async fn review_range_gate_generators_preserve_current_review_coverage() {
         StatusCode::OK,
     )
     .await;
-    let owner_id: String = sqlx::query_scalar("SELECT owner_id FROM project WHERE id = ?")
-        .bind(&project_id)
-        .fetch_one(harness.state.db.pool())
-        .await
-        .expect("Project owner");
     let review_policy = json!({
         "schema_version": 1,
         "risk_class": "r1",
@@ -299,23 +294,22 @@ async fn review_range_gate_generators_preserve_current_review_coverage() {
         "coordinator_may_request": true,
         "max_checkpoints_per_repo": 12
     });
-    let review_policy_digest = "a".repeat(64);
+    let mut review_policy_digests = Vec::new();
     for task_id in [&task.id, &v2_task.id] {
-        sqlx::query(
-            "INSERT INTO task_review_policy_revision (
-             task_id, revision, state, policy_json, digest, risk_class,
-             coverage_required, source, created_by_user_id, created_at, superseded_at
-         ) VALUES (?, 1, 'current', ?, ?, 'r1', 1, 'owner', ?, ?, NULL)",
+        let updated: TaskReviewPolicyResponse = json_request(
+            &harness.app,
+            Method::PUT,
+            &format!("/api/v1/tasks/{task_id}/review-policy"),
+            json!({"expected_revision": 1, "policy": review_policy.clone()}),
+            StatusCode::OK,
         )
-        .bind(task_id)
-        .bind(review_policy.to_string())
-        .bind(&review_policy_digest)
-        .bind(&owner_id)
-        .bind(db::now_rfc3339())
-        .execute(harness.state.db.pool())
-        .await
-        .expect("current Task review policy");
+        .await;
+        let current = updated.policy.expect("current Task review policy");
+        assert_eq!(current.revision, 2);
+        review_policy_digests.push(current.digest);
     }
+    let v1_policy_digest = &review_policy_digests[0];
+    let v2_policy_digest = &review_policy_digests[1];
 
     let decision = json!({
         "proposal_id": "proposal-exact",
@@ -347,10 +341,10 @@ async fn review_range_gate_generators_preserve_current_review_coverage() {
     .await;
     let v1_policy = v1_gate.active_policy.expect("v4 policy is returned").policy;
     assert_eq!(v1_policy["schema_version"], 4);
-    assert_eq!(v1_policy["review_coverage"]["review_policy_revision"], 1);
+    assert_eq!(v1_policy["review_coverage"]["review_policy_revision"], 2);
     assert_eq!(
-        v1_policy["review_coverage"]["review_policy_digest"],
-        review_policy_digest
+        v1_policy["review_coverage"]["review_policy_digest"].as_str(),
+        Some(v1_policy_digest.as_str())
     );
 
     let v2_gate: GateResponse = json_request(
@@ -374,10 +368,10 @@ async fn review_range_gate_generators_preserve_current_review_coverage() {
     .await;
     let v2_policy = v2_gate.active_policy.expect("v4 policy is returned").policy;
     assert_eq!(v2_policy["schema_version"], 4);
-    assert_eq!(v2_policy["review_coverage"]["review_policy_revision"], 1);
+    assert_eq!(v2_policy["review_coverage"]["review_policy_revision"], 2);
     assert_eq!(
-        v2_policy["review_coverage"]["review_policy_digest"],
-        review_policy_digest
+        v2_policy["review_coverage"]["review_policy_digest"].as_str(),
+        Some(v2_policy_digest.as_str())
     );
 
     let mut revised_decision = decision.clone();
@@ -403,7 +397,11 @@ async fn review_range_gate_generators_preserve_current_review_coverage() {
     assert_eq!(revised_v1.schema_version, 4);
     assert_eq!(
         revised_v1.policy["review_coverage"]["review_policy_revision"],
-        1
+        2
+    );
+    assert_eq!(
+        revised_v1.policy["review_coverage"]["review_policy_digest"].as_str(),
+        Some(v1_policy_digest.as_str())
     );
 
     // Revising to identical policy content cannot append a duplicate digest.
@@ -448,6 +446,10 @@ async fn review_range_gate_generators_preserve_current_review_coverage() {
     assert_eq!(revised_v2.schema_version, 4);
     assert_eq!(
         revised_v2.policy["review_coverage"]["review_policy_revision"],
-        1
+        2
+    );
+    assert_eq!(
+        revised_v2.policy["review_coverage"]["review_policy_digest"].as_str(),
+        Some(v2_policy_digest.as_str())
     );
 }

@@ -105,6 +105,10 @@ pub struct ProjectPlanNodeResponse {
     pub parallel_level: usize,
     #[ts(type = "number")]
     pub running_executions: i64,
+    #[ts(type = "number")]
+    pub planned_work_units: i64,
+    #[ts(type = "number")]
+    pub completed_planned_work_units: i64,
     #[ts(type = "number | null")]
     pub estimate_min_minutes: Option<i64>,
     #[ts(type = "number | null")]

@@ -152,6 +152,7 @@ fn checkpoint_reason(reason: DbCheckpointReason) -> ReviewCheckpointReason {
         DbCheckpointReason::Baseline => ReviewCheckpointReason::Baseline,
         DbCheckpointReason::Delta => ReviewCheckpointReason::Delta,
         DbCheckpointReason::AfterWorkUnit => ReviewCheckpointReason::AfterWorkUnit,
+        DbCheckpointReason::EvidenceSearch => ReviewCheckpointReason::EvidenceSearch,
         DbCheckpointReason::SizeThreshold => ReviewCheckpointReason::SizeThreshold,
         DbCheckpointReason::Requested => ReviewCheckpointReason::Requested,
         DbCheckpointReason::Final => ReviewCheckpointReason::Final,
@@ -257,6 +258,8 @@ fn coverage_status(
 fn coverage_response(
     coverage: services::review_range::RepoCoverage,
     rows: db::ReviewCoverageRows,
+    checkpoints_used: u32,
+    waiting_work_unit_ids: Vec<String>,
 ) -> RepoReviewCoverageResponse {
     let ranges = coverage
         .ranges
@@ -286,6 +289,8 @@ fn coverage_response(
         })
         .collect();
     RepoReviewCoverageResponse {
+        checkpoints_used: Some(checkpoints_used),
+        waiting_work_unit_ids: Some(waiting_work_unit_ids),
         repo_id: coverage.repo_id,
         status: coverage_status(coverage.status),
         reason_code: coverage.reason_code,
@@ -332,6 +337,10 @@ fn api_disposition(value: ReviewFindingDisposition) -> api_types::TaskReviewDisp
         ReviewFindingDisposition::Recheck => api_types::TaskReviewDisposition::Recheck,
         ReviewFindingDisposition::Human => api_types::TaskReviewDisposition::Human,
         ReviewFindingDisposition::Defer => api_types::TaskReviewDisposition::Defer,
+        ReviewFindingDisposition::WaitForEvidence => {
+            api_types::TaskReviewDisposition::WaitForEvidence
+        }
+        ReviewFindingDisposition::WaitForDesign => api_types::TaskReviewDisposition::WaitForDesign,
     }
 }
 
@@ -385,13 +394,18 @@ async fn finding_response(
                 created_at: resolution.created_at,
             })
             .collect();
-    let disposition = db::ReviewLedgerRepo::list_review_finding_triage(&*state.db, &finding.id)
+    let latest = db::ReviewLedgerRepo::list_review_finding_triage(&*state.db, &finding.id)
         .await?
         .into_iter()
         .max_by(|left, right| {
             (&left.created_at, &left.request_id).cmp(&(&right.created_at, &right.request_id))
-        })
+        });
+    let disposition = latest
+        .as_ref()
         .map(|triage| api_disposition(triage.disposition));
+    let resume_when = latest
+        .filter(|triage| triage.disposition.is_wait() && open_ids.contains(&finding.id))
+        .map(|triage| triage.instructions);
     let mut correction_work_unit_ids =
         db::ReviewLedgerRepo::list_review_correction_links(&*state.db, &finding.id)
             .await?
@@ -415,6 +429,7 @@ async fn finding_response(
         open: open_ids.contains(&finding.id),
         locations,
         disposition,
+        resume_when,
         correction_work_unit_ids,
         resolutions,
         created_at: finding.created_at,
@@ -490,6 +505,9 @@ pub async fn get_task_review_coverage(
         .map(|repository| repository.repo_id)
         .collect::<Vec<_>>();
     repositories.sort();
+    let mut waiting = services::review_range::barrier::waiting_by_repository(&state.db, &task_id)
+        .await
+        .map_err(ApiError::from)?;
     let mut rows = Vec::with_capacity(repositories.len());
     let mut policy_revision = None;
     for repo_id in repositories {
@@ -504,7 +522,16 @@ pub async fn get_task_review_coverage(
             .as_ref()
             .map(|policy| policy.revision)
             .or(policy_revision);
-        rows.push(coverage_response(coverage, source_rows));
+        let used = service
+            .checkpoint_usage(&task_id, &repo_id)
+            .await
+            .map_err(ApiError::from)?;
+        rows.push(coverage_response(
+            coverage,
+            source_rows,
+            used,
+            waiting.remove(&repo_id).unwrap_or_default(),
+        ));
     }
     Ok(Json(TaskReviewCoverageResponse {
         task_id,
@@ -672,20 +699,16 @@ pub async fn list_task_review_findings(
     let mut open_ids = BTreeSet::new();
     let mut all_ids = BTreeSet::new();
     for repo_id in repo_ids {
-        open_ids.extend(
-            service
-                .compute(&task_id, &repo_id, None)
-                .await
-                .map_err(ApiError::from)?
-                .open_finding_ids,
-        );
-        all_ids.extend(
-            db::ReviewLedgerRepo::load_review_coverage_rows(&*state.db, &task_id, &repo_id)
-                .await?
-                .findings
-                .into_iter()
-                .map(|finding| finding.id),
-        );
+        let findings = service
+            .finding_openness(&task_id, &repo_id)
+            .await
+            .map_err(ApiError::from)?;
+        for (id, open) in findings {
+            if open {
+                open_ids.insert(id.clone());
+            }
+            all_ids.insert(id);
+        }
     }
     let filter_ids = query.open.map(|is_open| {
         if is_open {
@@ -718,6 +741,7 @@ pub async fn list_task_review_findings(
     Ok(Json(ListReviewFindingsResponse {
         items: futures_util::future::try_join_all(findings).await?,
         next_cursor: page.next_cursor,
+        total_findings: u32::try_from(all_ids.len()).ok(),
     }))
 }
 

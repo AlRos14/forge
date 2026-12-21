@@ -19,7 +19,7 @@ use std::{
 };
 
 const MAX_REVIEWER_ROLE_BYTES: usize = 64;
-const MAX_CHECKPOINTS_PER_REPO: u32 = 64;
+const MAX_CHECKPOINTS_PER_REPO: u32 = 128;
 
 pub struct ReviewPolicyService {
     db: Arc<SqliteDb>,
@@ -90,7 +90,9 @@ impl ReviewPolicyService {
             return Err(invalid("size_threshold values must be at least 1"));
         }
         if !(1..=MAX_CHECKPOINTS_PER_REPO).contains(&doc.max_checkpoints_per_repo) {
-            return Err(invalid("max_checkpoints_per_repo must be between 1 and 64"));
+            return Err(invalid(
+                "max_checkpoints_per_repo must be between 1 and 128",
+            ));
         }
         Ok(())
     }
@@ -452,6 +454,15 @@ mod tests {
     }
 
     #[test]
+    fn review_range_policy_accepts_extended_checkpoint_budgets() {
+        for limit in [1, 64, 128] {
+            let mut document = policy();
+            document.max_checkpoints_per_repo = limit;
+            ReviewPolicyService::validate(&document).unwrap();
+        }
+    }
+
+    #[test]
     fn review_range_policy_rejects_out_of_contract_values() {
         rejected(|doc| doc.schema_version = 2);
         rejected(|doc| doc.coverage_required = false);
@@ -464,7 +475,7 @@ mod tests {
         rejected(|doc| doc.size_threshold.changed_lines = 0);
         rejected(|doc| doc.size_threshold.changed_files = 0);
         rejected(|doc| doc.max_checkpoints_per_repo = 0);
-        rejected(|doc| doc.max_checkpoints_per_repo = 65);
+        rejected(|doc| doc.max_checkpoints_per_repo = 129);
     }
 
     #[test]

@@ -73,6 +73,8 @@ function planNode(
     unsatisfied_task_ids: [],
     parallel_level: 0,
     running_executions: 0,
+    planned_work_units: 0,
+    completed_planned_work_units: 0,
     estimate_min_minutes: 10,
     estimate_max_minutes: 20,
     phase: 'build',
@@ -227,6 +229,54 @@ describe('ProjectPlanPage', () => {
 
   afterEach(() => {
     useAuthStore.setState({ user: null })
+  })
+
+  it('counts completed Tasks separately from cancelled work, workers and delivery', () => {
+    setupPage(
+      graph({
+        nodes: [
+          planNode('done', 'Shipped', { lifecycle_state: 'done', readiness: 'blocked' }),
+          planNode('a', 'Design', {
+            lifecycle_state: 'active',
+            planned_work_units: 7,
+            completed_planned_work_units: 3,
+          }),
+          planNode('b', 'Build UI', {
+            readiness: 'blocked',
+            unsatisfied_task_ids: ['task-a'],
+            phase: 'release',
+          }),
+          planNode('merge', 'Awaiting merge', {
+            lifecycle_state: 'ready_to_merge',
+            readiness: 'blocked',
+          }),
+          planNode('cancel', 'Retired work', {
+            lifecycle_state: 'cancelled',
+            readiness: 'blocked',
+          }),
+        ],
+      }),
+    )
+    const summary = within(screen.getByRole('region', { name: '1 of 4 tasks completed' }))
+    expect(summary.getByText('Task plan · 3 of 7 work items completed')).toBeTruthy()
+    expect(summary.getByText('No active executions')).toBeTruthy()
+    expect(summary.getByText('Ready to merge')).toBeTruthy()
+    expect(summary.getByText('Cancelled tasks outside the total · 1')).toBeTruthy()
+    fireEvent.click(summary.getByRole('button', { name: 'Blocked · 1' }))
+    expect(summary.getByRole('link', { name: 'Design' }).getAttribute('href')).toBe('/tasks/task-a')
+    expect(summary.getByRole('link', { name: 'Build UI' })).toBeTruthy()
+    expect(summary.queryByText('Shipped')).toBeNull()
+    fireEvent.change(summary.getByRole('searchbox'), { target: { value: 'no match' } })
+    expect(summary.getByText('No matches for these filters.')).toBeTruthy()
+    expect(screen.getByRole('region', { name: '1 of 4 tasks completed' })).toBeTruthy()
+  })
+
+  it('does not claim completion when all Tasks were cancelled', () => {
+    setupPage(
+      graph({ nodes: [planNode('old', 'Retired', { lifecycle_state: 'cancelled', phase: null })] }),
+    )
+    expect(screen.getByText('No current tasks')).toBeTruthy()
+    expect(screen.queryByText(/of 0 tasks completed/)).toBeNull()
   })
 
   it('renders a diamond DAG, distinguishes potential and running work, and filters by phase', () => {
@@ -418,6 +468,42 @@ describe('ProjectPlanPage', () => {
       expected_version: 4,
       idempotency_key: 'project-plan-apply:proposal-1',
     })
+  })
+
+  it('previews indirect dependencies across phases and leaves authorization explicit', () => {
+    const { authorize } = setupPage(
+      graph({
+        nodes: [
+          planNode('a', 'Foundation', { phase: 'build' }),
+          planNode('b', 'Bridge', { phase: 'prep', lifecycle_state: 'done', parallel_level: 1 }),
+          planNode('c', 'Release', { phase: 'release', parallel_level: 2 }),
+          planNode('d', 'Unrelated', { phase: 'release' }),
+        ],
+        edges: [
+          { predecessor_key: 'a', successor_key: 'b', inferred: false, source_ids: [] },
+          { predecessor_key: 'b', successor_key: 'c', inferred: true, source_ids: [] },
+        ],
+      }),
+    )
+    fireEvent.change(screen.getByRole('combobox', { name: 'Filter by phase' }), {
+      target: { value: 'release' },
+    })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Plan up to a task' }), {
+      target: { value: 'c' },
+    })
+    const apply = screen.getByRole('button', { name: 'Replace selection' })
+    fireEvent.click(apply)
+    expect(
+      screen.getByRole('button', { name: 'Authorize 2 selected' }).hasAttribute('disabled'),
+    ).toBe(false)
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Include the goal' }))
+    fireEvent.click(apply)
+    expect(authorize.mutate).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Authorize 1 selected' }))
+    expect(authorize.mutate).toHaveBeenCalledWith(
+      expect.objectContaining({ task_ids: ['task-a'] }),
+      expect.anything(),
+    )
   })
 
   it('authorizes the explicitly selected phase slice with a separate Task concurrency cap', () => {

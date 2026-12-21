@@ -36,7 +36,10 @@ export function layoutProjectGraph(nodes: LayoutNode[]) {
   }
 }
 
-export function edgePath(edge: ProjectPlanEdge, positions: Map<string, PositionedNode>) {
+export function edgePath(
+  edge: Pick<ProjectPlanEdge, 'predecessor_key' | 'successor_key'>,
+  positions: Map<string, PositionedNode>,
+) {
   const from = positions.get(edge.predecessor_key)
   const to = positions.get(edge.successor_key)
   if (!from || !to) return null

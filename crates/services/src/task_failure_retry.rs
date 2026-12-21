@@ -19,13 +19,14 @@ use sqlx::Row;
 use crate::{domain_event_service::DomainEventService, task_lifecycle::*, Result, ServiceError};
 
 const POLICY_REF: &str = "forge.task_failure_retry";
-const POLICY_VERSION: i64 = 3;
+const POLICY_VERSION: i64 = 4;
 const POLICY_CANONICAL_V1: &str =
     "forge.task_failure_retry:v1:review_request_changes=3;validation_failed=2;execution_failed=3;merge_failed=1";
 const POLICY_CANONICAL_V2: &str =
     "forge.task_failure_retry:v2:review_request_changes=3;validation_failed=2;execution_failed=3;work_unit_integration_failed=1;task_merge_failed=1";
-const POLICY_CANONICAL: &str =
+const POLICY_CANONICAL_V3: &str =
     "forge.task_failure_retry:v3:review_request_changes=3;validation_failed=2;execution_failed=3;work_unit_integration_failed=1;task_merge_failed=1;scoped_retry_epochs=true";
+const POLICY_CANONICAL: &str = "forge.task_failure_retry:v4:review_request_changes=16;validation_failed=12;execution_failed=32;work_unit_integration_failed=8;task_merge_failed=1;scoped_retry_epochs=true;review_report_repair=orchestrator";
 const OVERRIDE_POLICY_REF: &str = "forge.task_retry_override";
 const OVERRIDE_POLICY_VERSION: i64 = 1;
 const OVERRIDE_POLICY_CANONICAL: &str =
@@ -77,7 +78,7 @@ impl TaskFailureRetryService {
         decision_id: &str,
     ) -> Result<TaskLifecycleTransitionResult> {
         if let Some(event) = self
-            .persist_retry_exhaustion_override(task_id, exhaustion_receipt_id, decision_id)
+            .persist_retry_exhaustion_override(task_id, exhaustion_receipt_id, decision_id, None)
             .await?
         {
             DomainEventService::publish_committed_hint(&self.event_bus, &event);
@@ -90,10 +91,18 @@ impl TaskFailureRetryService {
         task_id: &str,
         exhaustion_receipt_id: &str,
         decision_id: &str,
+        user_id: Option<&str>,
     ) -> Result<Option<DomainEvent>> {
         let override_digest = override_policy_digest();
         let retry_digest = policy_digest();
-        let mut tx = self.db.pool().begin().await?;
+        let mut tx = self.db.pool().begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(user_id) = user_id {
+            let authorized:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM task t JOIN project_member m ON m.project_id=t.project_id JOIN user u ON u.id=m.user_id JOIN decision_actor a ON a.task_id=t.id AND a.actor_kind='human' AND a.actor_id=u.id WHERE t.id=? AND t.deleted_at IS NULL AND m.user_id=? AND m.role IN ('owner','admin') AND a.decision_id=?)")
+                .bind(task_id).bind(user_id).bind(decision_id).fetch_one(&mut *tx).await?;
+            if !authorized {
+                return Err(ServiceError::AuthorizationDenied{message:"The current Project owner or administrator must be a Human author of this exact Decision".to_owned()});
+            }
+        }
         let existing = sqlx::query(
             "SELECT task_id, exhaustion_receipt_id, authorization_event_id,
                     expected_task_version
@@ -484,6 +493,7 @@ impl TaskFailureRetryService {
                    AND receipt.policy_ref = ?
                    AND ((receipt.policy_version = ? AND receipt.policy_digest = ?)
                      OR (receipt.policy_version = ? AND receipt.policy_digest = ?)
+                     OR (receipt.policy_version = ? AND receipt.policy_digest = ?)
                      OR (receipt.policy_version = ? AND receipt.policy_digest = ?))
                    AND source.scope_type = 'task'
                    AND source.scope_id = receipt.task_id
@@ -518,6 +528,8 @@ impl TaskFailureRetryService {
         .bind(POLICY_REF)
         .bind(POLICY_VERSION)
         .bind(policy_digest)
+        .bind(3_i64)
+        .bind(hex::encode(Sha256::digest(POLICY_CANONICAL_V3.as_bytes())))
         .bind(2_i64)
         .bind(policy_digest_v2())
         .bind(1_i64)
@@ -1076,6 +1088,10 @@ impl TaskFailureRetryService {
         .bind(retry_epoch)
         .execute(&mut *transaction)
         .await?;
+        if failure.kind == "execution_failed" {
+            crate::review_report_repair::record_in_tx(&mut transaction, &failure.id, &event.id)
+                .await?;
+        }
         transaction.commit().await?;
         DomainEventService::publish_committed_hint(&self.event_bus, &event);
         Ok(FailureReceipt {
@@ -1218,10 +1234,11 @@ async fn load_receipt(
 
 fn new_retry_receipt_budget(kind: &str) -> Option<i64> {
     match kind {
-        "review_request_changes" => Some(3),
-        "validation_failed" => Some(2),
-        "execution_failed" => Some(3),
-        "work_unit_integration_failed" | "task_merge_failed" => Some(1),
+        "review_request_changes" => Some(16),
+        "validation_failed" => Some(12),
+        "execution_failed" => Some(32),
+        "work_unit_integration_failed" => Some(8),
+        "task_merge_failed" => Some(1),
         // V101 receipts remain immutable history, but V108 split future
         // failures into their exact WorkUnit/TaskMerge domains.
         _ => None,
@@ -1276,6 +1293,7 @@ fn retry_policy_matches(version: i64, digest: &str) -> bool {
     match version {
         1 => digest == policy_digest_v1(),
         2 => digest == policy_digest_v2(),
+        3 => digest == hex::encode(Sha256::digest(POLICY_CANONICAL_V3.as_bytes())),
         POLICY_VERSION => digest == policy_digest(),
         _ => false,
     }
@@ -1283,6 +1301,114 @@ fn retry_policy_matches(version: i64, digest: &str) -> bool {
 
 fn parse_payload(event: &DomainEvent) -> Value {
     serde_json::from_str(&event.payload_json).unwrap_or(Value::Null)
+}
+
+impl TaskFailureRetryService {
+    pub async fn pending_exhaustions(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<api_types::RetryExhaustionResponse>> {
+        let rows=sqlx::query("SELECT receipt.id,receipt.failure_kind,receipt.failure_ref,t.version FROM task_failure_retry_receipt receipt JOIN task t ON t.id=receipt.task_id JOIN task_lifecycle lifecycle ON lifecycle.task_id=t.id WHERE t.id=? AND t.deleted_at IS NULL AND lifecycle.state='blocked' AND lifecycle.reason_kind='retry_budget_exhausted' AND receipt.disposition='exhausted' AND NOT EXISTS(SELECT 1 FROM task_retry_override o WHERE o.exhaustion_receipt_id=receipt.id) ORDER BY receipt.created_at,receipt.id")
+            .bind(task_id).fetch_all(self.db.pool()).await?;
+        let mut result = Vec::new();
+        for row in rows {
+            let id: String = row.try_get("id")?;
+            let failure_kind: String = row.try_get("failure_kind")?;
+            let action = retry_override_action(&failure_kind, &id);
+            let proposal=sqlx::query("SELECT p.id,p.content_version,(SELECT d.id FROM decision d WHERE d.proposal_id=p.id AND d.task_id=p.task_id AND d.proposal_version=p.content_version AND d.outcome='approve' AND d.policy_ref=? AND d.policy_version=? AND d.policy_digest=? ORDER BY d.created_at DESC,d.id DESC LIMIT 1) AS decision_id FROM proposal p WHERE p.task_id=? AND p.action=? AND p.target_kind='task' AND p.target_id=? AND p.required_policy_ref=? AND p.required_policy_version=? AND p.required_policy_digest=? ORDER BY p.created_at DESC,p.id DESC LIMIT 1")
+                .bind(OVERRIDE_POLICY_REF).bind(OVERRIDE_POLICY_VERSION).bind(override_policy_digest()).bind(task_id).bind(&action).bind(task_id).bind(OVERRIDE_POLICY_REF).bind(OVERRIDE_POLICY_VERSION).bind(override_policy_digest()).fetch_optional(self.db.pool()).await?;
+            result.push(api_types::RetryExhaustionResponse {
+                id,
+                failure_kind,
+                failure_ref: row.try_get("failure_ref")?,
+                task_version: row.try_get("version")?,
+                action,
+                policy_ref: OVERRIDE_POLICY_REF.to_owned(),
+                policy_version: OVERRIDE_POLICY_VERSION,
+                policy_digest: override_policy_digest(),
+                proposal_id: proposal.as_ref().map(|row| row.try_get("id")).transpose()?,
+                proposal_version: proposal
+                    .as_ref()
+                    .map(|row| row.try_get("content_version"))
+                    .transpose()?,
+                decision_id: proposal
+                    .as_ref()
+                    .map(|row| row.try_get::<Option<String>, _>("decision_id"))
+                    .transpose()?
+                    .flatten(),
+            });
+        }
+        Ok(result)
+    }
+
+    pub async fn authorize_human_retry_override(
+        &self,
+        task_id: &str,
+        receipt_id: &str,
+        decision_id: &str,
+        user_id: &str,
+    ) -> Result<TaskLifecycleTransitionResult> {
+        if let Some(event) = self
+            .persist_retry_exhaustion_override(task_id, receipt_id, decision_id, Some(user_id))
+            .await?
+        {
+            DomainEventService::publish_committed_hint(&self.event_bus, &event);
+        }
+        self.resume_retry_exhaustion_effect(task_id).await
+    }
+}
+
+impl TaskFailureRetryService {
+    pub async fn status(&self, task_id: &str) -> Result<api_types::TaskFailureRetryStatus> {
+        let mut budgets = Vec::new();
+        for kind in [
+            "review_request_changes",
+            "validation_failed",
+            "execution_failed",
+            "work_unit_integration_failed",
+            "task_merge_failed",
+        ] {
+            let epoch:i64=sqlx::query_scalar("SELECT COALESCE(MAX(retry_epoch),0) FROM task_retry_override WHERE task_id=? AND failure_kind=?")
+                .bind(task_id).bind(kind).fetch_one(self.db.pool()).await?;
+            let consumed:i64=sqlx::query_scalar("SELECT COUNT(*) FROM task_failure_retry_receipt WHERE task_id=? AND failure_kind=? AND retry_epoch=?")
+                .bind(task_id).bind(kind).bind(epoch).fetch_one(self.db.pool()).await?;
+            let pending_exhaustions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM task_failure_retry_receipt receipt WHERE receipt.task_id=? AND receipt.failure_kind=? AND receipt.disposition='exhausted'
+                AND NOT EXISTS(SELECT 1 FROM task_retry_override override WHERE override.exhaustion_receipt_id=receipt.id)")
+                .bind(task_id).bind(kind).fetch_one(self.db.pool()).await?;
+            budgets.push(api_types::TaskFailureRetryBudget {
+                failure_kind: kind.to_owned(),
+                consumed,
+                retry_budget: new_retry_receipt_budget(kind).unwrap_or_default(),
+                retry_epoch: epoch,
+                pending_exhaustions,
+            });
+        }
+        let rows=sqlx::query("SELECT repair.*,source.error FROM review_report_repair repair JOIN execution source ON source.id=repair.source_execution_id
+            WHERE repair.task_id=? AND repair.state IN ('queued','authorized','retrying')
+            AND (source.id=(SELECT latest.id FROM execution latest WHERE latest.work_unit_id=repair.work_unit_id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)
+             OR EXISTS(SELECT 1 FROM execution child WHERE child.id=repair.retry_execution_id AND child.status IN ('running','pending')))
+            ORDER BY repair.created_at,repair.source_execution_id LIMIT 32")
+            .bind(task_id).fetch_all(self.db.pool()).await?;
+        let report_repairs = rows
+            .into_iter()
+            .map(|row| {
+                Ok(api_types::ReviewReportRepairResponse {
+                    source_execution_id: row.try_get("source_execution_id")?,
+                    work_unit_id: row.try_get("work_unit_id")?,
+                    checkpoint_id: row.try_get("checkpoint_id")?,
+                    state: row.try_get("state")?,
+                    coordinator_execution_id: row.try_get("coordinator_execution_id")?,
+                    retry_execution_id: row.try_get("retry_execution_id")?,
+                    validation_error: row.try_get("error")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(api_types::TaskFailureRetryStatus {
+            policy_version: POLICY_VERSION,
+            budgets,
+            report_repairs,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1378,6 +1504,20 @@ mod tests {
             .consume(&first_event, &first_failure)
             .await
             .expect("first failure is rework");
+        // Preserve the boundary case as the production default grows.
+        for _ in 1..new_retry_receipt_budget("work_unit_integration_failed").unwrap() {
+            let (source, failure) = retry_test_failure(
+                &db,
+                &task_id,
+                "work_unit_integration_failed",
+                &new_uuid_v4(),
+            )
+            .await;
+            service
+                .consume(&source, &failure)
+                .await
+                .expect("fill ordinary retry allowance");
+        }
         let (exhaustion_source, exhaustion_failure) = retry_test_failure(
             &db,
             &task_id,
@@ -1554,7 +1694,12 @@ mod tests {
         // Task PATCH before lifecycle replay. The old CAS plan conflicts;
         // replay must load the current Task version and apply once.
         service
-            .persist_retry_exhaustion_override(&task_id, &second_receipt_id, &second_decision.id)
+            .persist_retry_exhaustion_override(
+                &task_id,
+                &second_receipt_id,
+                &second_decision.id,
+                None,
+            )
             .await
             .expect("final override commits before its lifecycle effect");
         let lifecycle_before_replay = TaskLifecycleRepo::get_task_lifecycle(&*db, &task_id)
@@ -1729,7 +1874,13 @@ mod tests {
         .fetch_one(db.pool())
         .await
         .expect("late failure receipt");
-        assert_eq!(delayed_epoch_and_attempt, (0, 4));
+        assert_eq!(
+            delayed_epoch_and_attempt,
+            (
+                0,
+                new_retry_receipt_budget("work_unit_integration_failed").unwrap() + 3
+            )
+        );
         assert_eq!(delayed_receipt.disposition, "exhausted");
 
         let (next_event, next_failure) = retry_test_failure(
@@ -1757,7 +1908,7 @@ mod tests {
         assert_eq!(epoch_and_attempt, (2, 1));
 
         let other_kind_failure_id = new_uuid_v4();
-        for _ in 0..3 {
+        for _ in 0..=new_retry_receipt_budget("validation_failed").unwrap() {
             let failure = FailureFact {
                 kind: "validation_failed",
                 id: format!("{}-{}", other_kind_failure_id, new_uuid_v4()),
@@ -1834,7 +1985,7 @@ mod tests {
         );
 
         let mut reverse_order_receipts = Vec::new();
-        for attempt in 0..3 {
+        for attempt in 0..new_retry_receipt_budget("work_unit_integration_failed").unwrap() + 2 {
             let (event, failure) = retry_test_failure(
                 &db,
                 &other_task_id,
@@ -1937,7 +2088,7 @@ mod tests {
         assert_eq!(reverse_transition_count, 1);
 
         let mut stale_receipt_id = None;
-        for attempt in 0..2 {
+        for attempt in 0..=new_retry_receipt_budget("work_unit_integration_failed").unwrap() {
             let (source, failure) = retry_test_failure(
                 &db,
                 &stale_task_id,
@@ -1984,6 +2135,7 @@ mod tests {
                 &stale_task_id,
                 &stale_receipt_id,
                 &stale_decision.id,
+                None,
             )
             .await
             .expect("durable override precedes the lifecycle effect");
@@ -2246,7 +2398,7 @@ mod tests {
         .expect("V110 Task seeds through the historical lifecycle trigger");
         let v110_bus = Arc::new(EventBus::new(8));
         let v110_service = TaskFailureRetryService::new(Arc::clone(&db), Arc::clone(&v110_bus));
-        for attempt in 0..2 {
+        for attempt in 0..=new_retry_receipt_budget("work_unit_integration_failed").unwrap() {
             let (event, failure) = retry_test_failure(
                 &db,
                 &v110_task_id,
@@ -2283,10 +2435,38 @@ mod tests {
             crate::collaboration_service::CollaborationActorSource::Human(user_id.clone()),
         )
         .await;
-        v110_service
-            .authorize_retry_exhaustion_override(&v110_task_id, &v110_receipt_id, &v110_decision.id)
+        // Preserve a real v3 override under the historical V110 guard. Current
+        // v4 admission is deliberately available only after the forward migration.
+        let legacy_version: i64 = sqlx::query_scalar("SELECT version FROM task WHERE id=?")
+            .bind(&v110_task_id)
+            .fetch_one(db.pool())
             .await
-            .expect("V110 override history is created before table rebuild");
+            .unwrap();
+        let legacy_ref: String =
+            sqlx::query_scalar("SELECT failure_ref FROM task_failure_retry_receipt WHERE id=?")
+                .bind(&v110_receipt_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        let legacy_digest = hex::encode(Sha256::digest(POLICY_CANONICAL_V3.as_bytes()));
+        let legacy_event=DomainEventRepo::append_event(&*db,CreateDomainEvent {
+            id:new_uuid_v4(),event_type:"task.retry_override_authorized".to_owned(),entity_type:"task".to_owned(),entity_id:v110_task_id.clone(),
+            actor_type:"human".to_owned(),actor_id:Some(user_id.clone()),scope_type:"task".to_owned(),scope_id:v110_task_id.clone(),
+            correlation_id:v110_receipt_id.clone(),causation_id:Some(v110_decision.id.clone()),causation_depth:0,dedupe_key:None,
+            payload_json:json!({"task_id":v110_task_id,"exhaustion_receipt_id":v110_receipt_id,"failure_kind":"work_unit_integration_failed",
+              "failure_ref":legacy_ref,"decision_id":v110_decision.id,"retry_epoch":1,"expected_task_version":legacy_version,
+              "retry_policy_ref":POLICY_REF,"retry_policy_version":3,"retry_policy_digest":legacy_digest,
+              "authorization_policy_ref":OVERRIDE_POLICY_REF,"authorization_policy_version":OVERRIDE_POLICY_VERSION,
+              "authorization_policy_digest":override_policy_digest()}).to_string(),created_at:now_rfc3339(),
+        }).await.unwrap();
+        sqlx::query("INSERT INTO task_retry_override(id,task_id,failure_kind,exhaustion_receipt_id,decision_id,authorization_event_id,
+            retry_epoch,expected_task_version,retry_policy_ref,retry_policy_version,retry_policy_digest,
+            authorization_policy_ref,authorization_policy_version,authorization_policy_digest,created_at)
+            VALUES(?,?,'work_unit_integration_failed',?,?,?,1,?,?,3,?,?,?,?,?)")
+            .bind(new_uuid_v4()).bind(&v110_task_id).bind(&v110_receipt_id).bind(&v110_decision.id).bind(&legacy_event.id)
+            .bind(legacy_version).bind(POLICY_REF).bind(&legacy_digest).bind(OVERRIDE_POLICY_REF).bind(OVERRIDE_POLICY_VERSION)
+            .bind(override_policy_digest()).bind(now_rfc3339()).execute(db.pool()).await
+            .expect("V110 override history is created under its unchanged v3 guard before table rebuild");
 
         db::run_migrations_from(&pool, &latest_dir)
             .await
@@ -3063,7 +3243,8 @@ mod tests {
         assert_eq!(unavailable_receipts, 0);
 
         let mut source_events = Vec::new();
-        for index in 0..4 {
+        let budget = new_retry_receipt_budget("execution_failed").unwrap() as usize;
+        for index in 0..=budget {
             let execution_id = new_uuid_v4();
             let created_at = now_rfc3339();
             let (execution, event) = ExecutionRepo::create_with_event(
@@ -3116,7 +3297,7 @@ mod tests {
             source_events.push(event);
         }
 
-        for event in &source_events[..3] {
+        for event in &source_events[..budget] {
             assert_eq!(
                 service.process_domain_event(event).await.expect("consume"),
                 1
@@ -3163,7 +3344,7 @@ mod tests {
                 .expect("rework source receipt lookup")
         );
 
-        let exhausted = &source_events[3];
+        let exhausted = &source_events[budget];
         assert_eq!(
             service
                 .process_domain_event(exhausted)
@@ -3190,7 +3371,8 @@ mod tests {
                 .await
                 .expect("retry receipts");
         assert_eq!(
-            receipt_count, 4,
+            receipt_count,
+            budget as i64 + 1,
             "failure replay does not consume a second receipt"
         );
         let attempts: Vec<i64> = sqlx::query_scalar(
@@ -3201,7 +3383,7 @@ mod tests {
         .fetch_all(db.pool())
         .await
         .expect("retry attempt order");
-        assert_eq!(attempts, vec![1, 2, 3, 4]);
+        assert_eq!(attempts, (1..=budget as i64 + 1).collect::<Vec<_>>());
         assert_eq!(
             TaskLifecycleRepo::get_task_lifecycle(&*db, &task_id)
                 .await

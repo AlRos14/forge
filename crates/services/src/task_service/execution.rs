@@ -272,6 +272,204 @@ pub async fn resumable_external_session(
     Ok(session.external_session_id)
 }
 
+/// The typed availability continuation may inherit only a genuinely usable
+/// native session. A pending row without a native identity is the known-safe
+/// shape written before a provider Start failed, so the child must Start a new
+/// session instead of resuming or inheriting it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExecutorUnavailableSessionContinuation {
+    Fresh,
+    Resume(Box<HarnessSession>),
+}
+
+pub(crate) async fn executor_unavailable_continuation_session(
+    db: &SqliteDb,
+    execution: &Execution,
+    expected_agent_id: &str,
+    workspace_id: Option<&str>,
+) -> Result<ExecutorUnavailableSessionContinuation> {
+    if ExecutionRepo::has_historical_session_ambiguity(db, &execution.id).await? {
+        return Err(ServiceError::invalid_operation(
+            "executor availability continuation has ambiguous historical HarnessSession evidence",
+        ));
+    }
+    let Some(harness_session_id) = execution.harness_session_id.as_deref() else {
+        return Ok(ExecutorUnavailableSessionContinuation::Fresh);
+    };
+    let Some(session) = HarnessSessionRepo::get_by_id(db, harness_session_id).await? else {
+        return Err(ServiceError::invalid_operation(
+            "executor availability continuation HarnessSession reference is missing",
+        ));
+    };
+    let Some(agent) = AgentRepo::get_by_id(db, expected_agent_id).await? else {
+        return Err(ServiceError::not_found(
+            "agent",
+            expected_agent_id.to_owned(),
+        ));
+    };
+    let execution_harness_kind = execution
+        .executor_config_snapshot_json
+        .as_deref()
+        .and_then(|snapshot| serde_json::from_str::<Value>(snapshot).ok())
+        .and_then(|snapshot| {
+            snapshot
+                .get("executor_type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        });
+    if session.agent_id != expected_agent_id
+        || execution.agent_id.as_deref() != Some(expected_agent_id)
+        || !matches!(
+            execution.actor_ref(),
+            Some(db::ActorRef::Agent(ref actor_agent_id)) if actor_agent_id == expected_agent_id
+        )
+        || session.profile_id.as_deref() != Some(agent.profile_id.as_str())
+        || execution_harness_kind
+            .as_deref()
+            .is_some_and(|harness_kind| harness_kind != session.harness_kind)
+        || (session.workspace_id.is_some() && session.workspace_id.as_deref() != workspace_id)
+        || !harness_session_identity_matches_snapshot(
+            &agent.executor_type,
+            &agent.config_json,
+            agent.credential_ref.as_deref(),
+            &session.harness_kind,
+            &session.profile_snapshot_json,
+        )
+        || !harness_identity_matches_snapshot(
+            &agent.executor_type,
+            &agent.config_json,
+            agent.credential_ref.as_deref(),
+            execution.executor_config_snapshot_json.as_deref(),
+        )
+    {
+        return Err(ServiceError::invalid_operation(
+            "executor availability continuation HarnessSession does not match the exact Agent, profile, harness, and workspace",
+        ));
+    }
+    let external_session_id = session
+        .external_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    match &session.status {
+        HarnessSessionStatus::Pending if external_session_id.is_none() => {
+            Ok(ExecutorUnavailableSessionContinuation::Fresh)
+        }
+        HarnessSessionStatus::Active if external_session_id.is_some() => reusable_harness_session_for_agent(
+            db,
+            execution,
+            expected_agent_id,
+            workspace_id,
+        )
+        .await?
+        .map(|session| ExecutorUnavailableSessionContinuation::Resume(Box::new(session)))
+        .ok_or_else(|| {
+            ServiceError::invalid_operation(
+                "executor availability continuation HarnessSession is not resumable",
+            )
+        }),
+        HarnessSessionStatus::Pending => Err(ServiceError::invalid_operation(
+            "executor availability continuation has a pending HarnessSession with a native identity; refusing to guess",
+        )),
+        HarnessSessionStatus::Ended | HarnessSessionStatus::Failed => {
+            Err(ServiceError::invalid_operation(
+                "executor availability continuation HarnessSession is no longer reusable",
+            ))
+        }
+        HarnessSessionStatus::Active => Err(ServiceError::invalid_operation(
+            "executor availability continuation active HarnessSession has no native identity",
+        )),
+    }
+}
+
+pub(crate) async fn validate_executor_unavailable_source(
+    db: &SqliteDb,
+    origin: &Execution,
+    work_unit: &db::WorkUnit,
+    agent: &Agent,
+) -> Result<()> {
+    if origin.status != ExecutionStatus::Failed
+        || origin.task_id != work_unit.task_id
+        || origin.work_unit_id.as_deref() != Some(work_unit.id.as_str())
+        || origin.work_unit_version != Some(work_unit.version)
+        || origin.role != work_unit.role
+        || work_unit.status != db::WorkUnitStatus::Open
+    {
+        return Err(ServiceError::invalid_operation(
+            "executor availability continuation requires the current open WorkUnit revision and typed failed source",
+        ));
+    }
+    if work_unit.assigned_actor.as_ref() != Some(&db::ActorRef::Agent(agent.id.clone()))
+        || origin.agent_id.as_deref() != Some(agent.id.as_str())
+        || origin.actor_ref() != Some(db::ActorRef::Agent(agent.id.clone()))
+    {
+        return Err(ServiceError::AuthorizationDenied {
+            message: "executor availability continuation requires the exact current WorkUnit Agent"
+                .to_owned(),
+        });
+    }
+    if crate::executor_availability::executor_availability_hint(origin)
+        == crate::executor_availability::ExecutorAvailabilityHint::NotApplicable
+    {
+        return Err(ServiceError::invalid_operation(
+            "executor availability continuation requires a typed executor_unavailable source",
+        ));
+    }
+    if !crate::executor_availability::execution_is_latest_for_work_unit(
+        db,
+        &origin.id,
+        &work_unit.id,
+    )
+    .await?
+    {
+        return Err(ServiceError::invalid_operation(
+            "executor availability continuation source is not the latest WorkUnit attempt",
+        ));
+    }
+    if crate::executor_availability::execution_has_uncertain_provider_start(db, &origin.id).await? {
+        return Err(ServiceError::invalid_operation(
+            "executor availability continuation source has an uncertain provider Start",
+        ));
+    }
+    if !executor_snapshot_matches_current_agent(origin, agent) {
+        return Err(ServiceError::invalid_operation(
+            "executor availability continuation source does not match the current Agent profile and harness identity",
+        ));
+    }
+    Ok(())
+}
+
+fn executor_snapshot_matches_current_agent(execution: &Execution, agent: &Agent) -> bool {
+    let Some(snapshot) = execution
+        .executor_config_snapshot_json
+        .as_deref()
+        .and_then(|snapshot| serde_json::from_str::<Value>(snapshot).ok())
+    else {
+        return false;
+    };
+    if snapshot.get("agent_id").and_then(Value::as_str) != Some(agent.id.as_str())
+        || snapshot.get("profile_id").and_then(Value::as_str) != Some(agent.profile_id.as_str())
+    {
+        return false;
+    }
+    if snapshot
+        .get("executor_type")
+        .and_then(Value::as_str)
+        .is_none()
+        || snapshot.get("config").is_none()
+    {
+        return false;
+    }
+    harness_identity_matches_value(
+        &agent.executor_type,
+        &agent.config_json,
+        agent.credential_ref.as_deref(),
+        &snapshot,
+    )
+}
+
 fn harness_session_identity_matches_snapshot(
     agent_harness_kind: &str,
     agent_config_json: &str,
@@ -323,7 +521,7 @@ fn harness_identity_matches_snapshot(
     )
 }
 
-fn harness_identity_matches_value(
+pub(crate) fn harness_identity_matches_value(
     agent_harness_kind: &str,
     agent_config_json: &str,
     agent_credential_ref: Option<&str>,

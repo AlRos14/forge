@@ -1,9 +1,12 @@
 import { useEffect } from 'react'
-import type { QueryClient } from '@tanstack/react-query'
+import { matchQuery, type InvalidateQueryFilters, type QueryClient } from '@tanstack/react-query'
+
 import { qk } from '@/api/query-keys'
 import { apiFetch } from '@/api/client'
+import { useAuthStore } from '@/stores/auth'
 import type { EventTicketResponse, ForgeEvent, PublicEventType } from '@/types/generated'
 
+type InvalidationTarget = Pick<QueryClient, 'invalidateQueries'>
 type SsePayload = ForgeEvent
 
 type BrowserEvents = { dispatch: (name: string, detail: SsePayload) => void }
@@ -26,14 +29,14 @@ function parseSseData(raw: string): SsePayload | undefined {
   }
 }
 
-function invalidateAllActiveQueries(queryClient: QueryClient): void {
+function invalidateAllActiveQueries(queryClient: InvalidationTarget): void {
   void queryClient.invalidateQueries({
     predicate: () => true,
     refetchType: 'active',
   })
 }
 
-function invalidateProjectTaskLists(queryClient: QueryClient, projectId?: string): void {
+function invalidateProjectTaskLists(queryClient: InvalidationTarget, projectId?: string): void {
   if (projectId) {
     void queryClient.invalidateQueries({ queryKey: qk.projectTasks(projectId) })
     return
@@ -45,7 +48,7 @@ function invalidateProjectTaskLists(queryClient: QueryClient, projectId?: string
 
 export function routeSsePayload(
   payload: SsePayload,
-  queryClient: QueryClient,
+  queryClient: InvalidationTarget,
   browserEvents: BrowserEvents,
 ): void {
   const eventType = payload.event_type
@@ -77,9 +80,12 @@ export function routeSsePayload(
   if (eventType.startsWith('gate.')) {
     const taskId = typeof facts.task_id === 'string' ? facts.task_id : payload.scope_id
     if (taskId) {
-      void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.task(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.gates(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId), exact: true })
     } else {
       invalidateAllActiveQueries(queryClient)
     }
@@ -88,9 +94,20 @@ export function routeSsePayload(
   if (eventType.startsWith('execution.') && payload.entity_type === 'execution') {
     const taskId = payload.scope_type === 'task' ? payload.scope_id : undefined
     if (taskId) {
-      void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.task(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
+      // qk.task is also the prefix of every Task history query. A worker
+      // transition affects the live summary, not every past decision and PR.
       void queryClient.invalidateQueries({ queryKey: qk.executions(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId), exact: true })
+      void queryClient.invalidateQueries({ queryKey: qk.gates(taskId) })
+      if (eventType !== 'execution.started') {
+        void queryClient.invalidateQueries({ queryKey: qk.reviewLines(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.reviewExecutions(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskArtifacts(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskReworkAutomation(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskUsage(taskId) })
+      }
       void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskDiff(taskId) })
@@ -166,7 +183,19 @@ export function routeSsePayload(
       void queryClient.invalidateQueries({ queryKey: qk.reviewPolicy(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.reviewCoverage(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.reviewCheckpoints(taskId) })
-      void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId), exact: true })
+      void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
+      if (
+        eventType === 'review.coverage_changed' ||
+        eventType === 'review.range_reported' ||
+        eventType === 'review.findings_triaged' ||
+        eventType === 'review.finding_resolved'
+      ) {
+        void queryClient.invalidateQueries({ queryKey: qk.reviewFindings(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskHumanDecisions(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.taskReworkAutomation(taskId) })
+      }
+      void queryClient.invalidateQueries({ queryKey: qk.task(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.gates(taskId) })
@@ -189,12 +218,20 @@ export function routeSsePayload(
       void queryClient.invalidateQueries({ queryKey: ['task-autonomy-limits', taskId] })
       void queryClient.invalidateQueries({ queryKey: qk.taskCoordination(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskQualityRequests(taskId) })
-      void queryClient.invalidateQueries({ queryKey: qk.task(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.task(taskId), exact: true })
       void queryClient.invalidateQueries({ queryKey: qk.taskDetail(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.taskDispatch(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.workUnits(taskId) })
       void queryClient.invalidateQueries({ queryKey: qk.lifecycleTransitions(taskId) })
       invalidateProjectTaskLists(queryClient)
+      void queryClient.invalidateQueries({ queryKey: qk.taskHumanDecisions(taskId) })
+      void queryClient.invalidateQueries({ queryKey: qk.taskReworkAutomation(taskId) })
+      if (eventType === 'task.review_triaged' || eventType === 'task.repository_set_replanned') {
+        void queryClient.invalidateQueries({ queryKey: qk.reviewFindings(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.reviewCoverage(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.reviewCheckpoints(taskId) })
+        void queryClient.invalidateQueries({ queryKey: qk.reviewLines(taskId) })
+      }
       if (eventType === 'task.autonomy_limits_changed') {
         void queryClient.invalidateQueries({
           predicate: (query) => query.queryKey[0] === 'projects' && query.queryKey[2] === 'plan',
@@ -320,19 +357,70 @@ export function routeSsePayload(
   }
 }
 
+/** Domain event IDs are immutable; runtime hints without an ID remain live. */
+export function createEventDeduplicator(limit = 2048) {
+  const seen = new Set<string>()
+  return (payload: SsePayload): boolean => {
+    if (!payload.event_id) return true
+    if (seen.has(payload.event_id)) return false
+    seen.add(payload.event_id)
+    if (seen.size > limit) seen.delete(seen.values().next().value!)
+    return true
+  }
+}
+
+// Keep browser notifications immediate. Merge overlapping cache invalidations
+// from one event burst, including parent keys and predicate invalidations.
+export function collectInvalidations(client: QueryClient) {
+  const keys = new Map<string, InvalidateQueryFilters>()
+  const predicates: InvalidateQueryFilters[] = []
+  let timer: ReturnType<typeof setTimeout> | null = null
+  const clear = () => {
+    if (timer !== null) clearTimeout(timer)
+    timer = null
+    predicates.length = 0
+    keys.clear()
+  }
+  const flush = () => {
+    const filters = [...keys.values(), ...predicates]
+    clear()
+    void client.invalidateQueries({
+      predicate: (query) => filters.some((filter) => matchQuery(filter, query)),
+    })
+  }
+  const target: InvalidationTarget = {
+    invalidateQueries: (filter = {}) => {
+      if (filter.queryKey && !filter.predicate)
+        keys.set(JSON.stringify([filter.queryKey, Boolean(filter.exact)]), filter)
+      else predicates.push(filter)
+      timer ??= setTimeout(flush, 500)
+      return Promise.resolve()
+    },
+  }
+  return { target, clear }
+}
+
 export function useSSE(queryClient: QueryClient, accessToken: string | null): void {
   useEffect(() => {
     if (!accessToken) return
 
     let cancelled = false
+    const acceptEvent = createEventDeduplicator()
+    const invalidations = collectInvalidations(queryClient)
+    const sessionEpoch = useAuthStore.getState().sessionEpoch
+    const isCurrentSession = () =>
+      !cancelled &&
+      useAuthStore.getState().sessionEpoch === sessionEpoch &&
+      useAuthStore.getState().accessToken === accessToken
     let source: EventSource | null = null
     let backoffMs = 1000
     let backoffTimer: ReturnType<typeof setTimeout> | null = null
 
     const handleEvent = (event: MessageEvent<string>) => {
+      if (!isCurrentSession()) return
       const payload = parseSseData(event.data)
-      if (!payload) return
-      routeSsePayload(payload, queryClient, {
+      if (!payload || !acceptEvent(payload)) return
+      routeSsePayload(payload, invalidations.target, {
         dispatch: (name, detail) => {
           window.dispatchEvent(new CustomEvent(name, { detail }))
         },
@@ -340,9 +428,9 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
     }
 
     const scheduleReconnect = () => {
-      if (cancelled) return
+      if (!isCurrentSession()) return
       backoffTimer = setTimeout(() => {
-        if (!cancelled) {
+        if (isCurrentSession()) {
           backoffMs = Math.min(backoffMs * 2, 30_000)
           connect()
         }
@@ -350,6 +438,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
     }
 
     const connect = () => {
+      if (!isCurrentSession()) return
       if (backoffTimer) {
         clearTimeout(backoffTimer)
         backoffTimer = null
@@ -357,7 +446,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
 
       void apiFetch<EventTicketResponse>('/events/ticket', { method: 'POST' })
         .then(({ ticket }) => {
-          if (cancelled) return
+          if (!isCurrentSession()) return
           source = new EventSource(`/api/v1/events?ticket=${encodeURIComponent(ticket)}`)
 
           // Listen on generic message (unnamed events)
@@ -386,6 +475,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
             'proposal.withdrawn',
             'decision.recorded',
             'task.coordination_authorized',
+            'task.coordination_integration_recovery_changed',
             'task.coordination_revoked',
             'task.coordination_requested',
             'task.coordination_turn_started',
@@ -440,7 +530,10 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
           }
 
           source.onopen = () => {
+            if (!isCurrentSession()) return
             backoffMs = 1000
+            // Recover any changes missed between a snapshot and (re)subscription.
+            invalidateAllActiveQueries(queryClient)
           }
         })
         .catch(() => {
@@ -451,6 +544,7 @@ export function useSSE(queryClient: QueryClient, accessToken: string | null): vo
     connect()
     return () => {
       cancelled = true
+      invalidations.clear()
       if (backoffTimer) clearTimeout(backoffTimer)
       source?.close()
     }

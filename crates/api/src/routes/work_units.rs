@@ -67,7 +67,7 @@ fn readiness_to_api(readiness: services::WorkUnitReadiness) -> WorkUnitReadiness
 
 fn work_unit_response(
     unit: WorkUnit,
-    readiness: services::WorkUnitReadiness,
+    mut readiness: services::WorkUnitReadiness,
     review_subject: Option<api_types::ReviewSubjectResponse>,
     review_range: Option<api_types::WorkUnitReviewRangeResponse>,
     repository_ids: Vec<String>,
@@ -99,6 +99,15 @@ fn work_unit_response(
         version: unit.version,
         created_at: unit.created_at,
         updated_at: unit.updated_at,
+        dependencies: Some(
+            std::mem::take(&mut readiness.dependencies)
+                .into_iter()
+                .map(dependency_response)
+                .collect(),
+        ),
+        completed_execution_ids: None,
+        progress_kind: None,
+        retired_by_review: None,
         readiness: readiness_to_api(readiness),
         review_subject,
         review_range,
@@ -123,6 +132,34 @@ pub(crate) async fn response_for(
         )
         .await
         .map_err(ApiError::from)?;
+    response_with_readiness(state, unit, readiness).await
+}
+
+// Only a committed dispatcher retirement can explain a cancellation. A
+// later review of a manually cancelled unit does not change its history.
+async fn retired_corrections(
+    state: &AppState,
+    task_id: &str,
+) -> ApiResult<std::collections::HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT u.id FROM work_unit u JOIN domain_event e
+         ON e.entity_type='work_unit' AND e.entity_id=u.id
+         WHERE u.task_id=? AND u.status='cancelled' AND e.scope_id=u.task_id
+           AND e.event_type='work_unit.cancelled' AND e.actor_type='system'
+           AND json_extract(e.payload_json,'$.version')=u.version
+           AND json_extract(e.payload_json,'$.reason')='review_findings_already_fixed'",
+    )
+    .bind(task_id)
+    .fetch_all(state.db.pool())
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+async fn response_with_readiness(
+    state: &AppState,
+    unit: WorkUnit,
+    readiness: services::WorkUnitReadiness,
+) -> ApiResult<WorkUnitResponse> {
     let review_subject = services::task_rework::get_review_subject(&state.db, &unit.id)
         .await
         .map_err(ApiError::from)?
@@ -153,14 +190,22 @@ pub(crate) async fn response_for(
     let repository_ids = db::WorkUnitRepo::list_repository_ids(&*state.db, &unit.id).await?;
     let integrations =
         WorkUnitRepositoryIntegrationRepo::list_by_work_unit(&*state.db, &unit.id).await?;
-    Ok(work_unit_response(
+    let mut response = work_unit_response(
         unit,
         readiness,
         review_subject,
         review_range,
         repository_ids,
         integrations,
-    ))
+    );
+    if response.status == ApiWorkUnitStatus::Cancelled
+        && retired_corrections(state, &response.task_id)
+            .await?
+            .contains(&response.id)
+    {
+        response.retired_by_review = Some(true);
+    }
+    Ok(response)
 }
 
 pub async fn create_work_unit(
@@ -214,15 +259,111 @@ pub async fn list_work_units(
 ) -> ApiResult<Json<Vec<WorkUnitResponse>>> {
     let units = state
         .work_unit_service
-        .list(
+        .list_with_readiness(
             CollaborationActorSource::Human(user.user_id.clone()),
             &task_id,
         )
         .await
         .map_err(ApiError::from)?;
+    // All reads follow Task authorization. Preserve the same scope, ordering
+    // and immutable range bindings as the individual WorkUnit projection.
+    use std::collections::{HashMap, HashSet};
+    let mut repositories = HashMap::<String, Vec<String>>::new();
+    for (unit, repo) in state.db.task_work_unit_repositories(&task_id).await? {
+        repositories.entry(unit).or_default().push(repo);
+    }
+    let mut integrations = HashMap::<String, Vec<_>>::new();
+    for row in state.db.task_repository_integrations(&task_id).await? {
+        integrations
+            .entry(row.work_unit_id.clone())
+            .or_default()
+            .push(row);
+    }
+    let ranges: HashMap<_, _> = state
+        .db
+        .task_review_ranges(&task_id)
+        .await?
+        .into_iter()
+        .map(|range| (range.id.clone(), range))
+        .collect();
+    let mut reviews = HashMap::new();
+    for frozen in state.db.task_frozen_reviews(&task_id).await? {
+        let range = ranges
+            .get(&frozen.range_id)
+            .ok_or_else(|| ApiError::not_found("review range", frozen.range_id.clone()))?;
+        reviews.insert(
+            frozen.review_work_unit_id.clone(),
+            api_types::WorkUnitReviewRangeResponse {
+                review_work_unit_id: frozen.review_work_unit_id,
+                checkpoint_id: frozen.checkpoint_id,
+                range: super::review_ranges::range_response(range.clone()),
+                input_finding_ids: frozen
+                    .input_findings
+                    .into_iter()
+                    .map(|finding| finding.finding_id)
+                    .collect(),
+            },
+        );
+    }
+    let subjects: HashSet<String> = sqlx::query_scalar(
+        "SELECT review_work_unit_id FROM work_unit_review_subject WHERE task_id=?",
+    )
+    .bind(&task_id)
+    .fetch_all(state.db.pool())
+    .await?
+    .into_iter()
+    .collect();
+    let mut kinds: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT work_unit_id, progress_kind FROM work_unit_progress WHERE task_id=?",
+    )
+    .bind(&task_id)
+    .fetch_all(state.db.pool())
+    .await?
+    .into_iter()
+    .collect();
+    let mut completed = HashMap::<(String, i64), Vec<String>>::new();
+    for (unit, version, id) in sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT work_unit_id,work_unit_version,id FROM execution WHERE task_id=?
+         AND status='completed' AND work_unit_id IS NOT NULL AND work_unit_version IS NOT NULL
+         ORDER BY created_at DESC,id DESC",
+    )
+    .bind(&task_id)
+    .fetch_all(state.db.pool())
+    .await?
+    {
+        completed.entry((unit, version)).or_default().push(id);
+    }
+    let retired = retired_corrections(&state, &task_id).await?;
     let mut result = Vec::with_capacity(units.len());
-    for unit in units {
-        result.push(response_for(&state, &user, unit).await?);
+    for (unit, readiness) in units {
+        let subject = if subjects.contains(&unit.id) {
+            services::task_rework::get_review_subject(&state.db, &unit.id)
+                .await
+                .map_err(ApiError::from)?
+                .as_ref()
+                .map(services::task_rework::review_subject_response)
+        } else {
+            None
+        };
+        let review = reviews.remove(&unit.id);
+        let repos = repositories.remove(&unit.id).unwrap_or_default();
+        let receipts = integrations.remove(&unit.id).unwrap_or_default();
+        // Completion advances the WorkUnit version by one.
+        let version = if unit.status == db::WorkUnitStatus::Completed {
+            unit.version - 1
+        } else {
+            unit.version
+        };
+        let ids = completed
+            .remove(&(unit.id.clone(), version))
+            .unwrap_or_default();
+        let mut response = work_unit_response(unit, readiness, subject, review, repos, receipts);
+        response.completed_execution_ids = Some(ids);
+        response.progress_kind = kinds.remove(&response.id);
+        if response.status == ApiWorkUnitStatus::Cancelled && retired.contains(&response.id) {
+            response.retired_by_review = Some(true);
+        }
+        result.push(response);
     }
     Ok(Json(result))
 }

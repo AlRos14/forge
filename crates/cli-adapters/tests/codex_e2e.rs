@@ -46,6 +46,7 @@ async fn codex_adapter_writes_file_in_live_repo() -> TestResult {
         logs_path: logs_path.to_string_lossy().into_owned(),
         heartbeat_interval_seconds: 30,
         max_turns: None,
+        availability_probe: false,
         log_sender: None,
     };
 

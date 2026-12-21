@@ -62,6 +62,10 @@ async fn initial_graph_version_is_one_and_projects_every_task_before_a_plan_exis
 
     assert!(graph.version > tasks_graph.version);
     assert_eq!(graph.nodes.len(), 2);
+    for node in &graph.nodes {
+        assert_eq!(node.planned_work_units, 0);
+        assert_eq!(node.completed_planned_work_units, 0);
+    }
     assert!(graph.nodes.iter().any(|node| node.task_id == first.id));
     assert!(graph.nodes.iter().any(|node| node.task_id == second.id));
     assert!(graph.proposals.is_empty());

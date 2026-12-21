@@ -592,6 +592,14 @@ impl From<DbError> for ApiError {
                 "project_plan_apply_incomplete",
                 "Project plan apply is incomplete; retry the same request with its idempotency key",
             ),
+            DbError::ReviewCorrectionPrerequisitePending => Self::conflict_with_code(
+                "review_correction_prerequisite_pending",
+                "a same-repository range correction prerequisite or exact integrated base is still pending",
+            ),
+            DbError::ReviewCorrectionOwnerActive => Self::conflict_with_code(
+                "review_correction_owner_active",
+                "a pending range correction already owns this finding",
+            ),
             DbError::VersionConflict => Self {
                 status: StatusCode::CONFLICT,
                 code: "version_conflict",

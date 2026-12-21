@@ -279,6 +279,13 @@ impl OrchestratorWakeRepo for SqliteDb {
                  WHERE candidate.available_at <= ?
                    AND (candidate.state = 'pending'
                         OR (candidate.state = 'leased' AND candidate.lease_until <= ?))
+                   -- Leave unstarted Agent signals pending without polling
+                   -- them through a lease. Existing attempts still reconcile.
+                   AND (candidate.actor_kind <> 'agent' OR candidate.current_attempt IS NOT NULL
+                        OR NOT EXISTS (
+                            SELECT 1 FROM task_dispatch d
+                            WHERE d.task_id = candidate.task_id AND d.state = 'paused'
+                        ))
                    AND NOT EXISTS (
                         SELECT 1 FROM orchestrator_wake active
                         WHERE active.actor_kind = candidate.actor_kind

@@ -139,3 +139,60 @@ If `/data` or a workspace is not writable by `forge`, startup fails with a
 permission error instead of silently running with reduced persistence. The
 container does not fall back to root. Inspect `docker compose logs forge` and fix
 the exact mount ownership.
+
+## Local frontend-only validation
+
+The manual `Build local Linux bundle` workflow accepts `web_only=true` to
+produce a `forge-web` artifact with `SOURCE_REVISION` and an archive checksum.
+This is a local validation artifact, not a tagged release distribution. Use it
+only with a backend whose REST contracts match that frontend.
+
+A frontend-only update can preserve running Executions: copy the new hashed
+assets into the configured `FORGE_WEB_DIST_DIR` first, retain the previous
+hashed assets for already-open tabs, then atomically replace `index.html`.
+Keep the prior index for rollback and record the frontend source SHA separately
+from the installed backend source SHA. This does not restart the backend or
+grant any new Task, WorkUnit, Actor, workspace or provider authority.
+
+### Development evidence adapter
+
+Development collection is disabled by default. On Unix, set
+`FORGE_DEV_CAPTURE_SOCKET` on the **server** to the absolute path of a
+trusted Unix stream socket inside a private directory (mode 0700). Restart
+the server after changing the path. Only the server should be able to
+connect. Use a separate account or sandbox for workers. The adapter must
+authenticate the server peer, deny unrecognized targets, use development
+resources and prepared synthetic accounts only, and keep credentials out of
+Forge. Never point it at a shell, a Docker socket or a general provider API.
+
+The operator supplies the provider-specific adapter. Each connection carries
+one UTF-8 JSON request and reply, each ending in a newline. Replies are bounded
+to 20 KiB. Both requests have `version` 1 and a `target` object containing
+`environment` (always `dev`), `project_id`, `task_id`, `repo_id`, `head_commit`,
+`finding_id`, `report_artifact_id`, `decision_id` and `authorization_version`.
+
+1. For `operation` equal to `preflight`, check local availability of the
+   authorized access mechanism and prepared synthetic fixture within three
+   seconds. Use no provider calls and consume nothing. Return exactly
+   `{"access_ready":true,"fixture_ready":false}` with actual booleans. When
+   both are ready also return `preparation_id` (a public 64-character lowercase
+   SHA-256 fingerprint of the prepared operation and fixture version) and
+   `scope` (1–2048 UTF-8 bytes of non-secret text describing the exact action
+   and limits). A change in the environment must rotate the fingerprint.
+2. For `operation` equal to `collect`, the server also supplies `execution_id`
+   and `preparation_digest`, the lowercase SHA-256 of the UTF-8 JSON array
+   `[target,preparation_id,scope]` with sorted keys, compact separators and
+   literal non-ASCII text. Verify the current preparation, enforce the displayed
+   scope and atomically reject reused decision or execution IDs. Return
+   `{"state":"declined"}` if unable to proceed. Otherwise return within 30 seconds
+   a sanitized record like
+   `{"state":"collected","evidence":{"source_sha256":"<64 lowercase hex characters>","matched":true}}`.
+   Preserve the source in the approved evidence store. Include no credentials,
+   raw sessions, tokens or personal identifiers. Evidence requires a source
+   digest and accepts up to 128 named observations (lowercase ASCII letters,
+   digits and underscores, maximum 80 characters), each a boolean, unsigned
+   integer or lowercase SHA-256 digest, up to 16 KiB total. A missing, late or
+   malformed reply is uncertain and cannot be retried on the same permission.
+
+The socket is a privileged boundary. Do not mount it into Agent workspaces.
+Forge never executes repository commands to provision or probe this access.

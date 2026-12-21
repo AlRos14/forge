@@ -88,6 +88,8 @@ pub struct ProjectPlanNodeView {
     pub unsatisfied_task_ids: Vec<String>,
     pub parallel_level: usize,
     pub running_executions: i64,
+    pub planned_work_units: i64,
+    pub completed_planned_work_units: i64,
     pub estimate_min_minutes: Option<i64>,
     pub estimate_max_minutes: Option<i64>,
     pub phase: Option<String>,

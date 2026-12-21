@@ -1,4 +1,5 @@
 import { Badge } from '@/components/ui/badge'
+import { RepositoryIdentity } from '@/components/repository-identity'
 import type { Task } from '@/types/generated'
 
 export function TaskRepositoryPanel({ task }: { task: Task }) {
@@ -32,7 +33,7 @@ export function TaskRepositoryPanel({ task }: { task: Task }) {
                 className="flex min-w-0 flex-col gap-2 rounded-md border bg-muted/10 p-3 sm:flex-row sm:items-start sm:justify-between"
               >
                 <div className="min-w-0">
-                  <p className="break-all text-sm font-medium">{repository.repo_id}</p>
+                  <p className="text-sm font-medium"><RepositoryIdentity repoId={repository.repo_id} copy /></p>
                 </div>
                 <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
                   <Badge variant="outline" className="capitalize">
@@ -102,7 +103,7 @@ export function TaskRepositoryPanel({ task }: { task: Task }) {
                 <ul className="mt-2 space-y-1">
                   {batch.repositories.map((repository) => (
                     <li key={`${batch.id}:${repository.repo_id}`} className="break-all">
-                      {repository.repo_id}: {repository.state.replaceAll('_', ' ')}
+                      <RepositoryIdentity repoId={repository.repo_id} />: {repository.state.replaceAll('_', ' ')}
                       {repository.after_sha ? ` · ${repository.after_sha.slice(0, 12)}` : ''}
                     </li>
                   ))}

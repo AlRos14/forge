@@ -410,13 +410,14 @@ impl TaskService {
         Ok(())
     }
 
-    pub(super) async fn verify_active_workspace_lease(
+    pub(super) async fn verify_active_workspace_lease_inner(
         &self,
         task: &db::Task,
         workspace: &db::Workspace,
         role: &str,
         principal_id: Option<&str>,
         execution_id: &str,
+        result_capture: bool,
     ) -> Result<db::WorkspaceLease> {
         let scope = WorkUnitWorkspaceRepo::get_scope_by_id(&*self.db, &workspace.id)
             .await?
@@ -437,10 +438,12 @@ impl TaskService {
             role,
             principal_id,
             execution_id,
+            result_capture,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_active_work_unit_workspace_lease(
         &self,
         task: &db::Task,
@@ -449,6 +452,7 @@ impl TaskService {
         role: &str,
         principal_id: Option<&str>,
         execution_id: &str,
+        result_capture: bool,
     ) -> Result<db::WorkspaceLease> {
         let unit = WorkUnitRepo::get_by_id(&*self.db, work_unit_id)
             .await?
@@ -484,7 +488,12 @@ impl TaskService {
                 "WorkUnit Execution, allocation, Workspace, and lease principal do not match",
             ));
         }
-        self.ensure_task_runnable(task).await?;
+        // The retry circuit fences new dispatch, not evidence from a running
+        // admitted Execution. Exact Actor, membership, scope and lease checks
+        // below remain mandatory during result capture.
+        if !result_capture {
+            self.ensure_task_runnable(task).await?;
+        }
         self.ensure_repository_worker_identity(&task.project_id, &agent_id)
             .await?;
         let member: i64 = sqlx::query_scalar(
@@ -706,6 +715,20 @@ impl TaskService {
         &self,
         execution: &db::Execution,
     ) -> Result<Option<db::WorkspaceLease>> {
+        self.verify_execution_workspace_authority_inner(execution, false)
+            .await
+    }
+
+    pub(super) async fn verify_execution_workspace_authority_inner(
+        &self,
+        execution: &db::Execution,
+        result_capture: bool,
+    ) -> Result<Option<db::WorkspaceLease>> {
+        if result_capture && execution.status != ExecutionStatus::Running {
+            return Err(ServiceError::invalid_operation(
+                "result capture requires the exact running Execution",
+            ));
+        }
         if crate::role_capabilities::execution_has_capability(
             &self.db,
             &execution.id,
@@ -854,12 +877,13 @@ impl TaskService {
                     });
                 if is_writable {
                     writable_ids.insert(workspace.id.clone());
-                    self.verify_active_workspace_lease(
+                    self.verify_active_workspace_lease_inner(
                         &task,
                         workspace,
                         &execution.role,
                         execution.agent_id.as_deref(),
                         &execution.id,
+                        result_capture,
                     )
                     .await?;
                 } else {
@@ -932,12 +956,13 @@ impl TaskService {
         let workspace = WorkspaceRepo::get_by_id(&*self.db, workspace_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("workspace", workspace_id.to_owned()))?;
-        self.verify_active_workspace_lease(
+        self.verify_active_workspace_lease_inner(
             &task,
             &workspace,
             &execution.role,
             execution.agent_id.as_deref(),
             &execution.id,
+            result_capture,
         )
         .await
         .map(Some)

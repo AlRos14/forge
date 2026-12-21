@@ -48,8 +48,11 @@ fn parse_replan_context(
     let Some(context) = brief.context.as_deref() else {
         return Ok(None);
     };
-    let value: Value = serde_json::from_str(context)
-        .map_err(|_| invalid_plan("stored coordination context is invalid JSON"))?;
+    // Public briefs accept free-text context. Only structured replan context
+    // carries the internal binding fields checked below.
+    let Ok(value) = serde_json::from_str::<Value>(context) else {
+        return Ok(None);
+    };
     let Some(id) = value.get("coordinator_replan_id").and_then(Value::as_str) else {
         return Ok(None);
     };
@@ -77,16 +80,29 @@ fn validate_exact_replan_decision(
     decision: &db::HumanDecisionRequest,
     expected: ExactReplanDecisionBinding<'_>,
 ) -> Result<()> {
+    validate_exact_replan_decision_option(decision, expected, "approve_replan")
+}
+
+fn validate_exact_replan_decision_option(
+    decision: &db::HumanDecisionRequest,
+    expected: ExactReplanDecisionBinding<'_>,
+    expected_option: &str,
+) -> Result<()> {
+    if !matches!(expected_option, "approve_replan" | "reject") {
+        return Err(invalid_plan(
+            "replan Human decision proof requires an approve_replan or reject option",
+        ));
+    }
     if decision.task_id != expected.task_id
         || decision.source_kind != HumanDecisionSourceKind::CoordinatorReplan
         || decision.source_id != expected.replan_id
         || decision.authorization_version != Some(expected.authorization_version)
         || decision.state != db::HumanDecisionState::Answered
-        || decision.answered_option_id.as_deref() != Some("approve_replan")
+        || decision.answered_option_id.as_deref() != Some(expected_option)
         || decision.answered_by_user_id.as_deref() != Some(expected.user_id)
     {
         return Err(invalid_plan(
-            "the exact Human replan decision is not approved",
+            "the exact Human replan decision is not approved for this option",
         ));
     }
     let binding: ResumeBinding = serde_json::from_str(&decision.resume_binding_json)
@@ -869,6 +885,63 @@ impl TaskCoordinationService {
         parse_replan_context(&self.parse_brief(request)?)
     }
 
+    /// Re-read the canonical answered Human decision and its exact replan
+    /// binding before the private plan-decision operation. This deliberately
+    /// accepts only the two non-revising scope-change options.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn validate_exact_replan_plan_decision(
+        &self,
+        task_id: &str,
+        replan_id: &str,
+        decision_id: &str,
+        request: &TaskCoordinationRequest,
+        artifact_id: &str,
+        plan_digest: &str,
+        user_id: &str,
+        expected_option: &str,
+    ) -> Result<db::HumanDecisionRequest> {
+        let decision = HumanDecisionRepo::get_human_decision_request(&*self.db, decision_id)
+            .await?
+            .filter(|decision| decision.task_id == task_id)
+            .ok_or_else(|| invalid_plan("the exact Human replan decision is missing"))?;
+        if decision.source_kind != HumanDecisionSourceKind::CoordinatorReplan
+            || decision.source_id != replan_id
+        {
+            return Err(invalid_plan(
+                "the Human decision does not belong to this exact replan",
+            ));
+        }
+        let replan = TaskCoordinatorReplanRepo::get_coordinator_replan(&*self.db, replan_id)
+            .await?
+            .filter(|row| {
+                row.task_id == task_id
+                    && row.plan_request_id.as_deref() == Some(request.id.as_str())
+                    && row.human_decision_id.as_deref() == Some(decision.id.as_str())
+            })
+            .ok_or_else(|| invalid_plan("replan does not bind its exact Human decision"))?;
+        if replan.classification != Some(CoordinatorReplanClassification::ScopeOrAuthorityChange)
+            || replan.state != CoordinatorReplanState::AwaitingHuman
+        {
+            return Err(invalid_plan(
+                "only an awaiting scope/authority replan can use its exact Human decision",
+            ));
+        }
+        validate_exact_replan_decision_option(
+            &decision,
+            ExactReplanDecisionBinding {
+                task_id,
+                replan_id,
+                authorization_version: request.authorization_version,
+                request_id: &request.id,
+                artifact_id,
+                plan_digest,
+                user_id,
+            },
+            expected_option,
+        )?;
+        Ok(decision)
+    }
+
     pub(super) async fn record_replan_classification(
         &self,
         id: &str,
@@ -1151,7 +1224,7 @@ impl TaskCoordinationService {
                 .as_deref()
                 .ok_or_else(|| invalid_plan("replan answer has no Human"))?;
             let approved = self
-                .approve_plan(
+                .decide_plan_from_replan_human_decision(
                     &request.task_id,
                     &plan.artifact_id,
                     user_id,
@@ -1162,6 +1235,7 @@ impl TaskCoordinationService {
                         rationale: decision.answer_note.clone(),
                         idempotency_key: format!("human-replan:{}", decision.id),
                     },
+                    decision,
                 )
                 .await?;
             let coordination = self.require_coordination(&request.task_id).await?;
@@ -1187,7 +1261,7 @@ impl TaskCoordinationService {
                 .answered_by_user_id
                 .as_deref()
                 .ok_or_else(|| invalid_plan("replan answer has no Human"))?;
-            self.approve_plan(
+            self.decide_plan_from_replan_human_decision(
                 &request.task_id,
                 &plan.artifact_id,
                 user_id,
@@ -1198,6 +1272,7 @@ impl TaskCoordinationService {
                     rationale: decision.answer_note.clone(),
                     idempotency_key: format!("human-replan:{}", decision.id),
                 },
+                decision,
             )
             .await?;
             self.mark_coordinator_replan_state(replan_id, CoordinatorReplanState::Rejected)
@@ -1213,9 +1288,32 @@ impl TaskCoordinationService {
 #[cfg(test)]
 mod tests {
     use super::{
-        validate_exact_replan_decision, ExactReplanDecisionBinding, TaskCoordinationRequestKind,
+        parse_replan_context, validate_exact_replan_decision, CoordinationBrief,
+        ExactReplanDecisionBinding, TaskCoordinationRequestKind,
     };
     use crate::human_decision_service::ResumeBinding;
+    use db::{CoordinatorReplanClassification, CoordinatorReplanState};
+
+    #[test]
+    fn free_text_coordination_context_is_not_a_replan() {
+        let brief = CoordinationBrief {
+            objective: "Implementación de FP-003".to_owned(),
+            context: Some("Usar revisiones por rangos, sin iniciar implementación.".to_owned()),
+            ..Default::default()
+        };
+        assert!(parse_replan_context(&brief)
+            .expect("free text is valid")
+            .is_none());
+    }
+
+    #[test]
+    fn structured_replan_context_still_requires_its_original_scope() {
+        let brief = CoordinationBrief {
+            context: Some(r#"{"coordinator_replan_id":"replan-1"}"#.to_owned()),
+            ..Default::default()
+        };
+        assert!(parse_replan_context(&brief).is_err());
+    }
 
     fn expected_binding<'a>(
         replan_id: &'a str,
@@ -1308,5 +1406,824 @@ mod tests {
             expected_binding("replan-1", 4, "artifact-1", "different-user"),
         )
         .is_err());
+    }
+
+    use db::{
+        create_sqlite_pool, new_uuid_v4, now_rfc3339, run_migrations, ActorKind, AgentRepo,
+        AgentStatus, ClaimOrchestratorWake, CoordinationMode, CreateAgentIdentity,
+        CreateAgentProfile, CreateCoordinatorReplan, CreateDomainEvent, CreateExecution,
+        CreateHumanDecisionRequest, CreateOrchestratorWake, CreateProject, CreateRoleMembership,
+        CreateTask, CreateTaskRole, DomainEventRepo, ExecutionRepo, ExecutionStatus,
+        HumanDecisionRepo, HumanDecisionSourceKind, OrchestratorWakeRepo, ProjectRepo,
+        ReserveOrchestratorWakeExecution, RoleMembershipRepo, SqliteDb, TaskCoordinationMode,
+        TaskCoordinationRepo, TaskCoordinatorReplanRepo, TaskRepo, TaskRoleRepo,
+        TransitionCoordinatorReplan, UserRepo,
+    };
+    use events::EventBus;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    struct ReplanResumeFixture {
+        db: Arc<SqliteDb>,
+        service: crate::task_coordination::TaskCoordinationService,
+        owner_id: String,
+        task_id: String,
+        execution_id: String,
+        artifact_id: String,
+        request_id: String,
+        replan_id: String,
+        decision_id: String,
+        plan_digest: String,
+        task_version: i64,
+        coordination_version: i64,
+        plan_version: i64,
+        request_version: i64,
+    }
+
+    async fn create_coordinator_execution(
+        db: &SqliteDb,
+        task_id: &str,
+        role_id: &str,
+        agent_id: &str,
+        execution_id: &str,
+        now: &str,
+    ) {
+        let role = TaskRoleRepo::get_by_id(db, role_id)
+            .await
+            .expect("coordinator TaskRole loads")
+            .expect("coordinator TaskRole exists");
+        let event = DomainEventRepo::append_event(
+            db,
+            CreateDomainEvent {
+                id: new_uuid_v4(),
+                event_type: "task.created".to_owned(),
+                entity_type: "task".to_owned(),
+                entity_id: task_id.to_owned(),
+                actor_type: "agent".to_owned(),
+                actor_id: Some(agent_id.to_owned()),
+                scope_type: "task".to_owned(),
+                scope_id: task_id.to_owned(),
+                correlation_id: new_uuid_v4(),
+                causation_id: None,
+                causation_depth: 0,
+                dedupe_key: None,
+                payload_json: serde_json::json!({"task_id": task_id}).to_string(),
+                created_at: now.to_owned(),
+            },
+        )
+        .await
+        .expect("coordinator source event appends");
+        let wake_id = new_uuid_v4();
+        let lease_owner = format!("replan-resume-lease-{execution_id}");
+        OrchestratorWakeRepo::admit_orchestrator_wake(
+            db,
+            CreateOrchestratorWake {
+                id: wake_id.clone(),
+                event_id: event.id,
+                event_sequence: event.sequence,
+                task_id: task_id.to_owned(),
+                task_role_id: role.id,
+                coordination_mode: role.coordination_mode,
+                actor_kind: ActorKind::Agent,
+                actor_id: agent_id.to_owned(),
+                work_unit_id: None,
+                correlation_id: event.correlation_id,
+                causation_id: None,
+                causation_depth: 0,
+                policy_ref: "forge.orchestrator.wake-policy".to_owned(),
+                policy_version: 1,
+                policy_digest: "replan-resume-wake-policy".to_owned(),
+                task_role_version: role.version,
+                task_role_policy_json: role.policy_json,
+                coordination_request_id: None,
+                available_at: now.to_owned(),
+                created_at: now.to_owned(),
+                updated_at: now.to_owned(),
+            },
+        )
+        .await
+        .expect("coordinator wake admits");
+        OrchestratorWakeRepo::claim_orchestrator_wake(
+            db,
+            ClaimOrchestratorWake {
+                lease_owner: lease_owner.clone(),
+                now: now.to_owned(),
+                leased_until: "2099-01-01T00:00:00Z".to_owned(),
+            },
+        )
+        .await
+        .expect("coordinator wake claim succeeds")
+        .expect("coordinator wake is leased");
+        let attempt = OrchestratorWakeRepo::reserve_orchestrator_wake_execution(
+            db,
+            ReserveOrchestratorWakeExecution {
+                wake_id: wake_id.clone(),
+                lease_owner: lease_owner.clone(),
+                execution_id: execution_id.to_owned(),
+                now: now.to_owned(),
+            },
+        )
+        .await
+        .expect("coordinator attempt reserves");
+        let agent = AgentRepo::get_by_id(db, agent_id).await.unwrap().unwrap();
+        let daemon = db::DaemonRepo::get_by_id(db, agent.daemon_id.as_deref().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshot = serde_json::json!({
+            "agent_id": agent.id,
+            "agent_daemon_id": agent.daemon_id,
+            "daemon_authority": db::daemon_authority_snapshot(&agent, &daemon),
+            "executor_type": agent.executor_type,
+            "resolved_daemon_id": daemon.id,
+            "config": {},
+        })
+        .to_string();
+        ExecutionRepo::create_orchestrator_execution(
+            db,
+            CreateExecution {
+                id: execution_id.to_owned(),
+                task_id: task_id.to_owned(),
+                agent_id: Some(agent_id.to_owned()),
+                actor_ref: Some(db::ActorRef::Agent(agent_id.to_owned())),
+                role: "planner".to_owned(),
+                status: ExecutionStatus::Running,
+                stop_reason: None,
+                stopped_by: None,
+                resume_policy: None,
+                stopped_at: None,
+                parent_execution_id: None,
+                harness_session_id: None,
+                agent_message_id: None,
+                last_activity_at: None,
+                summary: Some("coordinator plan turn".to_owned()),
+                logs_path: None,
+                before_sha: None,
+                after_sha: None,
+                error: None,
+                executor_config_snapshot_json: Some(snapshot),
+                workspace_id: None,
+                created_at: now.to_owned(),
+                updated_at: now.to_owned(),
+            },
+            &wake_id,
+            attempt.attempt_number,
+            &lease_owner,
+            CreateDomainEvent {
+                id: new_uuid_v4(),
+                event_type: "execution.started".to_owned(),
+                entity_type: "execution".to_owned(),
+                entity_id: execution_id.to_owned(),
+                actor_type: "agent".to_owned(),
+                actor_id: Some(agent_id.to_owned()),
+                scope_type: "task".to_owned(),
+                scope_id: task_id.to_owned(),
+                correlation_id: new_uuid_v4(),
+                causation_id: None,
+                causation_depth: 0,
+                dedupe_key: None,
+                payload_json: serde_json::json!({"execution_id": execution_id}).to_string(),
+                created_at: now.to_owned(),
+            },
+        )
+        .await
+        .expect("automatic coordinator Execution admission captures role authority");
+    }
+
+    async fn replan_resume_fixture() -> ReplanResumeFixture {
+        let pool = create_sqlite_pool("sqlite::memory:")
+            .await
+            .expect("pool creates");
+        run_migrations(&pool).await.expect("migrations run");
+        let db = Arc::new(SqliteDb::new(pool));
+        let now = now_rfc3339();
+        let owner_id = new_uuid_v4();
+        UserRepo::create_user(
+            &*db,
+            &db::User {
+                id: owner_id.clone(),
+                email: format!("{owner_id}@example.invalid"),
+                password_hash: "unused".to_owned(),
+                display_name: Some("Replan owner".to_owned()),
+                is_admin: false,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("owner creates");
+        let project_id = new_uuid_v4();
+        ProjectRepo::create(
+            &*db,
+            CreateProject {
+                id: project_id.clone(),
+                name: "Replan resume fixture".to_owned(),
+                settings: "{}".to_owned(),
+                primary_repo_id: None,
+                owner_id: Some(owner_id.clone()),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("Project creates");
+        let daemon_id = new_uuid_v4();
+        db::DaemonRepo::upsert_by_machine_id(
+            &*db,
+            db::UpsertDaemon {
+                id: daemon_id.clone(),
+                machine_id: format!("replan-test-{daemon_id}"),
+                hostname: "replan-test-host".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                agent_version: None,
+                labels_json: "{}".to_owned(),
+                status: db::DaemonStatus::Online,
+                registration_token_hash: None,
+                owner_id: Some(owner_id.clone()),
+                visibility: "account".to_owned(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("account-owned daemon registers");
+        db::DaemonRepo::update_report(
+            &*db,
+            db::UpdateDaemonReport {
+                id: daemon_id.clone(),
+                detected_clis_json: r#"[{"kind":"codex","availability":"authenticated"}]"#
+                    .to_owned(),
+                labels_json: None,
+                status: db::DaemonStatus::Online,
+                last_report_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("daemon reports authenticated harness");
+        let agent_id = new_uuid_v4();
+        AgentRepo::create_identity_with_profile(
+            &*db,
+            CreateAgentIdentity {
+                id: agent_id.clone(),
+                name: "Replan coordinator".to_owned(),
+                description: None,
+                max_concurrent_tasks: 1,
+                heartbeat_interval_seconds: 30,
+                max_missed_heartbeats: 3,
+                status: AgentStatus::Idle,
+                last_heartbeat_at: None,
+                is_default: false,
+                paused: false,
+                owner_id: Some(owner_id.clone()),
+                visibility: "account".to_owned(),
+                account_permission_ceiling: "{}".to_owned(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            CreateAgentProfile {
+                id: format!("{agent_id}-profile"),
+                identity_id: agent_id.clone(),
+                backend_kind: "cli".to_owned(),
+                executor_type: "codex".to_owned(),
+                provider: Some("test".to_owned()),
+                model: Some("test".to_owned()),
+                reasoning_effort: None,
+                permission_policy: None,
+                prompt_template: None,
+                capabilities_json: "{}".to_owned(),
+                tool_policy_json: "{}".to_owned(),
+                config_json: "{}".to_owned(),
+                credential_ref: None,
+                daemon_id: Some(daemon_id),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("coordinator Agent creates");
+        let task_id = new_uuid_v4();
+        TaskRepo::create(
+            &*db,
+            CreateTask {
+                repositories: Vec::new(),
+                id: task_id.clone(),
+                project_id,
+                repo_id: None,
+                parent_task_id: None,
+                subtask_order: None,
+                title: "Replan resume".to_owned(),
+                description: Some("Repair exact Human resume".to_owned()),
+                lifecycle_state: db::TaskLifecycleState::Ready,
+                is_automation: false,
+                priority: 0,
+                merge_config: None,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("Task creates");
+        let role_id = new_uuid_v4();
+        TaskRoleRepo::create_with_configuration(
+            &*db,
+            CreateTaskRole {
+                id: role_id.clone(),
+                task_id: task_id.clone(),
+                role: "planner".to_owned(),
+                coordination_mode: Some(CoordinationMode::Collaborative),
+                policy_json: "{}".to_owned(),
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+            r#"{"schema_version":1,"display_label":"Planner","capabilities":["orchestration"],"rework":null}"#,
+        )
+        .await
+        .expect("coordinator TaskRole creates");
+        RoleMembershipRepo::add(
+            &*db,
+            CreateRoleMembership {
+                id: new_uuid_v4(),
+                task_role_id: role_id.clone(),
+                actor_kind: ActorKind::Agent,
+                actor_id: agent_id.clone(),
+                status: db::RoleMembershipStatus::Active,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("coordinator membership creates");
+        let event_bus = Arc::new(EventBus::new(32));
+        let service = crate::task_coordination::TaskCoordinationService::new(
+            Arc::clone(&db),
+            Arc::clone(&event_bus),
+        );
+        let task = TaskRepo::get_by_id(&*db, &task_id, false)
+            .await
+            .expect("Task loads")
+            .expect("Task exists");
+        let coordination = TaskCoordinationRepo::get_task_coordination(&*db, &task_id)
+            .await
+            .expect("coordination loads")
+            .expect("coordination exists");
+        let authorized = service
+            .authorize(
+                &task_id,
+                &owner_id,
+                crate::task_coordination::AuthorizationInput {
+                    expected_task_version: task.version,
+                    expected_coordination_version: coordination.authorization_version,
+                    mode: TaskCoordinationMode::PrepareAndExecute,
+                    coordinator_task_role_id: Some(role_id.clone()),
+                    coordinator_actor: Some(db::ActorRef::Agent(agent_id.clone())),
+                    envelope: None,
+                    idempotency_key: "replan-resume-authorize".to_owned(),
+                },
+            )
+            .await
+            .expect("coordinator authorization");
+        let task_version = authorized.task.version;
+        let coordination_version = authorized.coordination.authorization_version;
+        let team_digest = authorized.coordination.team_digest.clone();
+        let envelope_digest = authorized.coordination.envelope_digest.clone();
+        let execution_id = new_uuid_v4();
+        create_coordinator_execution(&db, &task_id, &role_id, &agent_id, &execution_id, &now).await;
+        sqlx::query("UPDATE execution SET status = 'completed', updated_at = ? WHERE id = ?")
+            .bind(&now)
+            .bind(&execution_id)
+            .execute(db.pool())
+            .await
+            .expect("coordinator Execution completes");
+
+        let artifact_id = new_uuid_v4();
+        let request_id = new_uuid_v4();
+        let replan_id = new_uuid_v4();
+        let decision_id = new_uuid_v4();
+        let objective_digest = hex::encode(Sha256::digest(b"replan objective"));
+        let repository_set = db::TaskRepositorySetRepo::get_current(&*db, &task_id)
+            .await
+            .expect("repository set loads")
+            .expect("repository set exists");
+        let brief_json = serde_json::json!({
+            "objective": "Execute the scope replan",
+            "constraints": null,
+            "acceptance_criteria": [],
+            "context": serde_json::json!({
+                "coordinator_replan_id": replan_id,
+                "replan_original_scope": {
+                    "objective_digest": objective_digest,
+                    "current_objective_digest": objective_digest,
+                    "original_envelope": {},
+                    "team_roles": [],
+                    "team_actors": [],
+                    "existing_work_units": 0,
+                    "original_work_unit_scopes": [],
+                    "repository_set_revision": repository_set.revision,
+                    "repository_set_digest": repository_set.digest,
+                    "current_repository_set_revision": repository_set.revision,
+                    "current_repository_set_digest": repository_set.digest,
+                    "repo_id": null,
+                    "current_repo_id": null
+                }
+            })
+            .to_string()
+        })
+        .to_string();
+        let plan_content = serde_json::json!({
+            "schema_version": 1,
+            "request_id": request_id,
+            "task_id": task_id,
+            "task_version": task_version,
+            "authorization_version": coordination_version,
+            "team_digest": team_digest,
+            "envelope_digest": envelope_digest,
+            "objective_digest": objective_digest,
+            "work_units": [{
+                "key": "work",
+                "title": "Execute the approved replan",
+                "scope": "Run the exact replanned work",
+                "role": "planner",
+                "assigned_actor": null,
+                "parent_key": null,
+                "depends_on": [],
+                "requires_integration": false,
+                "execution_instructions": "Exact instructions",
+                "review_subject_key": null,
+                "acceptance": ["Exact result"],
+                "artifact_inputs": []
+            }]
+        })
+        .to_string();
+        let plan_digest = hex::encode(Sha256::digest(plan_content.as_bytes()));
+        let mut artifact_tx = db.pool().begin().await.expect("artifact transaction");
+        sqlx::query(
+            "INSERT INTO artifact_execution_producer (artifact_id, execution_id, task_id)
+             VALUES (?, ?, ?)",
+        )
+        .bind(&artifact_id)
+        .bind(&execution_id)
+        .bind(&task_id)
+        .execute(&mut *artifact_tx)
+        .await
+        .expect("Artifact producer precedes Artifact");
+        sqlx::query(
+            "INSERT INTO artifact (
+                id, task_id, kind, storage_kind, content, content_ref,
+                metadata_json, digest, created_at
+             ) VALUES (?, ?, 'work_unit_plan', 'inline', ?, NULL, '{}', ?, ?)",
+        )
+        .bind(&artifact_id)
+        .bind(&task_id)
+        .bind(&plan_content)
+        .bind(&plan_digest)
+        .bind(&now)
+        .execute(&mut *artifact_tx)
+        .await
+        .expect("plan Artifact inserts");
+        artifact_tx
+            .commit()
+            .await
+            .expect("artifact transaction commits");
+        sqlx::query(
+            "INSERT INTO execution_artifact_output (
+                execution_id, artifact_id, task_id, kind, digest, created_at
+             ) VALUES (?, ?, ?, 'work_unit_plan', ?, ?)",
+        )
+        .bind(&execution_id)
+        .bind(&artifact_id)
+        .bind(&task_id)
+        .bind(&plan_digest)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .expect("plan output links");
+        sqlx::query(
+            "INSERT INTO task_coordination_request (
+                id, task_id, authorization_version, mode, brief_json, objective_digest,
+                request_digest, idempotency_key, state, execution_id, plan_artifact_id,
+                version, created_at, updated_at
+             ) VALUES (?, ?, ?, 'prepare_and_execute', ?, ?, ?, ?, 'awaiting_approval', ?, ?, 1, ?, ?)",
+        )
+        .bind(&request_id)
+        .bind(&task_id)
+        .bind(coordination_version)
+        .bind(&brief_json)
+        .bind(&objective_digest)
+        .bind(hex::encode(Sha256::digest(replan_id.as_bytes())))
+        .bind(format!("replan-resume-request-{replan_id}"))
+        .bind(&execution_id)
+        .bind(&artifact_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .expect("plan request inserts with immutable replan context");
+        sqlx::query(
+            "INSERT INTO task_coordination_plan (
+                artifact_id, task_id, request_id, authorization_version, plan_digest,
+                state, version, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, 'proposed', 1, ?, ?)",
+        )
+        .bind(&artifact_id)
+        .bind(&task_id)
+        .bind(&request_id)
+        .bind(coordination_version)
+        .bind(&plan_digest)
+        .bind(&now)
+        .bind(&now)
+        .execute(db.pool())
+        .await
+        .expect("proposed plan inserts");
+        TaskCoordinatorReplanRepo::create_coordinator_replan(
+            &*db,
+            CreateCoordinatorReplan {
+                id: replan_id.clone(),
+                task_id: task_id.clone(),
+                authorization_version: coordination_version,
+                source_request_id: request_id.clone(),
+                producer_execution_id: execution_id.clone(),
+                reason: "scope or authority change".to_owned(),
+                evidence_links_json: serde_json::json!([
+                    {"kind":"artifact","id":artifact_id,"digest":plan_digest}
+                ])
+                .to_string(),
+                created_at: now.clone(),
+            },
+        )
+        .await
+        .expect("scope replan creates");
+        TaskCoordinatorReplanRepo::transition_coordinator_replan(
+            &*db,
+            TransitionCoordinatorReplan {
+                id: replan_id.clone(),
+                expected_version: 1,
+                to_state: CoordinatorReplanState::Planning,
+                plan_request_id: None,
+                classification: None,
+                classification_facts_json: None,
+                human_decision_id: None,
+                updated_at: now.clone(),
+            },
+        )
+        .await
+        .expect("replan enters planning");
+        HumanDecisionRepo::create_human_decision_request(
+            &*db,
+            CreateHumanDecisionRequest {
+                id: decision_id.clone(),
+                task_id: task_id.clone(),
+                source_kind: HumanDecisionSourceKind::CoordinatorReplan,
+                source_id: replan_id.clone(),
+                raised_by_execution_id: Some(execution_id.clone()),
+                authorization_version: Some(coordination_version),
+                question: "Approve or reject this exact scope replan?".to_owned(),
+                options_json: serde_json::json!([
+                    {"id":"approve_replan","label":"Approve","description":"Approve exact plan","consequence":"Materialize exact plan","authority_effect":"scope"},
+                    {"id":"reject","label":"Reject","description":"Reject plan","consequence":"Do not materialize plan","authority_effect":"none"}
+                ])
+                .to_string(),
+                recommended_option_id: None,
+                recommendation_rationale: None,
+                evidence_links_json: serde_json::json!([
+                    {"kind":"artifact","id":artifact_id,"digest":plan_digest}
+                ])
+                .to_string(),
+                max_authority_effect: db::AuthorityEffect::Scope,
+                resume_binding_json: serde_json::json!({
+                    "request_id": request_id,
+                    "request_kind": "work_unit_plan",
+                    "authorization_version": coordination_version,
+                    "source_subject": {
+                        "coordinator_replan_id": replan_id,
+                        "plan_request_id": request_id,
+                        "plan_artifact_id": artifact_id,
+                        "plan_digest": plan_digest,
+                    }
+                })
+                .to_string(),
+                created_at: now.clone(),
+            },
+            None,
+        )
+        .await
+        .expect("pending Human decision opens");
+        TaskCoordinatorReplanRepo::transition_coordinator_replan(
+            &*db,
+            TransitionCoordinatorReplan {
+                id: replan_id.clone(),
+                expected_version: 2,
+                to_state: CoordinatorReplanState::AwaitingHuman,
+                plan_request_id: Some(request_id.clone()),
+                classification: Some(CoordinatorReplanClassification::ScopeOrAuthorityChange),
+                classification_facts_json: Some(r#"{"scope_changed":true}"#.to_owned()),
+                human_decision_id: Some(decision_id.clone()),
+                updated_at: now,
+            },
+        )
+        .await
+        .expect("replan awaits its exact Human decision");
+        ReplanResumeFixture {
+            db,
+            service,
+            owner_id,
+            task_id,
+            execution_id,
+            artifact_id,
+            request_id,
+            replan_id,
+            decision_id,
+            plan_digest,
+            task_version,
+            coordination_version,
+            plan_version: 1,
+            request_version: 1,
+        }
+    }
+
+    async fn pending_generic_execute_is_rejected(fixture: &ReplanResumeFixture) {
+        let error = fixture
+            .service
+            .execute_plan(
+                &fixture.task_id,
+                &fixture.artifact_id,
+                &fixture.owner_id,
+                crate::task_coordination::MaterializeInput {
+                    expected_task_version: fixture.task_version,
+                    expected_coordination_version: fixture.coordination_version,
+                    expected_plan_digest: fixture.plan_digest.clone(),
+                    expected_plan_version: fixture.plan_version,
+                    expected_request_version: fixture.request_version,
+                    idempotency_key: "pending-generic-execute".to_owned(),
+                },
+            )
+            .await
+            .expect_err("generic execute cannot answer the pending replan decision");
+        assert!(
+            !error.to_string().is_empty(),
+            "pending generic execute must fail with an inspectable error"
+        );
+        let states: (String, String) = sqlx::query_as(
+            "SELECT plan.state, replan.state
+             FROM task_coordination_plan plan
+             JOIN task_coordinator_replan replan
+               ON replan.plan_request_id = plan.request_id
+             WHERE plan.artifact_id = ? AND replan.id = ?",
+        )
+        .bind(&fixture.artifact_id)
+        .bind(&fixture.replan_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("pending states load");
+        assert_eq!(states, ("proposed".to_owned(), "awaiting_human".to_owned()));
+        let decision_state: String =
+            sqlx::query_scalar("SELECT state FROM human_decision_request WHERE id = ?")
+                .bind(&fixture.decision_id)
+                .fetch_one(fixture.db.pool())
+                .await
+                .expect("decision state loads");
+        assert_eq!(decision_state, "open");
+    }
+
+    async fn answer_replan_decision(
+        fixture: &ReplanResumeFixture,
+        option_id: &str,
+    ) -> db::HumanDecisionRequest {
+        let outcome = crate::human_decision_service::HumanDecisionService::new(
+            Arc::clone(&fixture.db),
+            Arc::clone(&fixture.service.event_bus),
+        )
+        .answer(crate::human_decision_service::AnswerDecisionInput {
+            task_id: fixture.task_id.clone(),
+            decision_id: fixture.decision_id.clone(),
+            expected_version: 1,
+            option_id: option_id.to_owned(),
+            user_id: fixture.owner_id.clone(),
+            note: Some("Answered by the exact Human".to_owned()),
+        })
+        .await
+        .expect("exact Human answer creates its durable resume request");
+        assert!(
+            outcome.decision.resume_request_id.is_some(),
+            "resume deferred: {:?}",
+            outcome.resume
+        );
+        outcome.decision
+    }
+
+    #[tokio::test]
+    async fn complete_replan_human_resume_approves_after_pending_generic_execute() {
+        let fixture = replan_resume_fixture().await;
+        pending_generic_execute_is_rejected(&fixture).await;
+        let decision = answer_replan_decision(&fixture, "approve_replan").await;
+        let paused =
+            TaskCoordinationRepo::get_task_coordination_request(&*fixture.db, &fixture.request_id)
+                .await
+                .expect("paused request loads")
+                .expect("paused request exists");
+        let resumed = TaskCoordinationRepo::get_task_coordination_request(
+            &*fixture.db,
+            decision.resume_request_id.as_deref().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        fixture
+            .service
+            .complete_replan_human_resume(&resumed, &decision, &paused, "approve_replan")
+            .await
+            .expect("exact answered Human approval remains usable");
+        let plan_state: String =
+            sqlx::query_scalar("SELECT state FROM task_coordination_plan WHERE artifact_id = ?")
+                .bind(&fixture.artifact_id)
+                .fetch_one(fixture.db.pool())
+                .await
+                .expect("plan state loads");
+        assert_eq!(plan_state, "materialized");
+        let replan: (String, Option<String>) = sqlx::query_as(
+            "SELECT state, human_decision_id FROM task_coordinator_replan WHERE id = ?",
+        )
+        .bind(&fixture.replan_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("replan state loads");
+        assert_eq!(
+            replan,
+            ("materialized".to_owned(), Some(fixture.decision_id.clone()))
+        );
+        let decision: (String, String) = sqlx::query_as(
+            "SELECT state, answered_option_id FROM human_decision_request WHERE id = ?",
+        )
+        .bind(&fixture.decision_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("answered decision loads");
+        assert_eq!(
+            decision,
+            ("answered".to_owned(), "approve_replan".to_owned())
+        );
+        assert_eq!(
+            fixture.execution_id,
+            paused.execution_id.clone().unwrap_or_default()
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_replan_human_resume_rejects_after_pending_generic_execute() {
+        let fixture = replan_resume_fixture().await;
+        pending_generic_execute_is_rejected(&fixture).await;
+        let decision = answer_replan_decision(&fixture, "reject").await;
+        let paused =
+            TaskCoordinationRepo::get_task_coordination_request(&*fixture.db, &fixture.request_id)
+                .await
+                .expect("paused request loads")
+                .expect("paused request exists");
+        let resumed = TaskCoordinationRepo::get_task_coordination_request(
+            &*fixture.db,
+            decision.resume_request_id.as_deref().unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        fixture
+            .service
+            .complete_replan_human_resume(&resumed, &decision, &paused, "reject")
+            .await
+            .expect("exact answered Human rejection remains usable");
+        let plan_state: String =
+            sqlx::query_scalar("SELECT state FROM task_coordination_plan WHERE artifact_id = ?")
+                .bind(&fixture.artifact_id)
+                .fetch_one(fixture.db.pool())
+                .await
+                .expect("plan state loads");
+        assert_eq!(plan_state, "rejected");
+        let replan: (String, Option<String>) = sqlx::query_as(
+            "SELECT state, human_decision_id FROM task_coordinator_replan WHERE id = ?",
+        )
+        .bind(&fixture.replan_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("replan state loads");
+        assert_eq!(
+            replan,
+            ("rejected".to_owned(), Some(fixture.decision_id.clone()))
+        );
+        let decision: (String, String) = sqlx::query_as(
+            "SELECT state, answered_option_id FROM human_decision_request WHERE id = ?",
+        )
+        .bind(&fixture.decision_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("answered decision loads");
+        assert_eq!(decision, ("answered".to_owned(), "reject".to_owned()));
+        let materializations: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM task_coordination_materialization WHERE task_id = ?",
+        )
+        .bind(&fixture.task_id)
+        .fetch_one(fixture.db.pool())
+        .await
+        .expect("materialization count loads");
+        assert_eq!(materializations, 0);
     }
 }

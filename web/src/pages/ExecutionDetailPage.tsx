@@ -21,10 +21,12 @@ import {
   type ExecutionLogsParams,
 } from '@/api/hooks'
 import { apiFetch } from '@/api/client'
+import { useExecutionAvailabilityRetry } from '@/api/execution-availability'
 import { asUsageRecord } from '@/components/execution-detail/execution-detail-format'
 import { useAgentUsageQuery } from '@/features/federation/hooks'
 import { ExecutionViewer, type ExecutionViewerMode } from '@/components/execution-viewer'
 import { ExecutionDetailSidebar } from '@/components/execution-detail/ExecutionDetailSidebar'
+import { ExecutionAvailabilityRetry } from '@/components/execution-detail/ExecutionAvailabilityRetry'
 import { ExecutionFollowUpComposer } from '@/components/execution-detail/ExecutionFollowUpComposer'
 import {
   defaultLogKinds,
@@ -216,6 +218,9 @@ export function ExecutionDetailPage({
   const agentsQuery = useAgentsQuery()
   const followUpExecution = useFollowUpExecution(executionId)
   const execution = executionQuery.data
+  const availabilityRetry = useExecutionAvailabilityRetry(
+    executionId, execution?.status === 'failed' && Boolean(execution.work_unit_id),
+  )
   const executionAgentId =
     execution?.actor_ref?.kind === 'agent' ? execution.actor_ref.id : undefined
   const parentExecutionId = execution?.parent_execution_id ?? ''
@@ -521,6 +526,18 @@ export function ExecutionDetailPage({
               </div>
             </div>
 
+            {execution?.status === 'failed' && execution.work_unit_id && (
+              <ExecutionAvailabilityRetry
+                executionId={execution.id}
+                onRetried={(child) => {
+                  void navigate({
+                    to: '/tasks/$taskId/executions/$executionId',
+                    params: { taskId: child.task_id, executionId: child.id },
+                  })
+                }}
+              />
+            )}
+
             <div className="min-h-0 flex-1">
               <ExecutionViewer
                 logs={filteredLogs}
@@ -548,7 +565,8 @@ export function ExecutionDetailPage({
               />
             </div>
 
-            <ExecutionFollowUpComposer
+            {(!(execution?.status === 'failed' && execution.work_unit_id)
+              || (availabilityRetry.isSuccess && !availabilityRetry.data.is_current_failure)) && <ExecutionFollowUpComposer
               message={followUpMessage}
               onMessageChange={setFollowUpMessage}
               isPending={followUpExecution.isPending}
@@ -560,7 +578,7 @@ export function ExecutionDetailPage({
               initialOverrides={followUpInitialOverrides}
               executorTypeConstraint={parentExecutorType}
               textareaRef={followUpTextareaRef}
-            />
+            />}
           </div>
         </Panel>
 

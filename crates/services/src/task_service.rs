@@ -28,6 +28,7 @@ use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 use tokio::process::Command;
 
 mod actions;
+mod availability_retry;
 mod common;
 pub(crate) mod config;
 mod create;
@@ -197,9 +198,12 @@ impl TaskService {
                     WHERE task_id=? AND (correction_work_unit_id=? OR review_work_unit_id=?) AND state='completed'
                 UNION ALL SELECT 1 FROM task_review_triage
                     WHERE task_id=? AND review_work_unit_id=? AND disposition='recheck'
+                UNION ALL SELECT 1 FROM review_correction_link
+                    WHERE task_id=? AND correction_work_unit_id=?
             )")
             .bind(&unit.task_id).bind(&unit.id)
             .bind(&unit.task_id).bind(&unit.id).bind(&unit.id)
+            .bind(&unit.task_id).bind(&unit.id)
             .bind(&unit.task_id).bind(&unit.id).fetch_one(self.db.pool()).await?;
         if !provenance_eligible {
             return Ok(None);
@@ -577,6 +581,23 @@ impl TaskService {
         &self,
         execution: &Execution,
     ) -> Result<ExecutionWorkingContext> {
+        self.resolve_execution_working_context_inner(execution, false)
+            .await
+    }
+
+    pub(super) async fn resolve_execution_result_context(
+        &self,
+        execution: &Execution,
+    ) -> Result<ExecutionWorkingContext> {
+        self.resolve_execution_working_context_inner(execution, true)
+            .await
+    }
+
+    async fn resolve_execution_working_context_inner(
+        &self,
+        execution: &Execution,
+        result_capture: bool,
+    ) -> Result<ExecutionWorkingContext> {
         let task = TaskRepo::get_by_id(&*self.db, &execution.task_id, false)
             .await?
             .ok_or_else(|| ServiceError::not_found("task", execution.task_id.clone()))?;
@@ -658,7 +679,8 @@ impl TaskService {
                         ));
                     }
                 }
-                self.verify_execution_workspace_authority(execution).await?;
+                self.verify_execution_workspace_authority_inner(execution, result_capture)
+                    .await?;
                 let workspace = execution.workspace_id.as_deref().and_then(|id| {
                     workspaces
                         .iter()
@@ -690,12 +712,13 @@ impl TaskService {
             let workspace = WorkspaceRepo::get_by_id(&*self.db, workspace_id)
                 .await?
                 .ok_or_else(|| ServiceError::not_found("workspace", workspace_id.to_owned()))?;
-            self.verify_active_workspace_lease(
+            self.verify_active_workspace_lease_inner(
                 &task,
                 &workspace,
                 &execution.role,
                 execution.agent_id.as_deref(),
                 &execution.id,
+                result_capture,
             )
             .await?;
             return Ok(ExecutionWorkingContext {
@@ -719,7 +742,8 @@ impl TaskService {
                 "repository WorkUnit Execution requires its exact Workspace",
             ));
         }
-        self.verify_execution_workspace_authority(execution).await?;
+        self.verify_execution_workspace_authority_inner(execution, result_capture)
+            .await?;
         let actor = execution.actor_ref().ok_or_else(|| {
             ServiceError::invalid_operation("WorkUnit Execution has no exact Actor")
         })?;
@@ -1203,6 +1227,22 @@ impl TaskService {
                 return Err(ServiceError::Db(db::DbError::VersionConflict));
             }
             match lifecycle.state {
+                db::TaskLifecycleState::Blocked if explicit.ambiguous_reason_ref.is_none() => {
+                    // A restart records only a recovery annotation. The admission
+                    // transaction rechecks its exact source and workspace leases.
+                    let exact_block = match lifecycle.reason_kind.as_deref() {
+                        Some("executor_failed") => task.blocked_json.is_some(),
+                        Some("crash_recovery") => task.blocked_json.is_none(),
+                        _ => false,
+                    };
+                    if !exact_block
+                        || lifecycle.reason_ref.as_deref() != Some(blocked_execution_id)
+                        || task.error_annotation.is_none()
+                        || input.harness_session_id.is_some()
+                    {
+                        return Err(ServiceError::Db(db::DbError::VersionConflict));
+                    }
+                }
                 db::TaskLifecycleState::Blocked => {
                     let annotation = task
                         .error_annotation

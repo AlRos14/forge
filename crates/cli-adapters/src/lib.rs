@@ -84,6 +84,7 @@ pub(crate) fn test_execution_context(
         logs_path: "/tmp/forge-test-execution.jsonl".to_owned(),
         heartbeat_interval_seconds: 30,
         max_turns: None,
+        availability_probe: false,
         log_sender: None,
     }
 }

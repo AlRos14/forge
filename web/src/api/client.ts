@@ -74,24 +74,53 @@ async function apiResponse(path: string, init?: ApiFetchInit): Promise<Response>
     return h
   }
 
-  let response = await fetch(url, {
-    ...fetchInit,
-    headers: makeHeaders(),
-  })
+  const original = useAuthStore.getState()
+  const sessionEpoch = original.sessionEpoch
+  let sentToken = original.accessToken
+  const explicitAuthorization = new Headers(headers).has('authorization')
+  const requireSameSession = () => {
+    if (useAuthStore.getState().sessionEpoch !== sessionEpoch) {
+      throw new ApiError('Authentication session changed', 401)
+    }
+  }
+  // Fan-out on a Task page must share the refresh before sending a known
+  // expired credential. Older sessions without timing still use 401 recovery.
+  const expiring =
+    !explicitAuthorization &&
+    original.accessToken &&
+    original.refreshToken &&
+    original.accessExpiresAt != null &&
+    original.accessExpiresAt <= Date.now() + 10_000 &&
+    !path.startsWith('/auth/')
+  if (expiring) {
+    sentToken = await refreshAccess()
+    requireSameSession()
+  }
+  let response = await fetch(url, { ...fetchInit, headers: makeHeaders() })
+  requireSameSession()
 
-  if (response.status === 401) {
-    let newToken: string
-    try {
-      newToken = await refreshAccess()
-    } catch {
+  if (response.status === 401 && !explicitAuthorization) {
+    if (expiring && useAuthStore.getState().accessToken === sentToken) {
       useAuthStore.getState().clearAuth()
-      window.location.href = '/login'
       throw new ApiError('Unauthorized', 401)
     }
-    response = await fetch(url, {
-      ...fetchInit,
-      headers: makeHeaders(newToken),
-    })
+    let newToken: string
+    try {
+      // A slow 401 may belong to a token another request already replaced.
+      // Reuse that token rather than rotating credentials and SSE again.
+      const currentToken = useAuthStore.getState().accessToken
+      newToken = currentToken && currentToken !== sentToken ? currentToken : await refreshAccess()
+    } catch {
+      if (useAuthStore.getState().sessionEpoch === sessionEpoch) useAuthStore.getState().clearAuth()
+      throw new ApiError('Unauthorized', 401)
+    }
+    requireSameSession()
+    response = await fetch(url, { ...fetchInit, headers: makeHeaders(newToken) })
+    requireSameSession()
+    if (response.status === 401 && useAuthStore.getState().accessToken === newToken) {
+      useAuthStore.getState().clearAuth()
+      throw new ApiError('Unauthorized', 401)
+    }
   }
 
   if (!response.ok) {
@@ -107,8 +136,11 @@ async function apiResponse(path: string, init?: ApiFetchInit): Promise<Response>
 }
 
 export async function apiFetch<T>(path: string, init?: ApiFetchInit): Promise<T> {
+  const sessionEpoch = useAuthStore.getState().sessionEpoch
   const response = await apiResponse(path, init)
   const text = await response.text()
+  if (useAuthStore.getState().sessionEpoch !== sessionEpoch)
+    throw new ApiError('Authentication session changed', 401)
   if (response.status === 204 || text.length === 0) {
     return undefined as T
   }
@@ -117,8 +149,12 @@ export async function apiFetch<T>(path: string, init?: ApiFetchInit): Promise<T>
 }
 
 export async function apiFetchBlob(path: string, init?: ApiFetchInit): Promise<Blob> {
+  const sessionEpoch = useAuthStore.getState().sessionEpoch
   const response = await apiResponse(path, init)
-  return response.blob()
+  const blob = await response.blob()
+  if (useAuthStore.getState().sessionEpoch !== sessionEpoch)
+    throw new ApiError('Authentication session changed', 401)
+  return blob
 }
 
 export function listFsEntries(path: string, daemonId: string): Promise<FsListResponse> {

@@ -369,9 +369,38 @@ impl ProjectRepo for SqliteDb {
             .await?;
 
         for statement in [
+            "DELETE FROM review_work_unit_context WHERE task_id IN (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_review_context WHERE task_id IN (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_report_repair WHERE task_id IN (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_coordination_effect_retry WHERE task_id IN (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_coordination_request_retry WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM work_unit_range_correction_source WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_coordination_plan_authorization_binding WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_coordination_materialization WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM task_coordination_receipt WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_capture_receipt WHERE decision_id IN
+                 (SELECT c.decision_id FROM review_development_capture c JOIN task t
+                  ON t.id=c.task_id WHERE t.project_id=?)",
+            "DELETE FROM review_development_capture WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_correction_batch WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM range_human_decision_supersession WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_finding_hold_use WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_finding_hold WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_correction_link WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_rework_round WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM review_finding_wait WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM review_finding_triage WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
@@ -506,6 +535,8 @@ impl ProjectRepo for SqliteDb {
             "DELETE FROM message_work_unit WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM handoff_work_unit WHERE task_id IN
+                 (SELECT id FROM task WHERE project_id = ?)",
+            "DELETE FROM work_unit_auto_integration_receipt WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",
             "DELETE FROM work_unit_integration WHERE task_id IN
                  (SELECT id FROM task WHERE project_id = ?)",

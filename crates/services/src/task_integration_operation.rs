@@ -770,6 +770,38 @@ pub(crate) mod tests {
         (fixture, metadata_id)
     }
 
+    /// Attaches the primary and affected repositories to a Task created
+    /// without repository scope. This keeps the fixture's historical
+    /// policy-less shape while still creating the associations before any
+    /// repository-set revision or WorkUnit.
+    async fn attach_historical_repositories(
+        db: &SqliteDb,
+        task_id: &str,
+        primary_repo_id: &str,
+        affected_repo_ids: &[&str],
+        created_at: &str,
+    ) {
+        sqlx::query("UPDATE task SET repo_id = ? WHERE id = ?")
+            .bind(primary_repo_id)
+            .bind(task_id)
+            .execute(db.pool())
+            .await
+            .expect("historical Task primary repository attaches");
+        for (position, repo_id) in affected_repo_ids.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO task_repository (task_id, repo_id, role, position, created_at)
+                 VALUES (?, ?, 'affected', ?, ?)",
+            )
+            .bind(task_id)
+            .bind(repo_id)
+            .bind(i64::try_from(position).expect("repository position fits") + 1)
+            .bind(created_at)
+            .execute(db.pool())
+            .await
+            .expect("historical Task affected repository attaches");
+        }
+    }
+
     async fn seed_fixture(db: Arc<SqliteDb>, root: &Path) -> Fixture {
         let now = now_rfc3339();
         let project_id = new_uuid_v4();
@@ -849,7 +881,7 @@ pub(crate) mod tests {
                     repositories: Vec::new(),
                     id: task_id.clone(),
                     project_id,
-                    repo_id: Some(repo_id.clone()),
+                    repo_id: None,
                     parent_task_id: None,
                     subtask_order: None,
                     title: "Operation recovery".to_owned(),
@@ -864,6 +896,7 @@ pub(crate) mod tests {
             )
             .await
             .expect("task");
+            attach_historical_repositories(&db, &task_id, &repo_id, &[], &now).await;
         }
         WorkspaceRepo::create(
             &*db,
@@ -921,19 +954,10 @@ pub(crate) mod tests {
         TaskRepo::create(
             &*original.db,
             CreateTask {
-                repositories: vec![
-                    db::TaskRepositoryWrite {
-                        repo_id: original.repo_id.clone(),
-                        role: db::TaskRepositoryRole::Primary,
-                    },
-                    db::TaskRepositoryWrite {
-                        repo_id: affected_repo_id.clone(),
-                        role: db::TaskRepositoryRole::Affected,
-                    },
-                ],
+                repositories: Vec::new(),
                 id: task_id.clone(),
                 project_id,
-                repo_id: Some(original.repo_id.clone()),
+                repo_id: None,
                 parent_task_id: None,
                 subtask_order: None,
                 title: "Multi repository PR fixture".to_owned(),
@@ -948,6 +972,14 @@ pub(crate) mod tests {
         )
         .await
         .expect("multi repository Task");
+        attach_historical_repositories(
+            &original.db,
+            &task_id,
+            &original.repo_id,
+            &[affected_repo_id.as_str()],
+            &now,
+        )
+        .await;
         db::TaskRepositorySetRepo::get_current(&*original.db, &task_id)
             .await
             .expect("repository-set revision is available")

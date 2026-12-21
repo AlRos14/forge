@@ -34,6 +34,25 @@ pub struct JsonRpcPeer {
     cancel: CancellationToken,
 }
 
+fn rpc_executor_error(method: &str, error: &RpcErrorObject) -> ExecutorError {
+    // This is a response to this peer's exact pending request, not assistant
+    // output. Preserve quota control flow even when turn/start rejects before
+    // emitting a scoped turn notification.
+    let raw = serde_json::json!({"method":"error", "params":{"error":{
+        "code": error.code, "message": error.message, "data": error.data
+    }}});
+    if let Some(signal) = super::codex_quota_signal(&raw) {
+        return ExecutorError::UsageExhausted {
+            retry_after: signal.retry_after,
+            usage: None,
+        };
+    }
+    ExecutorError::Other(format!(
+        "{method} failed: {} ({})",
+        error.message, error.code
+    ))
+}
+
 impl JsonRpcPeer {
     pub fn spawn(
         stdin: ChildStdin,
@@ -84,10 +103,7 @@ impl JsonRpcPeer {
             Ok(Ok(value)) => serde_json::from_value(value).map_err(|error| {
                 ExecutorError::Other(format!("failed to decode {method} response: {error}"))
             }),
-            Ok(Err(error)) => Err(ExecutorError::Other(format!(
-                "{method} failed: {} ({})",
-                error.message, error.code
-            ))),
+            Ok(Err(error)) => Err(rpc_executor_error(method, &error)),
             Err(_) => Err(ExecutorError::Other(format!(
                 "{method} response channel closed"
             ))),
@@ -249,5 +265,38 @@ async fn read_stdout(
             message: "codex app-server stdout closed".to_owned(),
             data: None,
         }));
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn direct_turn_start_quota_rejection_is_typed() {
+        let error = RpcErrorObject {
+            code: -32000,
+            message: "You’ve hit your usage limit".to_owned(),
+            data: Some(
+                serde_json::json!({"codexErrorInfo":"usageLimitExceeded","retryAfterSeconds":120}),
+            ),
+        };
+        assert!(
+            matches!(rpc_executor_error("turn/start", &error), ExecutorError::UsageExhausted {
+            retry_after: Some(delay), usage: None } if delay.as_secs() == 120)
+        );
+    }
+
+    #[test]
+    fn ordinary_rpc_error_does_not_authorize_an_availability_retry() {
+        let error = RpcErrorObject {
+            code: -32602,
+            message: "Invalid turn parameters".to_owned(),
+            data: None,
+        };
+        assert!(matches!(
+            rpc_executor_error("turn/start", &error),
+            ExecutorError::Other(_)
+        ));
     }
 }

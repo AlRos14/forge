@@ -472,4 +472,33 @@ async fn review_range_coverage_collects_git_facts() {
             .collect::<Vec<_>>(),
         vec![true, true, false]
     );
+
+    // A later commit is present locally but is not part of this candidate.
+    std::fs::write(repo.join("a.txt"), "later").unwrap();
+    let later = git::commit_all(repo, "later").await.unwrap();
+    for (id, anchor) in [
+        ("prior", head.as_str()),
+        ("current", candidate.as_str()),
+        ("later", later.as_str()),
+        ("missing", "0000000000000000000000000000000000000000"),
+    ] {
+        finding(&mut rows, id, ReviewFindingSeverity::P2, &base);
+        resolve(&mut rows, id, anchor);
+    }
+    finding(&mut rows, "open", ReviewFindingSeverity::P1, &base);
+    let mut listing = CommitFacts {
+        candidate,
+        ..CommitFacts::default()
+    };
+    collect_resolution_ancestry(repo, &rows, &mut listing)
+        .await
+        .unwrap();
+    let open = rows
+        .findings
+        .iter()
+        .filter(|f| !finding_resolved(&rows, &listing, &f.id))
+        .map(|f| f.id.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(open, vec!["later", "missing", "open"]);
+    assert_eq!(open, evaluate_coverage(&rows, &facts).open_finding_ids);
 }

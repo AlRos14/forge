@@ -29,31 +29,95 @@ impl TaskReworkService {
         &self,
         task_id: &str,
     ) -> Result<Vec<api_types::TaskReviewTriageResponse>> {
-        let rows=sqlx::query("SELECT * FROM task_review_triage WHERE task_id=? ORDER BY created_at DESC,review_report_artifact_id DESC LIMIT 30")
-            .bind(task_id).fetch_all(self.db.pool()).await?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(api_types::TaskReviewTriageResponse {
-                    review_report_artifact_id: row.try_get("review_report_artifact_id")?,
-                    execution_id: row.try_get("execution_id")?,
-                    disposition: match row.try_get::<String, _>("disposition")?.as_str() {
-                        "correct" => ReviewFindingsDisposition::Correct,
-                        "recheck" => ReviewFindingsDisposition::Recheck,
-                        "human" => ReviewFindingsDisposition::Human,
-                        "defer" => ReviewFindingsDisposition::Defer,
-                        _ => {
-                            return Err(ServiceError::invalid_operation(
-                                "Invalid persisted review disposition",
-                            ))
+        let rows = sqlx::query(
+            "SELECT t.*, CASE WHEN t.disposition='defer' THEN COALESCE((
+                 SELECT w.disposition FROM review_finding_wait w
+                 WHERE w.task_id=t.task_id AND w.report_artifact_id=t.review_report_artifact_id
+                 ORDER BY w.disposition, w.finding_id LIMIT 1
+             ), t.disposition) ELSE t.disposition END AS route
+             FROM task_review_triage t WHERE t.task_id=?
+             ORDER BY t.created_at DESC,t.review_report_artifact_id DESC LIMIT 30",
+        )
+        .bind(task_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        let mut results = Vec::with_capacity(rows.len());
+        for row in rows {
+            let report_id: String = row.try_get("review_report_artifact_id")?;
+            let execution_id: String = row.try_get("execution_id")?;
+            let mut retained_hold_finding_ids = Vec::new();
+            let range_report =
+                ReviewRangeReportRepo::get_review_range_report(&*self.db, &report_id).await?;
+            let reviewed_repo_id = range_report.as_ref().map(|report| report.repo_id.clone());
+            let request_id: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM task_coordination_request
+                 WHERE task_id=? AND kind='review_findings'
+                   AND review_report_artifact_id=? AND execution_id=? AND state='triaged'",
+            )
+            .bind(task_id)
+            .bind(&report_id)
+            .bind(&execution_id)
+            .fetch_optional(self.db.pool())
+            .await?;
+            if let Some(request_id) = request_id {
+                let request =
+                    db::TaskCoordinationRepo::get_task_coordination_request(&*self.db, &request_id)
+                        .await?;
+                if let (Some(request), Some(report)) = (request, range_report) {
+                    for usage in
+                        ReviewLedgerRepo::list_review_finding_hold_uses(&*self.db, &request_id)
+                            .await?
+                    {
+                        if let Some(finding) =
+                            ReviewLedgerRepo::get_review_finding(&*self.db, &usage.finding_id)
+                                .await?
+                        {
+                            let holds = ReviewLedgerRepo::list_review_finding_holds(
+                                &*self.db,
+                                task_id,
+                                &finding.id,
+                                &finding.digest,
+                            )
+                            .await?;
+                            if let Some(hold) = holds.iter().find(|hold| hold.id == usage.hold_id) {
+                                if self
+                                    .range_hold_is_valid(hold, &request, &report, &finding)
+                                    .await?
+                                {
+                                    retained_hold_finding_ids.push(finding.id);
+                                }
+                            }
                         }
-                    },
-                    rationale: row.try_get("rationale")?,
-                    instructions: row.try_get("instructions")?,
-                    review_work_unit_id: row.try_get("review_work_unit_id")?,
-                    created_at: row.try_get("created_at")?,
-                })
-            })
-            .collect()
+                    }
+                }
+            }
+            retained_hold_finding_ids.sort();
+            retained_hold_finding_ids.dedup();
+            results.push(api_types::TaskReviewTriageResponse {
+                reviewed_repo_id,
+                retained_hold_finding_ids,
+                review_report_artifact_id: report_id,
+                execution_id,
+                disposition: match row.try_get::<String, _>("route")?.as_str() {
+                    "correct" => ReviewFindingsDisposition::Correct,
+                    "recheck" => ReviewFindingsDisposition::Recheck,
+                    "human" => ReviewFindingsDisposition::Human,
+                    "defer" => ReviewFindingsDisposition::Defer,
+                    "wait_for_evidence" => ReviewFindingsDisposition::WaitForEvidence,
+                    "wait_for_design" => ReviewFindingsDisposition::WaitForDesign,
+                    _ => {
+                        return Err(ServiceError::invalid_operation(
+                            "Invalid persisted review disposition",
+                        ))
+                    }
+                },
+                rationale: row.try_get("rationale")?,
+                instructions: row.try_get("instructions")?,
+                review_work_unit_id: row.try_get("review_work_unit_id")?,
+                created_at: row.try_get("created_at")?,
+            });
+        }
+        Ok(results)
     }
     /// Return the only report context admitted by a typed ReviewFindings
     /// request. The source view and stored request refs must still agree with
@@ -345,6 +409,71 @@ impl TaskReworkService {
                 "range review findings exceed the coordinator context limit",
             ));
         }
+        // Fetch active prerequisites once for the exact report. No per-finding
+        // history walk and no inference from a title or a previous Human answer.
+        let ids = serde_json::to_string(&finding_ids)
+            .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
+        let holds = sqlx::query_scalar::<_, String>(
+            "SELECT h.finding_id FROM review_finding_hold_current h
+             JOIN review_finding f ON f.id=h.finding_id AND f.digest=h.finding_digest
+             WHERE h.task_id=? AND h.repo_id=? AND h.authorization_version=?
+               AND h.finding_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&request.task_id)
+        .bind(&report.repo_id)
+        .bind(request.authorization_version)
+        .bind(&ids)
+        .fetch_all(self.db.pool())
+        .await?
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>();
+        let evidence_search =
+            ReviewCheckpointRepo::get_review_checkpoint(&*self.db, &report.checkpoint_id)
+                .await?
+                .is_some_and(|checkpoint| {
+                    checkpoint
+                        .reasons
+                        .contains(&db::ReviewCheckpointReason::EvidenceSearch)
+                });
+        let mut waits = std::collections::BTreeMap::new();
+        let routes = sqlx::query_as::<_, (String, String, String, String)>(
+            "SELECT w.finding_id,w.disposition,w.instructions,w.rationale FROM review_finding_wait w
+             JOIN review_range_report prev ON prev.report_artifact_id=w.report_artifact_id
+             JOIN review_checkpoint a ON a.id=prev.checkpoint_id
+             JOIN review_checkpoint b ON b.id=?
+             JOIN work_unit_review_range subject ON subject.checkpoint_id=b.id AND subject.review_work_unit_id=?
+             LEFT JOIN review_work_unit_context old ON old.work_unit_id=prev.review_work_unit_id
+             LEFT JOIN review_work_unit_context new ON new.work_unit_id=subject.review_work_unit_id
+             WHERE w.task_id=? AND w.authorization_version=? AND w.report_artifact_id<>?
+               AND w.finding_id IN (SELECT value FROM json_each(?))
+               AND a.repo_id=b.repo_id AND a.policy_revision=b.policy_revision
+               AND old.revision IS new.revision
+               AND (w.rationale<>? OR (a.head_commit=b.head_commit AND a.base_commit=b.base_commit))
+               AND NOT EXISTS (SELECT 1 FROM review_finding_resolution f
+                               WHERE f.finding_id=w.finding_id AND f.created_at>=w.created_at)
+             ORDER BY w.created_at DESC,w.request_id DESC",
+        )
+        .bind(&report.checkpoint_id)
+        .bind(&report.review_work_unit_id)
+        .bind(&request.task_id)
+        .bind(request.authorization_version)
+        .bind(report_id)
+        .bind(&ids)
+        .bind(super::recurrence::UNCHANGED)
+        .fetch_all(self.db.pool())
+        .await?;
+        for (id, disposition, condition, rationale) in routes {
+            waits.entry(id).or_insert_with(|| {
+                serde_json::json!({
+                    "disposition": disposition, "resume_when": condition,
+                    "searched": evidence_search && disposition == "wait_for_evidence",
+                    "unchanged_inputs": rationale == super::recurrence::UNCHANGED,
+                })
+            });
+        }
+        let history =
+            super::recurrence::History::load(&self.db, report_id, request.authorization_version)
+                .await?;
         let mut findings = Vec::with_capacity(finding_ids.len());
         for finding_id in finding_ids {
             let finding = coverage_rows
@@ -376,15 +505,22 @@ impl TaskReworkService {
                     })
                 })
                 .collect::<Vec<_>>();
-            findings.push(serde_json::json!({
+            let signal = history.signal(&finding.id, finding.invariant.as_deref(), &locations);
+            let mut item = serde_json::json!({
                 "finding_id": finding.id,
+                "keep_open": holds.contains(&finding.id),
+                "waiting": waits.get(&finding.id),
                 "ordinal": finding.ordinal,
                 "severity": finding.severity.to_string(),
                 "title": finding.title,
                 "evidence": finding.evidence,
                 "invariant": finding.invariant,
                 "locations": locations,
-            }));
+            });
+            if let Some(signal) = signal {
+                item["recurrence"] = signal;
+            }
+            findings.push(item);
         }
         let repository_set = db::TaskRepositorySetRepo::get_current(&*self.db, &request.task_id)
             .await?
@@ -440,8 +576,17 @@ impl TaskReworkService {
                 },
             }));
         }
-        let context = serde_json::json!({
+        let pinned_context = crate::review_context::reviewer_instructions(
+            &self.db,
+            &report.review_work_unit_id,
+            &request.task_id,
+            &report.repo_id,
+        )
+        .await?;
+        let mut context = serde_json::json!({
             "kind": "commit_range",
+            "evidence_search": evidence_search,
+            "pinned_review_context": pinned_context,
             "report_artifact_id": report_id,
             "report_digest": report_digest,
             "report": report_content,
@@ -462,9 +607,29 @@ impl TaskReworkService {
         });
         let context_bytes = serde_json::to_vec(&context)
             .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
-        if context_bytes.len() > 64 * 1024 {
+        // The input contains both the immutable report and the attributed
+        // ledger. Leave room for the rest of the 512 KiB runtime envelope.
+        if context_bytes.len() > 256 * 1024 {
+            // Drop advisory matches first. Retain the exact repeated-input guard.
+            if let Some(entries) = context["findings"].as_array_mut() {
+                for entry in entries {
+                    if entry["recurrence"]["rechecked_unchanged"] != true
+                        && entry["recurrence"]["unchanged_corrections"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            < 2
+                    {
+                        if let Some(object) = entry.as_object_mut() {
+                            object.remove("recurrence");
+                        }
+                    }
+                }
+            }
+            if context.to_string().len() <= 256 * 1024 {
+                return Ok(context);
+            }
             return Err(ServiceError::invalid_operation(
-                "range ReviewFindings context exceeds 64 KiB",
+                "range ReviewFindings context exceeds 256 KiB",
             ));
         }
         Ok(context)
@@ -476,7 +641,9 @@ impl TaskReworkService {
         request_id: &str,
         input: ReviewFindingsDecision,
     ) -> Result<()> {
-        if matches!(input.disposition, ReviewFindingsDisposition::Defer) {
+        if input.disposition.is_wait()
+            || matches!(input.disposition, ReviewFindingsDisposition::Defer)
+        {
             return Err(defer_not_permitted());
         }
         if input.rationale.trim().is_empty()
@@ -634,8 +801,12 @@ impl TaskReworkService {
             ActorRef::Human(id) => db::ActorRef::Human(id.clone()),
         };
         let review_id = if matches!(input.disposition, ReviewFindingsDisposition::Recheck) {
-            let consumed:i64=sqlx::query_scalar("SELECT (SELECT count(*) FROM task_rework_receipt WHERE task_id=?)+(SELECT count(*) FROM review_rework_round WHERE task_id=?)+(SELECT count(*) FROM task_review_triage triage WHERE triage.task_id=? AND (triage.disposition='recheck' OR EXISTS (SELECT 1 FROM review_finding_triage finding_triage WHERE finding_triage.report_artifact_id=triage.review_report_artifact_id AND finding_triage.disposition='recheck')))")
-                .bind(&task_id).bind(&task_id).bind(&task_id).fetch_one(&mut *tx).await?;
+            let consumed: i64 = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT consumed FROM task_rework_consumption WHERE task_id=?),0)",
+            )
+            .bind(&task_id)
+            .fetch_one(&mut *tx)
+            .await?;
             let max_rounds: i64 = sqlx::query_scalar(
                 "SELECT max_rework_rounds FROM task_autonomy_limits WHERE task_id=?",
             )
@@ -673,7 +844,9 @@ impl TaskReworkService {
             ReviewFindingsDisposition::Correct => "correct",
             ReviewFindingsDisposition::Recheck => "recheck",
             ReviewFindingsDisposition::Human => "human",
-            ReviewFindingsDisposition::Defer => return Err(defer_not_permitted()),
+            ReviewFindingsDisposition::Defer
+            | ReviewFindingsDisposition::WaitForEvidence
+            | ReviewFindingsDisposition::WaitForDesign => return Err(defer_not_permitted()),
         };
         sqlx::query("INSERT INTO task_review_triage(review_report_artifact_id,task_id,report_digest,execution_id,authorization_version,disposition,rationale,instructions,decision_digest,review_work_unit_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
             .bind(&input.review_report_artifact_id).bind(&task_id).bind(&input.report_digest).bind(execution_id).bind(authorization_version).bind(disposition).bind(&input.rationale).bind(&input.instructions).bind(&decision_digest).bind(review_id.as_deref()).bind(&now).execute(&mut *tx).await?;

@@ -2093,6 +2093,7 @@ mod tests {
                     .to_string(),
                 heartbeat_interval_seconds: 30,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await;
@@ -2156,6 +2157,7 @@ mod tests {
                     .to_string(),
                 heartbeat_interval_seconds: 30,
                 max_turns: None,
+                availability_probe: false,
                 log_sender: None,
             })
             .await

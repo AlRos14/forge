@@ -1,6 +1,7 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useEffect } from 'react'
 import {
   Outlet,
+  Navigate,
   createRootRouteWithContext,
   createRoute,
   createRouter,
@@ -145,6 +146,12 @@ function RootRouteComponent() {
   const accessToken = useAuthStore((s) => s.accessToken)
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   useSSE(queryClient, accessToken)
+  useEffect(() => {
+    if (!accessToken && !PUBLIC_PATHS.includes(pathname)) {
+      void queryClient.cancelQueries()
+      queryClient.clear()
+    }
+  }, [accessToken, pathname, queryClient])
 
   const content = (
     <Suspense
@@ -157,6 +164,7 @@ function RootRouteComponent() {
   )
 
   if (PUBLIC_PATHS.includes(pathname)) return content
+  if (!accessToken) return <Navigate to="/login" search={{ redirect: pathname }} />
 
   return <AppShell>{content}</AppShell>
 }

@@ -434,6 +434,44 @@ impl ReviewAttribution {
                 unrecorded_commits.push(commit);
             }
         }
+        // A recovery integration records the reconciling worker, but the
+        // original result still contributed code. Preserve its exact Actor in
+        // the frozen independence set once its source commit is actually in
+        // this reviewed range through a successful integration. A failed
+        // receipt alone never establishes an integrated contribution.
+        let recovered_origins: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT integration_id FROM work_unit_integration_recovery WHERE task_id=?",
+        )
+        .bind(task_id)
+        .fetch_all(self.db.pool())
+        .await?;
+        for original in &rows.integrations {
+            if !recovered_origins.contains(&original.work_unit_integration_id)
+                || !sources.contains_key(&original.source_sha)
+                || !commit_integrations.contains_key(&original.source_sha)
+            {
+                continue;
+            }
+            let execution = db::ExecutionRepo::get_by_id(&*self.db, &original.execution_id)
+                .await?
+                .ok_or_else(|| {
+                    ServiceError::invalid_operation("recovered source Execution missing")
+                })?;
+            let actor = actor_from_execution(&execution.actor_kind, execution.actor_id.as_deref())
+                .ok_or_else(|| ServiceError::invalid_operation("recovered source Actor missing"))?;
+            contributors
+                .entry(("execution".to_owned(), original.execution_id.clone()))
+                .or_insert_with(|| ReviewRangeContributor {
+                    id: new_uuid_v4(),
+                    task_id: task_id.to_owned(),
+                    range_id: String::new(),
+                    work_unit_id: Some(original.work_unit_id.clone()),
+                    execution_id: Some(original.execution_id.clone()),
+                    attribution_id: None,
+                    actor,
+                    created_at: original.created_at.clone(),
+                });
+        }
         let mut contributors = contributors.into_values().collect::<Vec<_>>();
         contributors.sort_by(|left, right| {
             (left.actor.kind().to_string(), left.actor.id(), &left.id).cmp(&(
