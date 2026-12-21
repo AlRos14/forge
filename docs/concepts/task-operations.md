@@ -205,3 +205,11 @@ to evidence, with prior correction approval, integration and review closure
 shown separately. Questions from a previous coordination authorization remain
 available under decision history without an answer button. A scope decision
 on corrections does not authorize an external operation.
+
+When the complete set of review findings matches an earlier answer on the
+same Task, the panel shows that answer and flags changes to the report or team
+authorization. It never selects or submits a prior answer. Partial lists and
+development capture requests stay separate. A multi-entry history shows the
+question, choice when available, state and date. Expand one entry to inspect
+its evidence and continuation. Recovery of a failed continuation remains
+visible even with history closed.

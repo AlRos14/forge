@@ -451,6 +451,11 @@ impl TaskReworkService {
                AND (w.rationale<>? OR (a.head_commit=b.head_commit AND a.base_commit=b.base_commit))
                AND NOT EXISTS (SELECT 1 FROM review_finding_resolution f
                                WHERE f.finding_id=w.finding_id AND f.created_at>=w.created_at)
+               AND NOT EXISTS (
+                 SELECT 1 FROM review_finding_routes newer
+                 WHERE newer.finding_id=w.finding_id AND newer.request_id<>?
+                   AND (newer.created_at,newer.request_id)>(w.created_at,w.request_id)
+               )
              ORDER BY w.created_at DESC,w.request_id DESC",
         )
         .bind(&report.checkpoint_id)
@@ -460,6 +465,7 @@ impl TaskReworkService {
         .bind(report_id)
         .bind(&ids)
         .bind(super::recurrence::UNCHANGED)
+        .bind(&request.id)
         .fetch_all(self.db.pool())
         .await?;
         for (id, disposition, condition, rationale) in routes {

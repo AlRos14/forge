@@ -250,6 +250,15 @@ explicit prerequisites keep priority. Independent review remains required.
 
 ## Mixed findings and retained Human decisions
 
+A schema 3 coordinator can leave an unchanged evidence or design wait out
+of its reply. Forge restores the mandatory P0/P1 row from the latest
+applicable route and retains its exact resume condition before computing
+the triage digest. A newer action supersedes an older wait even if that
+older context matches again. The normal report, authority and coverage
+checks still apply. New findings, Human holds and evidence searches keep
+their existing decision paths. An omitted new P0/P1 fails validation.
+A carried wait cannot close a finding or authorize work.
+
 A commit-range triage applies each finding's disposition independently. Findings
 marked `correct` can create their exact scoped correction WorkUnits under the
 current Task authorization while other findings await Human input. A
@@ -264,6 +273,28 @@ provenance to the original Human decision instead of fabricating another Human
 answer. Current scope and authority must still match. Changed findings or
 inapplicable authority require a new decision; unrelated authorized corrections
 can continue meanwhile. Required P0/P1 resolution and Gate checks remain intact.
+
+When a new report contains a retained hold and a new Human question, the
+summary uses a rationale from the findings still awaiting a decision.
+Individual dispositions and saved holds remain intact. The UI uses the
+exact report and coordinator Execution to display the assessment. If the
+decision lacks the Execution, the matching source request can supply it.
+
+The decision panel shows an earlier answer as context only when a complete
+set of finding IDs matches within the Task and the answer predates the new
+request. Truncated lists and capture decisions are excluded from this
+comparison. No selection is inherited. Different capture instructions,
+recommendations or authority remain separate. The task-wide answer count
+includes distinct answered requests only. Cancelled, superseded and old
+unanswered requests remain in history.
+
+The panel estimates the signed-in user's active time in this tab from
+successive interactions at most 30 seconds apart on the same answerable
+card. Page visibility changes and window blur break the interval. Only
+aggregate milliseconds are saved in session storage per user and Task.
+Storage failure leaves an in-memory estimate. No events or answers are
+sent for this measurement. An absent estimate means unknown. Time spent
+elsewhere, including reviewing a PR, needs separate accounting.
 
 V214 allows an earlier positive Task version in the frozen decision context.
 Blocking, recovering or updating a Task can advance its version without changing

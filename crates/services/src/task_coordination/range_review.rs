@@ -66,6 +66,59 @@ fn disposition_rank(disposition: api_types::TaskReviewDisposition) -> u8 {
     }
 }
 
+// The summary is shown next to the pending decision. A reused hold can
+// share its disposition but must never explain another finding's question.
+fn range_summary_rationale(
+    ordered: &[(i64, RangeFindingDecisionV3)],
+    disposition: api_types::TaskReviewDisposition,
+    held: &BTreeSet<String>,
+) -> String {
+    ordered
+        .iter()
+        .filter(|(_, decision)| decision.disposition == disposition)
+        .min_by_key(|(_, decision)| held.contains(&decision.finding_id))
+        .map(|(_, decision)| decision.rationale.clone())
+        .unwrap_or_else(|| "No unresolved range findings were supplied.".to_owned())
+}
+
+fn range_wait_route(wait: &Value) -> Option<api_types::TaskReviewDisposition> {
+    use api_types::TaskReviewDisposition as Route;
+    match wait["disposition"].as_str()? {
+        "wait_for_evidence" => Some(Route::WaitForEvidence),
+        "wait_for_design" => Some(Route::WaitForDesign),
+        _ => None,
+    }
+}
+
+/// Complete only missing mandatory rows with a current, server-bound wait.
+/// The same normalization, validation, digest and ledger write apply to these
+/// rows and explicit replies. An evidence search still needs fresh judgment.
+fn carry_range_waits(rows: &mut Vec<RangeFindingDecisionV3>, findings: &[Value]) {
+    for finding in findings {
+        if !matches!(finding["severity"].as_str(), Some("P0" | "P1"))
+            || finding["keep_open"].as_bool() != Some(false)
+            || finding["waiting"]["searched"].as_bool() != Some(false)
+        {
+            continue;
+        }
+        let Some(id) = finding["finding_id"].as_str() else {
+            continue;
+        };
+        if rows.iter().any(|row| row.finding_id == id) {
+            continue;
+        }
+        let Some(disposition) = range_wait_route(&finding["waiting"]) else {
+            continue;
+        };
+        rows.push(RangeFindingDecisionV3 {
+            finding_id: id.to_owned(),
+            disposition,
+            rationale: String::new(),
+            instructions: String::new(),
+        });
+    }
+}
+
 /// A later report may repeat the exact unresolved input. Never turn a
 /// current hold or missing prerequisite into speculative work. New defects
 /// use their own IDs. The writer validates the exact hold again at commit.
@@ -82,11 +135,8 @@ fn retain_range_prerequisite(decision: &mut RangeFindingDecisionV3, finding: &Va
         if wait["searched"] == true && decision.disposition == Route::Human {
             return Ok(());
         }
-        decision.disposition = match wait["disposition"].as_str() {
-            Some("wait_for_evidence") => Route::WaitForEvidence,
-            Some("wait_for_design") => Route::WaitForDesign,
-            _ => return Err(invalid_plan("unknown range prerequisite")),
-        };
+        decision.disposition =
+            range_wait_route(wait).ok_or_else(|| invalid_plan("unknown range prerequisite"))?;
         decision.instructions = wait["resume_when"]
             .as_str()
             .ok_or_else(|| invalid_plan("missing range resume condition"))?
@@ -542,6 +592,7 @@ impl TaskCoordinationService {
                 .ok_or_else(|| invalid_plan("range context finding has no ordinal"))?;
             expected.insert(id.to_owned(), (severity.to_owned(), ordinal));
         }
+        carry_range_waits(&mut response.range_review.findings, required);
         let mut decisions = BTreeMap::<String, RangeFindingDecisionV3>::new();
         for decision in &mut response.range_review.findings {
             let finding = required
@@ -654,11 +705,6 @@ impl TaskCoordinationService {
             .map(|(_, decision)| decision.disposition)
             .max_by_key(|disposition| disposition_rank(*disposition))
             .unwrap_or(api_types::TaskReviewDisposition::Defer);
-        let aggregate_rationale = ordered
-            .iter()
-            .find(|(_, decision)| decision.disposition == aggregate_disposition)
-            .map(|(_, decision)| decision.rationale.clone())
-            .unwrap_or_else(|| "No unresolved range findings were supplied.".to_owned());
         let triage_digest = canonical_json(&response.range_review)?;
         let decision_digest = sha256_hex(triage_digest.as_bytes());
         let report = ReviewRangeReportRepo::get_review_range_report(&*self.db, report_id)
@@ -703,6 +749,7 @@ impl TaskCoordinationService {
             .filter(|finding_id| !held_human_ids.contains(*finding_id))
             .cloned()
             .collect::<Vec<_>>();
+        let rationale = range_summary_rationale(&ordered, aggregate_disposition, &held_human_ids);
         let mut hold_uses = Vec::with_capacity(held_findings.len());
         for (finding_id, hold) in &held_findings {
             hold_uses.push(db::CreateReviewFindingHoldUse {
@@ -802,7 +849,7 @@ impl TaskCoordinationService {
                 execution_id: execution.id.clone(),
                 authorization_version: request.authorization_version,
                 disposition: db_disposition(aggregate_disposition),
-                rationale: aggregate_rationale,
+                rationale,
                 instructions: ordered
                     .iter()
                     .find(|(_, d)| {
@@ -1815,6 +1862,34 @@ mod prerequisite_tests {
     use api_types::TaskReviewDisposition as Route;
 
     #[test]
+    fn a_reused_hold_cannot_explain_a_new_owner_decision() {
+        let finding = |id: &str, disposition| RangeFindingDecisionV3 {
+            finding_id: id.into(),
+            disposition,
+            rationale: format!("reason for {id}"),
+            instructions: String::new(),
+        };
+        let ordered = [
+            (0, finding("saved", Route::Human)),
+            (1, finding("repair", Route::Correct)),
+            (2, finding("new", Route::Human)),
+        ];
+        let held = BTreeSet::from(["saved".to_owned()]);
+        assert_eq!(
+            range_summary_rationale(&ordered, Route::Human, &held),
+            "reason for new"
+        );
+        assert_eq!(
+            range_summary_rationale(&ordered[..2], Route::Human, &held),
+            "reason for saved"
+        );
+        assert_eq!(
+            range_summary_rationale(&ordered, Route::Correct, &held),
+            "reason for repair"
+        );
+    }
+
+    #[test]
     fn p0_only_exact_unchanged_actions_wait_and_human_holds_win() {
         let signal = json!({"recurrence":{"integrated_corrections":8,"unchanged_corrections":0,"rechecked_unchanged":false}});
         let mut decision = RangeFindingDecisionV3 {
@@ -1837,6 +1912,47 @@ mod prerequisite_tests {
         decision.disposition = Route::Recheck;
         retain_range_prerequisite(&mut decision, &held).unwrap();
         assert_eq!(decision.disposition, Route::Human);
+    }
+
+    #[test]
+    fn only_current_unsearched_mandatory_waits_can_be_omitted() {
+        let wait = json!({
+            "finding_id": "waiting", "severity": "P1", "keep_open": false,
+            "waiting": {
+                "disposition": "wait_for_evidence", "searched": false,
+                "resume_when": "A verified observation arrives."
+            }
+        });
+        let mut rows = Vec::new();
+        for (key, value) in [
+            ("keep_open", json!(true)),
+            ("waiting", Value::Null),
+            ("waiting", json!({"disposition":"human","searched":false})),
+            ("severity", json!("P2")),
+        ] {
+            let mut other = wait.clone();
+            other[key] = value;
+            carry_range_waits(&mut rows, &[other]);
+        }
+        let mut searched = wait.clone();
+        searched["waiting"]["searched"] = json!(true);
+        carry_range_waits(&mut rows, &[searched]);
+        assert!(rows.is_empty());
+
+        let mut design = wait.clone();
+        design["finding_id"] = json!("design");
+        design["severity"] = json!("P0");
+        design["waiting"]["disposition"] = json!("wait_for_design");
+        let context = [wait, design];
+        carry_range_waits(&mut rows, &context);
+        carry_range_waits(&mut rows, &context);
+        assert_eq!(rows.len(), 2);
+        for (row, finding) in rows.iter_mut().zip(&context) {
+            retain_range_prerequisite(row, finding).unwrap();
+            assert_eq!(row.instructions, "A verified observation arrives.");
+        }
+        assert_eq!(rows[0].disposition, Route::WaitForEvidence);
+        assert_eq!(rows[1].disposition, Route::WaitForDesign);
     }
 
     #[test]
