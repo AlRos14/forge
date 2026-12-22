@@ -338,6 +338,16 @@ restores generic standalone coordination after the batch is inactive. Provider
 Start checks the batch request and Execution link in its write transaction, so
 a generic wake racing with batch authorization fails closed.
 
+An Agent range review has a frozen subject independent of plan Artifact
+provenance. In the admission transaction Forge follows the successful
+per-repository integration at the frozen head to its producer's batch link.
+The head producer must be a recorded contributor. All contributing Executions
+must belong to the same Task, batch and current authorization. An attribution
+alone grants no execution authority. Without that proof the entire admission
+rolls back, including pending Start and checkpoint changes. This also applies
+when retrying an in-review checkpoint. Provider Start still independently
+revalidates the live grant (INV-008, INV-016, INV-018, INV-030 and INV-033).
+
 ## Review, validation, and Gates
 
 V215 separates missing prerequisites from actionable range triage. The

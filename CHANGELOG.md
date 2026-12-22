@@ -8,6 +8,10 @@ source version is 0.9.3.
 
 ## [Unreleased]
 
+- Scheduled range reviews inherit the exact Project batch of the integrated
+  work. If the batch cannot be verified, Forge stops before dispatch and
+  preserves the Task's execution retry budget.
+
 - Task Overview offers an explicit fresh session for an eligible stalled
   worker. The recovery preserves uncommitted work, the assigned Agent and
   original instructions, and records the new attempt against its parent.

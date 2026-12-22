@@ -1288,6 +1288,12 @@ Task grants and counters are preserved. Failure policy v4 budgets are
 `work_unit_integration_failed=8`, `task_merge_failed=1`; old receipts remain
 immutable and an old exhaustion requires its existing exact retry-override flow.
 
+If the Project plan denies a WorkUnit after admission but before provider
+Start, the failed Execution remains in history. The Task can be blocked with
+reason `project_plan_start_denied` and that Execution as the reason reference.
+Forge excludes this failure from `execution_failed` retries only when the
+dispatcher recorded the denial and no provider attempt exists.
+
 ### Recovery and decision visibility
 
 The existing `POST /tasks/{task_id}/executions/{execution_id}/recovery` also

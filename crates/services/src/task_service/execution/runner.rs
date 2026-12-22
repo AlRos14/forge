@@ -359,11 +359,7 @@ impl TaskService {
         let (execution, provider, mut params, capture) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
-                let failure_message = error.to_string();
-                if let Err(mark_error) = self
-                    .fail_execution_before_dispatch(&execution_id, failure_message)
-                    .await
-                {
+                if let Err(mark_error) = self.fail_prepared_start(&execution_id, &error).await {
                     tracing::warn!(
                         %execution_id,
                         %mark_error,
@@ -396,12 +392,9 @@ impl TaskService {
                 | db::DbError::ProjectDependencyUnsatisfied
                 | db::DbError::ProjectPlanApplyIncomplete),
             ) => {
-                self.fail_execution_before_dispatch(
-                    &execution.id,
-                    "Project plan batch authority or exact prerequisite evidence became invalid before provider Start".to_owned(),
-                )
-                .await?;
-                return Err(error.into());
+                let error = ServiceError::from(error);
+                self.fail_prepared_start(&execution.id, &error).await?;
+                return Err(error);
             }
             Err(error) => return Err(error.into()),
         };

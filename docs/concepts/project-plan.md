@@ -28,6 +28,12 @@ For a range review, the next step follows a correction linked from a finding
 whose WorkUnit identifies that review report as its source. A result-based
 review has its own automation receipt. Neither record closes a finding.
 
+A scheduled range review starts under the same batch as the integrated
+changes. Forge verifies the exact repository and contributors before
+launching the reviewer. If authority changes between admission and provider
+Start, check the batch, graph and predecessor evidence before resuming the
+Task. Adding retry attempts cannot restore that authority.
+
 ## Graph and proposals
 
 `GET /projects/{id}/plan` includes every visible, non-deleted Task and every

@@ -1828,10 +1828,10 @@ async fn review_range_checkpoints_are_single_active_immutable_and_exclusive() {
     );
 }
 
-#[tokio::test]
-async fn review_range_checkpoint_moves_in_review_atomically_with_reviewer_admission() {
-    let w = world().await;
-    let active = activated(&w).await;
+async fn reviewer_admission(
+    w: &World,
+    active: &Activated,
+) -> (CreateWorkUnitExecution, CreateDomainEvent) {
     drop_triggers(w.db.pool(), "work_unit", &[]).await;
     ok(
         w.db.pool(),
@@ -1843,8 +1843,7 @@ async fn review_range_checkpoint_moves_in_review_atomically_with_reviewer_admiss
     .await;
     let execution_id = new_uuid_v4();
     let now = now_rfc3339();
-    let write = WorkUnitExecutionRepo::create_for_work_unit(
-        &w.db,
+    (
         CreateWorkUnitExecution {
             execution: CreateExecution {
                 id: execution_id.clone(),
@@ -1894,8 +1893,135 @@ async fn review_range_checkpoint_moves_in_review_atomically_with_reviewer_admiss
             created_at: now,
         },
     )
+}
+
+#[tokio::test]
+async fn review_range_batch_binds_all_producers_or_rolls_back_before_provider_start() {
+    let mut guards = EXECUTION_GUARDS.to_vec();
+    guards.extend([
+        "project_task_execution_dependency_guard",
+        "project_plan_batch_execution_attach",
+    ]);
+    let w = world_keeping(&guards).await;
+    let active = activated(&w).await;
+    let pool = w.db.pool();
+    let (input, event) = reviewer_admission(&w, &active).await;
+
+    // The fixture already created integrated work, so seed the prior grant
+    // directly. Keep the actual execution and range admission guards enabled.
+    ok(
+        pool,
+        "DROP TRIGGER project_plan_batch_coordination_authorization_scope_guard",
+        &[],
+    )
+    .await;
+    ok(
+        pool,
+        "UPDATE task_coordination SET mode='prepare_and_execute', authorization_version=2,
+             coordinator_task_role_id=?, coordinator_actor_kind='agent', coordinator_actor_id=?,
+             team_generation=1, team_stale=0, requested_by=? WHERE task_id=?",
+        &[&w.reviewer_role, &w.producer, &w.owner, &w.task],
+    )
+    .await;
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch
+             (id, project_id, graph_version, state, preparation_complete, max_parallel_tasks,
+              authorized_by, idempotency_key, created_at, updated_at)
+         SELECT 'batch', project_id, version, 'running', 1, 1, ?, 'key', updated_at, updated_at
+         FROM project_plan WHERE project_id=?",
+        &[&w.owner, &w.project],
+    )
+    .await;
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch_task
+             (batch_id, task_id, state, authorization_baseline_json,
+              coordination_snapshot_json, coordination_snapshot_digest)
+         SELECT 'batch', t.id, 'started', '{}',
+            json_object('task_title', t.title, 'task_description', t.description,
+                'task_repo_id', t.repo_id, 'task_parent_task_id', t.parent_task_id,
+                'authorization_version', 2, 'team_generation', 1, 'team_digest', c.team_digest,
+                'envelope_digest', c.envelope_digest, 'role_id', c.coordinator_task_role_id,
+                'actor_kind', c.coordinator_actor_kind, 'actor_id', c.coordinator_actor_id),
+            c.team_digest
+         FROM task t JOIN task_coordination c ON c.task_id=t.id WHERE t.id=?",
+        &[&w.task],
+    )
+    .await;
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch_coordination_authorization
+            (batch_id, project_id, task_id, authorization_version, authorized_by,
+             expected_batch_version, expected_graph_version, task_version, task_objective_digest,
+             task_title, task_description, task_repo_id, task_parent_task_id, team_generation,
+             team_digest, envelope_digest, unconfigured_default_refresh, mode,
+             role_id, actor_kind, actor_id, created_at)
+         SELECT 'batch', t.project_id, t.id, 2, c.requested_by, 1, p.version, t.version,
+                c.team_digest, t.title, t.description, t.repo_id, t.parent_task_id, 1,
+                c.team_digest, c.envelope_digest, 0, c.mode, c.coordinator_task_role_id,
+                c.coordinator_actor_kind, c.coordinator_actor_id, c.created_at
+         FROM task t JOIN task_coordination c ON c.task_id=t.id
+         JOIN project_plan p ON p.project_id=t.project_id WHERE t.id=?",
+        &[&w.task],
+    )
+    .await;
+    // No origin and then a mixed range with just the head linked both fail.
+    for head_linked in [false, true] {
+        if head_linked {
+            ok(
+                pool,
+                "INSERT INTO project_plan_batch_execution VALUES (?, 'batch', ?, 2)",
+                &[&active.producer_execution, &w.task],
+            )
+            .await;
+        }
+        let result =
+            WorkUnitExecutionRepo::create_for_work_unit(&w.db, input.clone(), event.clone()).await;
+        assert!(matches!(result, Err(DbError::ProjectPlanBatchInactive)));
+        assert_eq!(
+            count(pool, "SELECT COUNT(*) FROM execution WHERE role='reviewer'").await,
+            0
+        );
+        assert_eq!(
+            count(
+                pool,
+                "SELECT COUNT(*) FROM review_checkpoint WHERE state='pending'"
+            )
+            .await,
+            1
+        );
+    }
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch_execution
+         SELECT execution_id, 'batch', task_id, 2 FROM review_range_contributor
+         WHERE range_id=? AND execution_id<>?",
+        &[&active.range.id, &active.producer_execution],
+    )
+    .await;
+    let write = WorkUnitExecutionRepo::create_for_work_unit(&w.db, input, event)
+        .await
+        .expect("exact batch review admitted");
+    let origin: (String, String, i64) = sqlx::query_as(
+        "SELECT batch_id, task_id, authorization_version
+         FROM project_plan_batch_execution WHERE execution_id=?",
+    )
+    .bind(&write.record.id)
+    .fetch_one(pool)
     .await
-    .expect("reviewer admission and checkpoint transition commit together");
+    .expect("review has a durable batch link");
+    assert_eq!(origin, ("batch".to_owned(), w.task, 2));
+}
+
+#[tokio::test]
+async fn review_range_checkpoint_moves_in_review_atomically_with_reviewer_admission() {
+    let w = world().await;
+    let active = activated(&w).await;
+    let (input, event) = reviewer_admission(&w, &active).await;
+    let write = WorkUnitExecutionRepo::create_for_work_unit(&w.db, input, event)
+        .await
+        .expect("reviewer admission and checkpoint transition commit together");
     assert_eq!(
         write.record.work_unit_id.as_deref(),
         Some(active.review_unit.as_str())
