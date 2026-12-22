@@ -705,6 +705,14 @@ consumption.
 
 ### One-time development evidence
 
+An evidence search over an unchanged head is not another review round. When an
+independent report already inspected the same base, head, policy revision and
+Human context, the reviewer reads only what the frozen inputs need. Missing
+proof stays open under its original ID with the sources inspected, the absent
+observation and the minimum permission required. New P0/P1 evidence is still
+reported. Without that earlier report the reviewer receives the complete range
+assignment.
+
 After an independent evidence search, a Project owner or admin can **check
 readiness** for a single eligible finding. This is a local check. The operator
 prepares a development adapter with secure access and a synthetic fixture on

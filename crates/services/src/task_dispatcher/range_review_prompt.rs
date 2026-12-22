@@ -18,6 +18,9 @@ struct RangePromptInput<'a> {
     range: &'a ReviewRange,
     repository_path: &'a str,
     previous_head: Option<&'a str>,
+    /// Only an evidence search over a subject that an independent report
+    /// already inspected under the same policy and Human context.
+    evidence_only: bool,
     recheck: bool,
     external_provider_contrast: bool,
     contributors: &'a [ReviewRangeContributor],
@@ -112,10 +115,36 @@ pub(super) async fn range_review_context(
             }
         }
     }
+    let evidence_only = checkpoint.reasons == [db::ReviewCheckpointReason::EvidenceSearch]
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM review_range_report p
+                 JOIN review_range r ON r.id=p.range_id
+                 JOIN review_checkpoint c ON c.id=p.checkpoint_id
+                 LEFT JOIN review_work_unit_context old ON old.work_unit_id=p.review_work_unit_id
+                 LEFT JOIN review_work_unit_context new ON new.work_unit_id=?
+                 WHERE p.task_id=? AND p.repo_id=? AND r.base_commit=? AND r.head_commit=?
+                   AND r.repository_set_revision=? AND r.integration_workspace_id=?
+                   AND c.policy_revision=? AND c.state='reviewed'
+                   AND old.revision IS new.revision AND p.created_at<?
+                   AND p.verdict IN ('pass','request_changes'))",
+        )
+        .bind(&frozen.review_work_unit_id)
+        .bind(&range.task_id)
+        .bind(&range.repo_id)
+        .bind(&range.base_commit)
+        .bind(&range.head_commit)
+        .bind(range.repository_set_revision)
+        .bind(&range.integration_workspace_id)
+        .bind(checkpoint.policy_revision)
+        .bind(&frozen.created_at)
+        .fetch_one(db.pool())
+        .await?;
     let mut prompt = render(&RangePromptInput {
         range: &range,
         repository_path: &workspace.worktree_path,
         previous_head: previous_head.as_deref(),
+        evidence_only,
         recheck: checkpoint
             .reasons
             .contains(&db::ReviewCheckpointReason::Recheck),
@@ -188,7 +217,9 @@ fn render(input: &RangePromptInput<'_>) -> String {
         range.head_commit,
     );
 
-    if let Some(head) = input.previous_head {
+    if input.evidence_only {
+        prompt.push_str("An independent report already inspected this exact base and head under the same policy and context. That is not a pass. This assignment is a bounded search for existing evidence, not another review round. Do not review the complete diff again. Read only the code, tests, contracts and records needed to decide the frozen inputs below.\n");
+    } else if let Some(head) = input.previous_head {
         let _ = writeln!(
             prompt,
             "An earlier independent report inspected through {head}. This is not a pass. Start with `git diff {head}..{}`. Review every change since then, all unresolved inputs, regressions, affected invariants, callers, tests and provider contracts, including relevant unchanged paths. Expand to the complete diff for changed authority, trust boundaries, missing evidence or uncertain reach. Do not reopen unrelated decisions without new evidence. The verdict must cover the full frozen subject.",
@@ -292,18 +323,26 @@ fn render(input: &RangePromptInput<'_>) -> String {
         );
     }
 
-    prompt.push_str(
-        "\nRequired criteria:\n\
+    if input.evidence_only {
+        prompt.push_str(
+            "\nRequired criteria:\n\
+             1. Resolve every frozen input individually, including P2. Use `fixed` only with exact proof at this head. Otherwise keep it still_open under its original ID and record in its resolution evidence the sources inspected, the observation that is missing and the minimum permission that would unblock it.\n\
+             2. A gap already recorded under a frozen ID is never a new finding, even when the provider proof is still absent. Report a new finding only when evidence examined in this search demonstrates a P0 or P1 defect. State the affected contract, location, reproducible scenario and impact, and explain why the search was widened.\n",
+        );
+    } else {
+        prompt.push_str(
+            "\nRequired criteria:\n\
          1. Account for correctness, security and the Task scope over the entire range. Tie findings to a concrete defect, requirement or invariant, with evidence. Separate missing provider proof from implementation errors. Keep unchanged gaps as still_open under the original ID. Optional enhancements belong in the P3 backlog. Do not prescribe new infrastructure or expand scope to satisfy an unavailable prerequisite.\n\
          2. Read the repository's `AGENTS.md` and `CLAUDE.md` at the head commit, and check every MUST (and MUST NOT) rule that applies to the changed paths. Each violation is a finding naming the rule in `invariant`.\n",
-    );
-    prompt.push_str(
-        "Check each affected invariant across sibling paths in this range in one pass. For a reproducible shared cause with the same severity and remedy, report all affected locations together within the schema bounds. Include a negative case and a valid control where feasible. Preserve separate defects, every applicable rule and every frozen ID. Resolve each input individually, including P2, and distinguish missing evidence from a demonstrated implementation defect. A single fixed example cannot establish that the shared cause is fixed.\n",
-    );
-    if input.external_provider_contrast {
-        prompt.push_str(
-            "3. This is an R2 review. For every integration with an external provider touched by the range, require contrast against recorded real provider responses (fixtures or recordings captured from the real provider) present as Task evidence or in the repository. Invented or mock-only responses do not satisfy this; its absence is a finding.\n",
         );
+        prompt.push_str(
+            "Check each affected invariant across sibling paths in this range in one pass. For a reproducible shared cause with the same severity and remedy, report all affected locations together within the schema bounds. Include a negative case and a valid control where feasible. Preserve separate defects, every applicable rule and every frozen ID. Resolve each input individually, including P2, and distinguish missing evidence from a demonstrated implementation defect. A single fixed example cannot establish that the shared cause is fixed.\n",
+        );
+        if input.external_provider_contrast {
+            prompt.push_str(
+            "3. This is an R2 review. For every integration with an external provider touched by the range, require contrast against recorded real provider responses (fixtures or recordings captured from the real provider) present as Task evidence or in the repository. Invented or mock-only responses do not satisfy this; its absence is a finding.\n",
+            );
+        }
     }
 
     prompt.push_str(
@@ -391,6 +430,7 @@ mod tests {
             range: &range,
             repository_path: "/checkout",
             previous_head: None,
+            evidence_only: false,
             recheck: false,
             external_provider_contrast: true,
             contributors: &contributors,
@@ -422,6 +462,26 @@ mod tests {
         assert!(delta.contains("recorded real provider responses"));
         assert!(!delta.contains("Read the complete diff yourself"));
         input.previous_head = None;
+        input.evidence_only = true;
+        let search = render(&input);
+        for expected in [
+            "bounded search for existing evidence",
+            "finding_id `finding-1` [P1]",
+            "Resolve every frozen input individually, including P2",
+            "never a new finding",
+            "resolutions name only the input findings above",
+            "\"schema_version\":2",
+        ] {
+            assert!(search.contains(expected), "{expected}");
+        }
+        for unexpected in [
+            "Read the complete diff yourself",
+            "its absence is a finding",
+            "MUST (and MUST NOT)",
+        ] {
+            assert!(!search.contains(unexpected), "{unexpected}");
+        }
+        input.evidence_only = false;
         input.external_provider_contrast = false;
         input.recheck = true;
         let prompt = render(&input);
@@ -436,6 +496,7 @@ mod tests {
             range: &range,
             repository_path: "/checkout",
             previous_head: None,
+            evidence_only: false,
             recheck: false,
             external_provider_contrast: false,
             contributors: &[],
@@ -471,6 +532,7 @@ mod tests {
             range: &range,
             repository_path: "/checkout",
             previous_head: None,
+            evidence_only: false,
             recheck: false,
             external_provider_contrast: false,
             contributors: &[],

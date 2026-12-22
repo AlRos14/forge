@@ -90,6 +90,7 @@ jobs:
         run: |
           cargo test --locked -p db --lib review_range_batch_
           cargo test --locked -p services --lib authorized_successor_waits_for_accepted_git_handoff
+          cargo test --locked -p services --lib review_range_prompt_
       - name: Fresh session after a stalled repository worker
         env:
           FORGE_SKIP_WEB_BUILD: '1'

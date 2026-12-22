@@ -12,6 +12,9 @@ source version is 0.9.3.
   coordinator. Repairs left queued by an earlier version resume without a new
   authorization or retry grant. The rejection names the finding ID that does
   not belong to the frozen input.
+- An evidence search on an already inspected head no longer asks the reviewer
+  to repeat the complete review. It resolves the frozen findings and reports a
+  new finding only for a demonstrated P0 or P1 defect.
 
 - Scheduled range reviews inherit the exact Project batch of the integrated
   work. If the batch cannot be verified, Forge stops before dispatch and
