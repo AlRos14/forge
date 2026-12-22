@@ -140,8 +140,10 @@ no review PASS, Gate waiver, Task Done or successor release.
 
 While the current authorization is batch-bound, generic Task events cannot
 create Agent coordinator wakes, including after the batch is paused, revoked,
-or completed. The four typed request origins are the only batch-scoped
-Agent coordination entries. Human-targeted collaboration remains available.
+or completed. The four typed request origins and the exact queued repair of an
+invalid range report are the only batch-scoped Agent coordination entries. A
+repair needs no new request: its failed reviewer Execution already belongs to
+the batch, and its coordinator turn uses the ordinary turn budget. Human-targeted collaboration remains available.
 Terminal events for existing batch-linked coordinator Executions continue to
 reconcile against their exact durable wake, attempt, and request; they do not
 create generic replacement turns. Provider Start rechecks the exact batch

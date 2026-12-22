@@ -3544,6 +3544,17 @@ pub struct ProjectPlanBatchRequestBinding {
     pub origin: ProjectPlanBatchRequestOrigin,
 }
 
+/// Live Project batch authority of one queued invalid range report repair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchReportRepairState {
+    /// The exact batch grant can admit the coordinator now.
+    Current,
+    /// The batch is paused or its plan snapshot is being reconciled.
+    Waiting,
+    /// The batch was revoked or completed; its grant cannot be reused.
+    Inactive,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectPlanBatchRequestOrigin {
     Scheduler {

@@ -69,6 +69,7 @@ use sqlx::{sqlite::SqliteRow, Row, Sqlite, SqlitePool, Transaction};
 use std::str::FromStr;
 
 mod agent;
+mod batch_report_repair;
 mod collaboration;
 mod daemon;
 mod domain_event;

@@ -683,7 +683,9 @@ next normal independent reviewer attempt; Rust rechecks the current grant,
 Actor, role, source wake and frozen subject. Ordinary launch cannot bypass that
 receipt. The authorization and its exact typed coordinator action receipt commit
 together; recovery can finish a receipt for an already durable authorization
-without another model turn or retry grant. The reviewer receives the actual parser/validation failure plus the
+without another model turn or retry grant. The same recovery applies inside a
+Project batch under its live grant, including repairs queued before a restart or
+pause. The reviewer receives the actual parser/validation failure plus the
 full range contract, including the closed P0/P1/P2/P3 severity set. The reviewer
 owns the new judgment and acceptance still requires its valid report and Gates.
 The ordinary failure budget bounds these attempts. Exhaustion stops new work

@@ -746,6 +746,7 @@ impl ExecutionRepo for SqliteDb {
             }
         }
         let execution = Self::create_execution_in_tx(&mut transaction, &input, None).await?;
+        super::batch_report_repair::bind_coordinator(&mut transaction, wake_id, &execution).await?;
         let event = DomainEventRepo::append_event_in_tx(self, &mut transaction, &event).await?;
         transaction.commit().await?;
         Ok((execution, event))
