@@ -86,6 +86,30 @@ pub(super) async fn bind_coordinator(
     Ok(())
 }
 
+/// Runs on every Orchestrator cycle, so it starts from the few queued repairs.
+/// Joining the currentness view directly lets SQLite scan every Agent Execution.
+const UNLINKED_REPAIR_EVENTS_SQL: &str = "SELECT event.id
+     FROM review_report_repair repair
+     JOIN domain_event event
+       ON event.id = repair.requested_event_id
+      AND event.event_type = 'task.rework_requested'
+     JOIN project_plan_batch_execution source
+       ON source.execution_id = repair.source_execution_id
+      AND source.task_id = repair.task_id
+      AND source.authorization_version = repair.authorization_version
+     JOIN project_plan_batch b ON b.id = source.batch_id AND b.state = 'running'
+     WHERE repair.state = 'queued'
+       AND NOT EXISTS (
+         SELECT 1 FROM orchestrator_wake wake
+         WHERE wake.event_id = event.id AND wake.task_id = repair.task_id
+           AND wake.actor_kind = 'agent'
+       )
+       AND EXISTS (
+         SELECT 1 FROM review_report_repair_source_current current
+         WHERE current.source_execution_id = repair.source_execution_id
+       )
+     ORDER BY event.sequence LIMIT ?";
+
 impl SqliteDb {
     /// `None` means the event is not the current request of a queued repair
     /// whose failed reviewer attempt belongs to a Project batch.
@@ -111,26 +135,41 @@ impl SqliteDb {
         &self,
         limit: i64,
     ) -> Result<Vec<String>> {
-        Ok(sqlx::query_scalar(
-            "SELECT event.id FROM review_report_repair_source_current repair
-             JOIN domain_event event
-               ON event.id = repair.requested_event_id
-              AND event.event_type = 'task.rework_requested'
-             JOIN project_plan_batch_execution source
-               ON source.execution_id = repair.source_execution_id
-              AND source.task_id = repair.task_id
-              AND source.authorization_version = repair.authorization_version
-             JOIN project_plan_batch b ON b.id = source.batch_id AND b.state = 'running'
-             WHERE repair.state = 'queued'
-               AND NOT EXISTS (
-                 SELECT 1 FROM orchestrator_wake wake
-                 WHERE wake.event_id = event.id AND wake.task_id = repair.task_id
-                   AND wake.actor_kind = 'agent'
-               )
-             ORDER BY event.sequence LIMIT ?",
-        )
-        .bind(limit.clamp(1, 100))
-        .fetch_all(&self.pool)
-        .await?)
+        Ok(sqlx::query_scalar(UNLINKED_REPAIR_EVENTS_SQL)
+            .bind(limit.clamp(1, 100))
+            .fetch_all(&self.pool)
+            .await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UNLINKED_REPAIR_EVENTS_SQL;
+    use crate::{create_sqlite_pool, run_migrations};
+    use sqlx::Row;
+
+    #[tokio::test]
+    async fn review_range_batch_repair_scan_never_starts_from_all_executions() {
+        let pool = create_sqlite_pool("sqlite::memory:").await.expect("pool");
+        run_migrations(&pool).await.expect("migrations");
+        let plan: Vec<String> =
+            sqlx::query(&format!("EXPLAIN QUERY PLAN {UNLINKED_REPAIR_EVENTS_SQL}"))
+                .bind(100_i64)
+                .fetch_all(&pool)
+                .await
+                .expect("query plan")
+                .iter()
+                .map(|row| row.get("detail"))
+                .collect();
+        assert!(
+            plan.first()
+                .is_some_and(|step| step.split_whitespace().nth(1) == Some("repair")),
+            "queued repairs must drive the scan: {plan:#?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|step| !step.contains("idx_execution_actor")),
+            "the scan must reach Executions by identity: {plan:#?}"
+        );
     }
 }
