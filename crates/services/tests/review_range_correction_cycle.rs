@@ -3885,7 +3885,11 @@ async fn report_repair_in_a_batch_wakes_its_coordinator_after_the_event_was_cons
     // An earlier runtime already acknowledged every event without a wake.
     sqlx::query(
         "INSERT INTO event_consumer_cursor (consumer_name, last_sequence, version, updated_at)
-         SELECT 'task-orchestrator-wakes', MAX(sequence), 1, ? FROM domain_event",
+         SELECT 'task-orchestrator-wakes', MAX(sequence), 1, ? FROM domain_event WHERE true
+         ON CONFLICT(consumer_name) DO UPDATE SET
+             last_sequence = excluded.last_sequence,
+             version = event_consumer_cursor.version + 1,
+             updated_at = excluded.updated_at",
     )
     .bind(now_rfc3339())
     .execute(f.db.pool())
