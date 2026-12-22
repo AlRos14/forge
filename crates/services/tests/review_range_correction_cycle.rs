@@ -3508,6 +3508,48 @@ async fn integration_recovery_reconciles_real_conflict_and_requires_review_befor
     );
 }
 
+async fn fail_invalid_report(
+    f: &CycleFixture,
+    execution_id: &str,
+    failure: &str,
+) -> db::DomainEvent {
+    let mut failed_event = event(
+        "execution.failed",
+        "execution",
+        execution_id,
+        &f.task_id,
+        &ActorRef::Agent(f.reviewer_id.clone()),
+    );
+    failed_event.payload_json = serde_json::json!({"task_id":f.task_id}).to_string();
+    let (_, failure_event) = ExecutionRepo::update_with_event(
+        &*f.db,
+        db::UpdateExecution {
+            id: execution_id.to_owned(),
+            status: Some(ExecutionStatus::Failed),
+            error: Some(Some(failure.to_owned())),
+            summary: Some(Some(
+                "Original invalid review output is retained".to_owned(),
+            )),
+            updated_at: now_rfc3339(),
+            stop_reason: None,
+            stopped_by: None,
+            resume_policy: None,
+            stopped_at: None,
+            external_session_id: None,
+            agent_message_id: None,
+            last_activity_at: None,
+            logs_path: None,
+            before_sha: None,
+            after_sha: None,
+            executor_config_snapshot_json: None,
+        },
+        failed_event,
+    )
+    .await
+    .unwrap();
+    failure_event
+}
+
 #[tokio::test]
 async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject() {
     let f = fixture_with_reviewer_executor("codex").await;
@@ -3551,40 +3593,7 @@ async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject()
         .await
         .unwrap();
     let failure="completed Review Execution result could not be materialized: coordination review.report.invalid_findings: unknown variant `A finding title`, expected P0, P1, P2 or P3";
-    let mut failed_event = event(
-        "execution.failed",
-        "execution",
-        &first.execution.id,
-        &f.task_id,
-        &ActorRef::Agent(f.reviewer_id.clone()),
-    );
-    failed_event.payload_json = serde_json::json!({"task_id":f.task_id}).to_string();
-    let (_, failure_event) = ExecutionRepo::update_with_event(
-        &*f.db,
-        db::UpdateExecution {
-            id: first.execution.id.clone(),
-            status: Some(ExecutionStatus::Failed),
-            error: Some(Some(failure.to_owned())),
-            summary: Some(Some(
-                "Original invalid review output is retained".to_owned(),
-            )),
-            updated_at: now_rfc3339(),
-            stop_reason: None,
-            stopped_by: None,
-            resume_policy: None,
-            stopped_at: None,
-            external_session_id: None,
-            agent_message_id: None,
-            last_activity_at: None,
-            logs_path: None,
-            before_sha: None,
-            after_sha: None,
-            executor_config_snapshot_json: None,
-        },
-        failed_event,
-    )
-    .await
-    .unwrap();
+    let failure_event = fail_invalid_report(&f, &first.execution.id, failure).await;
     let retry = services::task_failure_retry::TaskFailureRetryService::new(
         Arc::clone(&f.db),
         Arc::new(EventBus::new(32)),
@@ -3751,6 +3760,167 @@ async fn report_repair_requires_coordinator_and_reuses_exact_read_only_subject()
         reports, 0,
         "repair admission never invents or passes a review report"
     );
+}
+
+/// Bind the fixture's current grant and range producers to one running batch.
+async fn seed_running_batch(f: &CycleFixture, range_id: &str) {
+    for statement in [
+        "DROP TRIGGER project_plan_batch_coordination_authorization_scope_guard",
+        "INSERT INTO project_plan_batch
+             (id, project_id, graph_version, state, preparation_complete, max_parallel_tasks,
+              authorized_by, idempotency_key, created_at, updated_at)
+         SELECT 'batch', p.project_id, p.version, 'running', 1, 1, c.requested_by, 'key',
+                p.updated_at, p.updated_at
+         FROM project_plan p JOIN task t ON t.project_id=p.project_id
+         JOIN task_coordination c ON c.task_id=t.id",
+        "INSERT INTO project_plan_batch_task
+             (batch_id, task_id, state, authorization_baseline_json,
+              coordination_snapshot_json, coordination_snapshot_digest)
+         SELECT 'batch', t.id, 'started', '{}',
+            json_object('task_title', t.title, 'task_description', t.description,
+                'task_repo_id', t.repo_id, 'task_parent_task_id', t.parent_task_id,
+                'authorization_version', c.authorization_version,
+                'team_generation', c.team_generation, 'team_digest', c.team_digest,
+                'envelope_digest', c.envelope_digest, 'role_id', c.coordinator_task_role_id,
+                'actor_kind', c.coordinator_actor_kind, 'actor_id', c.coordinator_actor_id),
+            c.team_digest
+         FROM task t JOIN task_coordination c ON c.task_id=t.id",
+        "INSERT INTO project_plan_batch_coordination_authorization
+            (batch_id, project_id, task_id, authorization_version, authorized_by,
+             expected_batch_version, expected_graph_version, task_version, task_objective_digest,
+             task_title, task_description, task_repo_id, task_parent_task_id, team_generation,
+             team_digest, envelope_digest, unconfigured_default_refresh, mode,
+             role_id, actor_kind, actor_id, created_at)
+         SELECT 'batch', t.project_id, t.id, c.authorization_version, c.requested_by, 1,
+                p.version, t.version, c.team_digest, t.title, t.description, t.repo_id,
+                t.parent_task_id, c.team_generation, c.team_digest, c.envelope_digest, 0, c.mode,
+                c.coordinator_task_role_id, c.coordinator_actor_kind, c.coordinator_actor_id,
+                c.created_at
+         FROM task t JOIN task_coordination c ON c.task_id=t.id
+         JOIN project_plan p ON p.project_id=t.project_id",
+    ] {
+        sqlx::query(statement)
+            .execute(f.db.pool())
+            .await
+            .unwrap_or_else(|error| panic!("{statement}: {error}"));
+    }
+    sqlx::query(
+        "INSERT INTO project_plan_batch_execution
+         SELECT DISTINCT contributor.execution_id, 'batch', contributor.task_id,
+                c.authorization_version
+         FROM review_range_contributor contributor
+         JOIN task_coordination c ON c.task_id=contributor.task_id
+         WHERE contributor.range_id=? AND contributor.execution_id IS NOT NULL",
+    )
+    .bind(range_id)
+    .execute(f.db.pool())
+    .await
+    .expect("range producers belong to the batch");
+}
+
+/// Regression: V209 emitted a generic rework event, which a batch-bound Task
+/// ignored. The consumer moved on and the repair stayed queued forever.
+#[tokio::test]
+async fn report_repair_in_a_batch_wakes_its_coordinator_after_the_event_was_consumed() {
+    let f = fixture_with_reviewer_executor("codex").await;
+    let setup_event = DomainEventRepo::append_event(
+        &*f.db,
+        event(
+            "task.updated",
+            "task",
+            &f.task_id,
+            &f.task_id,
+            &ActorRef::Human(f.owner_id.clone()),
+        ),
+    )
+    .await
+    .unwrap();
+    insert_range_triage_request_inner(&f, "", "", Some(setup_event)).await;
+    let (_, range_id, review_unit_id, _) = activate_or_reuse_checkpoint(
+        &f,
+        &f.base_commit,
+        &f.boundary_head,
+        &f.boundary_integration_id,
+    )
+    .await;
+    seed_running_batch(&f, &range_id).await;
+    work_unit_service(&f)
+        .prepare_workspace_group(
+            services::collaboration_service::CollaborationActorSource::Human(f.owner_id.clone()),
+            &review_unit_id,
+        )
+        .await
+        .unwrap();
+    let first = task_service(&f)
+        .launch_work_unit_execution(
+            &review_unit_id,
+            1,
+            "Review the exact frozen subject".to_owned(),
+            Vec::new(),
+            None,
+        )
+        .await
+        .expect("batch range review admits");
+    let failure_event = fail_invalid_report(
+        &f,
+        &first.execution.id,
+        "completed Review Execution result could not be materialized: coordination review.report.invalid_findings: resolutions may only name the frozen input findings",
+    )
+    .await;
+    services::task_failure_retry::TaskFailureRetryService::new(
+        Arc::clone(&f.db),
+        Arc::new(EventBus::new(32)),
+    )
+    .process_domain_event(&failure_event)
+    .await
+    .unwrap();
+    let request_id: String = sqlx::query_scalar(
+        "SELECT requested_event_id FROM review_report_repair
+         WHERE source_execution_id=? AND state='queued'",
+    )
+    .bind(&first.execution.id)
+    .fetch_one(f.db.pool())
+    .await
+    .expect("repair is queued");
+    // An earlier runtime already acknowledged every event without a wake.
+    sqlx::query(
+        "INSERT INTO event_consumer_cursor (consumer_name, last_sequence, version, updated_at)
+         SELECT 'task-orchestrator-wakes', MAX(sequence), 1, ? FROM domain_event WHERE true
+         ON CONFLICT(consumer_name) DO UPDATE SET
+             last_sequence = excluded.last_sequence,
+             version = event_consumer_cursor.version + 1,
+             updated_at = excluded.updated_at",
+    )
+    .bind(now_rfc3339())
+    .execute(f.db.pool())
+    .await
+    .expect("consumer cursor is past the repair request");
+
+    let runtime = services::OrchestratorRuntime::new(
+        Arc::clone(&f.db),
+        Arc::new(EventBus::new(32)),
+        Arc::new(task_service(&f)),
+    );
+    for (batch_state, expected) in [("paused", 0), ("running", 1), ("running", 1)] {
+        sqlx::query("UPDATE project_plan_batch SET state=?")
+            .bind(batch_state)
+            .execute(f.db.pool())
+            .await
+            .unwrap();
+        runtime.run_once(100).await.expect("runtime recovers");
+        let wakes: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM orchestrator_wake wake
+             JOIN task_coordination c ON c.task_id=wake.task_id
+              AND c.coordinator_task_role_id=wake.task_role_id
+              AND c.coordinator_actor_id=wake.actor_id
+             WHERE wake.event_id=?",
+        )
+        .bind(&request_id)
+        .fetch_one(f.db.pool())
+        .await
+        .unwrap();
+        assert_eq!(wakes, expected, "batch {batch_state}");
+    }
 }
 
 #[tokio::test]

@@ -825,6 +825,19 @@ impl TaskFailureRetryService {
                         .await?
                         && !execution_is_executor_unavailable(&execution)
                     {
+                        // A rejected Project plan is not a failed provider attempt.
+                        // Preserve real failures even if another starter won the race.
+                        if parse_payload(event)["project_plan_start_denied"] == true
+                            && execution.stopped_by.as_deref() == Some("system:dispatch")
+                            && DomainEventRepo::get_event_by_dedupe(
+                                &*self.db,
+                                &format!("execution.provider_start_attempted:{}", execution.id),
+                            )
+                            .await?
+                            .is_none()
+                        {
+                            return Ok(failures);
+                        }
                         failures.push(FailureFact {
                             kind: "execution_failed",
                             id: execution.id,

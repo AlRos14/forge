@@ -14,11 +14,13 @@ use crate::{
     create_sqlite_pool, new_uuid_v4, now_rfc3339, run_migrations, run_migrations_from,
     ActivateReviewCheckpoint, ActorKind, ActorRef, AgentRepo, AgentStatus,
     ApplyReviewCorrectionBatch, ApplyReviewCorrections, ArtifactKind, ArtifactStorageKind,
-    CollaborationRepo, CreateAgent, CreateArtifact, CreateDecision, CreateDomainEvent,
-    CreateExecution, CreateProposal, CreateReviewCorrectionBatch, CreateRoleMembership, CreateTask,
-    CreateWorkUnit, CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome,
-    ExecutionStatus, HumanDecisionRepo, IngestRangeReport, PageRequest, ProjectRepo,
-    ProposalTarget, ProposalTargetKind, ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint,
+    BatchReportRepairState, ClaimOrchestratorWake, CollaborationRepo, CreateAgent, CreateArtifact,
+    CreateDecision, CreateDomainEvent, CreateExecution, CreateOrchestratorWake, CreateProposal,
+    CreateReviewCorrectionBatch, CreateRoleMembership, CreateTask, CreateWorkUnit,
+    CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome, DomainEvent,
+    DomainEventRepo, ExecutionRepo, ExecutionStatus, HumanDecisionRepo, IngestRangeReport,
+    OrchestratorWakeRepo, PageRequest, ProjectRepo, ProposalTarget, ProposalTargetKind,
+    ReserveOrchestratorWakeExecution, ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint,
     ReviewCheckpointReason, ReviewCheckpointRepo, ReviewCheckpointState,
     ReviewCorrectionBatchSource, ReviewCorrectionLink, ReviewFinding, ReviewFindingFilter,
     ReviewFindingLocation, ReviewFindingResolution, ReviewFindingSeverity, ReviewHumanDecision,
@@ -28,9 +30,9 @@ use crate::{
     ReviewSizeThreshold, ReviewTriggerMode, ReviewVerdict, RoleMembershipRepo,
     RoleMembershipStatus, SortBy, SortOrder, SqliteDb, TaskDispatchOperation, TaskDispatchState,
     TaskLifecycleRepo, TaskLifecycleState, TaskRepo, TaskRepositoryRole, TaskRepositorySetRepo,
-    TaskRepositoryWrite, TransitionTaskDispatch, UpdateProject, UpsertQueuedReviewCheckpoint,
-    WorkUnitExecutionRepo, WorkUnitReviewRange, WorkspaceRepo, WorkspaceStatus,
-    WriteProjectReviewPolicy, WriteTaskReviewPolicy,
+    TaskRepositoryWrite, TaskRoleRepo, TransitionTaskDispatch, UpdateProject,
+    UpsertQueuedReviewCheckpoint, WorkUnitExecutionRepo, WorkUnitReviewRange, WorkspaceRepo,
+    WorkspaceStatus, WriteProjectReviewPolicy, WriteTaskReviewPolicy,
 };
 use sqlx::SqlitePool;
 
@@ -1828,10 +1830,10 @@ async fn review_range_checkpoints_are_single_active_immutable_and_exclusive() {
     );
 }
 
-#[tokio::test]
-async fn review_range_checkpoint_moves_in_review_atomically_with_reviewer_admission() {
-    let w = world().await;
-    let active = activated(&w).await;
+async fn reviewer_admission(
+    w: &World,
+    active: &Activated,
+) -> (CreateWorkUnitExecution, CreateDomainEvent) {
     drop_triggers(w.db.pool(), "work_unit", &[]).await;
     ok(
         w.db.pool(),
@@ -1843,8 +1845,7 @@ async fn review_range_checkpoint_moves_in_review_atomically_with_reviewer_admiss
     .await;
     let execution_id = new_uuid_v4();
     let now = now_rfc3339();
-    let write = WorkUnitExecutionRepo::create_for_work_unit(
-        &w.db,
+    (
         CreateWorkUnitExecution {
             execution: CreateExecution {
                 id: execution_id.clone(),
@@ -1894,8 +1895,407 @@ async fn review_range_checkpoint_moves_in_review_atomically_with_reviewer_admiss
             created_at: now,
         },
     )
+}
+
+/// One running batch with an exact current grant for `coordinator`.
+async fn seed_running_batch(w: &World, coordinator_role: &str, coordinator: &str) {
+    let pool = w.db.pool();
+    // The fixture already created integrated work, so seed the prior grant
+    // directly. Keep the actual execution and range admission guards enabled.
+    ok(
+        pool,
+        "DROP TRIGGER project_plan_batch_coordination_authorization_scope_guard",
+        &[],
+    )
+    .await;
+    ok(
+        pool,
+        "UPDATE task_coordination SET mode='prepare_and_execute', authorization_version=2,
+             coordinator_task_role_id=?, coordinator_actor_kind='agent', coordinator_actor_id=?,
+             team_generation=1, team_stale=0, requested_by=? WHERE task_id=?",
+        &[coordinator_role, coordinator, &w.owner, &w.task],
+    )
+    .await;
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch
+             (id, project_id, graph_version, state, preparation_complete, max_parallel_tasks,
+              authorized_by, idempotency_key, created_at, updated_at)
+         SELECT 'batch', project_id, version, 'running', 1, 1, ?, 'key', updated_at, updated_at
+         FROM project_plan WHERE project_id=?",
+        &[&w.owner, &w.project],
+    )
+    .await;
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch_task
+             (batch_id, task_id, state, authorization_baseline_json,
+              coordination_snapshot_json, coordination_snapshot_digest)
+         SELECT 'batch', t.id, 'started', '{}',
+            json_object('task_title', t.title, 'task_description', t.description,
+                'task_repo_id', t.repo_id, 'task_parent_task_id', t.parent_task_id,
+                'authorization_version', 2, 'team_generation', 1, 'team_digest', c.team_digest,
+                'envelope_digest', c.envelope_digest, 'role_id', c.coordinator_task_role_id,
+                'actor_kind', c.coordinator_actor_kind, 'actor_id', c.coordinator_actor_id),
+            c.team_digest
+         FROM task t JOIN task_coordination c ON c.task_id=t.id WHERE t.id=?",
+        &[&w.task],
+    )
+    .await;
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch_coordination_authorization
+            (batch_id, project_id, task_id, authorization_version, authorized_by,
+             expected_batch_version, expected_graph_version, task_version, task_objective_digest,
+             task_title, task_description, task_repo_id, task_parent_task_id, team_generation,
+             team_digest, envelope_digest, unconfigured_default_refresh, mode,
+             role_id, actor_kind, actor_id, created_at)
+         SELECT 'batch', t.project_id, t.id, 2, c.requested_by, 1, p.version, t.version,
+                c.team_digest, t.title, t.description, t.repo_id, t.parent_task_id, 1,
+                c.team_digest, c.envelope_digest, 0, c.mode, c.coordinator_task_role_id,
+                c.coordinator_actor_kind, c.coordinator_actor_id, c.created_at
+         FROM task t JOIN task_coordination c ON c.task_id=t.id
+         JOIN project_plan p ON p.project_id=t.project_id WHERE t.id=?",
+        &[&w.task],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn review_range_batch_binds_all_producers_or_rolls_back_before_provider_start() {
+    let mut guards = EXECUTION_GUARDS.to_vec();
+    guards.extend([
+        "project_task_execution_dependency_guard",
+        "project_plan_batch_execution_attach",
+    ]);
+    let w = world_keeping(&guards).await;
+    let active = activated(&w).await;
+    let pool = w.db.pool();
+    let (input, event) = reviewer_admission(&w, &active).await;
+
+    seed_running_batch(&w, &w.reviewer_role, &w.producer).await;
+    // No origin and then a mixed range with just the head linked both fail.
+    for head_linked in [false, true] {
+        if head_linked {
+            ok(
+                pool,
+                "INSERT INTO project_plan_batch_execution VALUES (?, 'batch', ?, 2)",
+                &[&active.producer_execution, &w.task],
+            )
+            .await;
+        }
+        let result =
+            WorkUnitExecutionRepo::create_for_work_unit(&w.db, input.clone(), event.clone()).await;
+        assert!(matches!(result, Err(DbError::ProjectPlanBatchInactive)));
+        assert_eq!(
+            count(pool, "SELECT COUNT(*) FROM execution WHERE role='reviewer'").await,
+            0
+        );
+        assert_eq!(
+            count(
+                pool,
+                "SELECT COUNT(*) FROM review_checkpoint WHERE state='pending'"
+            )
+            .await,
+            1
+        );
+    }
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch_execution
+         SELECT execution_id, 'batch', task_id, 2 FROM review_range_contributor
+         WHERE range_id=? AND execution_id<>?",
+        &[&active.range.id, &active.producer_execution],
+    )
+    .await;
+    let write = WorkUnitExecutionRepo::create_for_work_unit(&w.db, input, event)
+        .await
+        .expect("exact batch review admitted");
+    let origin: (String, String, i64) = sqlx::query_as(
+        "SELECT batch_id, task_id, authorization_version
+         FROM project_plan_batch_execution WHERE execution_id=?",
+    )
+    .bind(&write.record.id)
+    .fetch_one(pool)
     .await
-    .expect("reviewer admission and checkpoint transition commit together");
+    .expect("review has a durable batch link");
+    assert_eq!(origin, ("batch".to_owned(), w.task, 2));
+}
+
+/// INV-016/018/030/038: an invalid range report is repaired inside a running
+/// batch only by its exact coordinator, event and live grant.
+#[tokio::test]
+async fn review_range_batch_report_repair_admits_and_links_only_its_exact_coordinator() {
+    let mut guards = EXECUTION_GUARDS.to_vec();
+    guards.extend([
+        "project_task_execution_dependency_guard",
+        "project_plan_batch_execution_attach",
+    ]);
+    let w = world_keeping(&guards).await;
+    let active = activated(&w).await;
+    let pool = w.db.pool();
+    let daemon = seed_owned_daemon(&w.db, &w.owner).await;
+    let coordinator = seed_daemon_agent(&w.db, "batch coordinator", &w.owner, &daemon).await;
+    seed_agent_task_role_member(&w.db, &w.task, "orchestrator", &coordinator).await;
+    ok(
+        pool,
+        "UPDATE task_role_capability_configuration SET configuration_json = ?
+         WHERE task_role_id = (SELECT id FROM task_role WHERE task_id = ? AND role = 'orchestrator')",
+        &[
+            r#"{"schema_version":1,"display_label":null,"capabilities":["orchestration"],"rework":null}"#,
+            &w.task,
+        ],
+    )
+    .await;
+    let role = TaskRoleRepo::get_by_task_and_role(&w.db, &w.task, "orchestrator")
+        .await
+        .expect("coordinator role reads")
+        .expect("coordinator role exists");
+    let (review, started) = reviewer_admission(&w, &active).await;
+    seed_running_batch(&w, &role.id, &coordinator).await;
+    ok(
+        pool,
+        "INSERT INTO project_plan_batch_execution
+         SELECT execution_id, 'batch', task_id, 2 FROM review_range_contributor WHERE range_id=?",
+        &[&active.range.id],
+    )
+    .await;
+    let source = WorkUnitExecutionRepo::create_for_work_unit(&w.db, review, started)
+        .await
+        .expect("batch review admitted")
+        .record
+        .id;
+    ok(
+        pool,
+        "UPDATE execution SET status='failed', error=? WHERE id=?",
+        &[
+            "completed Review Execution result could not be materialized: coordination review.report.invalid_findings: resolutions may only name the frozen input findings",
+            &source,
+        ],
+    )
+    .await;
+    let rework = |failure: &str| {
+        let mut input = event(&w.task, &w.owner, &w.task);
+        input.event_type = "task.rework_requested".to_owned();
+        input.entity_type = "task".to_owned();
+        input.actor_type = "system".to_owned();
+        input.actor_id = None;
+        input.payload_json = serde_json::json!({ "failure_ref": failure }).to_string();
+        input
+    };
+    let unrelated = DomainEventRepo::append_event(&w.db, rework("another-execution"))
+        .await
+        .expect("unrelated rework event");
+    let request = DomainEventRepo::append_event(&w.db, rework(&source))
+        .await
+        .expect("repair request event");
+    ok(
+        pool,
+        "INSERT INTO review_report_repair
+             (source_execution_id, task_id, work_unit_id, work_unit_version, checkpoint_id,
+              range_id, input_findings_digest, authorization_version, team_digest,
+              envelope_digest, requested_event_id, state, version, created_at, updated_at)
+         SELECT source.id, source.task_id, source.work_unit_id, source.work_unit_version,
+                frozen.checkpoint_id, frozen.range_id, frozen.input_findings_digest,
+                c.authorization_version, c.team_digest, c.envelope_digest, ?, 'queued', 1,
+                source.updated_at, source.updated_at
+         FROM execution source
+         JOIN work_unit_review_range frozen ON frozen.review_work_unit_id=source.work_unit_id
+         JOIN task_coordination c ON c.task_id=source.task_id WHERE source.id=?",
+        &[&request.id, &source],
+    )
+    .await;
+
+    let wake = |source: &DomainEvent, actor: &str| {
+        let now = now_rfc3339();
+        CreateOrchestratorWake {
+            id: new_uuid_v4(),
+            event_id: source.id.clone(),
+            event_sequence: source.sequence,
+            task_id: w.task.clone(),
+            task_role_id: role.id.clone(),
+            coordination_mode: role.coordination_mode,
+            actor_kind: ActorKind::Agent,
+            actor_id: actor.to_owned(),
+            work_unit_id: None,
+            correlation_id: source.correlation_id.clone(),
+            causation_id: None,
+            causation_depth: 0,
+            policy_ref: "forge.orchestrator.wake-policy".to_owned(),
+            policy_version: 2,
+            policy_digest: "digest".to_owned(),
+            task_role_version: role.version,
+            task_role_policy_json: role.policy_json.clone(),
+            coordination_request_id: None,
+            available_at: now.clone(),
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    };
+    let unlinked = || w.db.list_unlinked_batch_report_repair_events(100);
+    let state = || w.db.batch_report_repair_state(&request.id);
+
+    assert_eq!(
+        state().await.unwrap(),
+        Some(BatchReportRepairState::Current)
+    );
+    assert_eq!(unlinked().await.unwrap(), vec![request.id.clone()]);
+    assert_eq!(
+        w.db.batch_report_repair_state(&unrelated.id).await.unwrap(),
+        None
+    );
+    for (source, actor) in [(&unrelated, &coordinator), (&request, &w.producer)] {
+        assert!(
+            !OrchestratorWakeRepo::admit_orchestrator_wake(&w.db, wake(source, actor))
+                .await
+                .unwrap(),
+            "neither a generic event nor another Actor inherits the batch grant"
+        );
+    }
+    for (change, restore, expected) in [
+        (
+            "UPDATE project_plan_batch SET state='paused' WHERE id='batch'",
+            "UPDATE project_plan_batch SET state='running' WHERE id='batch'",
+            Some(BatchReportRepairState::Waiting),
+        ),
+        (
+            "UPDATE project_plan_batch SET state='revoked' WHERE id='batch'",
+            "UPDATE project_plan_batch SET state='running' WHERE id='batch'",
+            Some(BatchReportRepairState::Inactive),
+        ),
+        // The reviewer WorkUnit moved on, so the frozen request is stale.
+        (
+            "UPDATE work_unit SET version=version+1 WHERE role='reviewer'",
+            "UPDATE work_unit SET version=version-1 WHERE role='reviewer'",
+            None,
+        ),
+    ] {
+        ok(pool, change, &[]).await;
+        assert_eq!(state().await.unwrap(), expected, "{change}");
+        assert!(unlinked().await.unwrap().is_empty(), "{change}");
+        assert!(
+            !OrchestratorWakeRepo::admit_orchestrator_wake(&w.db, wake(&request, &coordinator))
+                .await
+                .unwrap(),
+            "{change}"
+        );
+        ok(pool, restore, &[]).await;
+    }
+
+    let admitted = wake(&request, &coordinator);
+    assert!(
+        OrchestratorWakeRepo::admit_orchestrator_wake(&w.db, admitted.clone())
+            .await
+            .unwrap()
+    );
+    assert!(
+        !OrchestratorWakeRepo::admit_orchestrator_wake(&w.db, wake(&request, &coordinator))
+            .await
+            .unwrap(),
+        "a duplicate delivery reuses the exact wake"
+    );
+    assert!(unlinked().await.unwrap().is_empty());
+
+    let now = now_rfc3339();
+    let lease_owner = "batch-report-repair";
+    let claimed = OrchestratorWakeRepo::claim_orchestrator_wake(
+        &w.db,
+        ClaimOrchestratorWake {
+            lease_owner: lease_owner.to_owned(),
+            now: now.clone(),
+            leased_until: "2099-01-01T00:00:00Z".to_owned(),
+        },
+    )
+    .await
+    .expect("wake claims")
+    .expect("one wake is pending");
+    assert_eq!(claimed.id, admitted.id);
+    let attempt = OrchestratorWakeRepo::reserve_orchestrator_wake_execution(
+        &w.db,
+        ReserveOrchestratorWakeExecution {
+            wake_id: admitted.id.clone(),
+            lease_owner: lease_owner.to_owned(),
+            execution_id: new_uuid_v4(),
+            now: now.clone(),
+        },
+    )
+    .await
+    .expect("attempt reserves");
+    let mut execution = reviewer_admission(&w, &active).await.0.execution;
+    ok(
+        pool,
+        "UPDATE work_unit SET version=version-1 WHERE role='reviewer'",
+        &[],
+    )
+    .await;
+    execution.id = attempt.execution_id.clone();
+    execution.role = "orchestrator".to_owned();
+    execution.agent_id = Some(coordinator.clone());
+    execution.actor_ref = Some(ActorRef::Agent(coordinator.clone()));
+    execution.executor_config_snapshot_json =
+        Some(authorized_agent_execution_snapshot(&w.db, &coordinator).await);
+    let mut start = event(&w.task, &w.owner, &attempt.execution_id);
+    start.event_type = "execution.started".to_owned();
+    start.entity_type = "execution".to_owned();
+    start.actor_type = "agent".to_owned();
+    start.actor_id = Some(coordinator.clone());
+    let turns =
+        "SELECT turn_count FROM task_coordination WHERE coordinator_task_role_id IS NOT NULL";
+    let turns_before = count(pool, turns).await;
+
+    // Revocation wins between reservation and admission.
+    ok(pool, "UPDATE project_plan_batch SET state='revoked'", &[]).await;
+    assert!(ExecutionRepo::create_orchestrator_execution(
+        &w.db,
+        execution.clone(),
+        &admitted.id,
+        attempt.attempt_number,
+        lease_owner,
+        start.clone(),
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        count(
+            pool,
+            "SELECT COUNT(*) FROM execution WHERE role='orchestrator'"
+        )
+        .await,
+        0
+    );
+    assert_eq!(count(pool, turns).await, turns_before);
+
+    ok(pool, "UPDATE project_plan_batch SET state='running'", &[]).await;
+    let (created, _) = ExecutionRepo::create_orchestrator_execution(
+        &w.db,
+        execution,
+        &admitted.id,
+        attempt.attempt_number,
+        lease_owner,
+        start,
+    )
+    .await
+    .expect("the live exact grant admits its coordinator");
+    let link: (String, String, i64) = sqlx::query_as(
+        "SELECT batch_id, task_id, authorization_version
+         FROM project_plan_batch_execution WHERE execution_id=?",
+    )
+    .bind(&created.id)
+    .fetch_one(pool)
+    .await
+    .expect("coordinator has a durable batch link before Provider Start");
+    assert_eq!(link, ("batch".to_owned(), w.task.clone(), 2));
+    assert_eq!(count(pool, turns).await, turns_before + 1);
+}
+
+#[tokio::test]
+async fn review_range_checkpoint_moves_in_review_atomically_with_reviewer_admission() {
+    let w = world().await;
+    let active = activated(&w).await;
+    let (input, event) = reviewer_admission(&w, &active).await;
+    let write = WorkUnitExecutionRepo::create_for_work_unit(&w.db, input, event)
+        .await
+        .expect("reviewer admission and checkpoint transition commit together");
     assert_eq!(
         write.record.work_unit_id.as_deref(),
         Some(active.review_unit.as_str())

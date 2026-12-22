@@ -3270,6 +3270,32 @@ async fn authorized_successor_waits_for_accepted_git_handoff_and_provider_start_
         "the ancestry guard stops dispatch before ProviderStart"
     );
 
+    let failure = DomainEventRepo::get_event_by_dedupe(
+        &*fixture.db,
+        &format!("execution.failed:{}", execution.id),
+    )
+    .await
+    .expect("failure event lookup")
+    .expect("pre-start failure remains visible");
+    let retry = crate::task_failure_retry::TaskFailureRetryService::new(
+        Arc::clone(&fixture.db),
+        Arc::clone(&fixture.event_bus),
+    );
+    assert_eq!(
+        retry.process_domain_event(&failure).await.unwrap(),
+        0,
+        "an invalid handoff consumes no provider retry budget"
+    );
+    let blocked = TaskLifecycleRepo::get_task_lifecycle(&*fixture.db, &successor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(blocked.state, TaskLifecycleState::Blocked);
+    assert_eq!(
+        blocked.reason_kind.as_deref(),
+        Some("project_plan_start_denied")
+    );
+
     let paused_batch: (String, String, Option<String>) = sqlx::query_as(
         "SELECT b.state,bt.state,bt.blocker FROM project_plan_batch b JOIN project_plan_batch_task bt ON bt.batch_id=b.id WHERE b.id=? AND bt.task_id=?",
     )

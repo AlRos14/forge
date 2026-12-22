@@ -631,6 +631,7 @@ impl OrchestratorRuntime {
         run.processed_events +=
             Box::pin(self.recover_completed_review_findings_requests(100)).await?;
         run.admitted_wakes += Box::pin(self.recover_unlinked_new_kind_requests(100)).await?;
+        run.admitted_wakes += Box::pin(self.recover_unlinked_batch_report_repairs(100)).await?;
         run.processed_events += Box::pin(self.recover_completed_new_kind_requests(100)).await?;
 
         for _ in 0..16 {
@@ -695,6 +696,38 @@ impl OrchestratorRuntime {
                     event_id,
                     %error,
                     "unlinked ReviewFindings request remains pending after a source-local recovery error"
+                ),
+            }
+        }
+        Ok(admitted)
+    }
+
+    /// A batch-bound report repair whose event was acknowledged without a wake
+    /// (batch pause, crash, or a version without this origin) reuses its exact
+    /// durable event. Wake identity makes the replay idempotent.
+    async fn recover_unlinked_batch_report_repairs(&self, limit: i64) -> Result<usize> {
+        let mut admitted = 0;
+        for event_id in self
+            .db
+            .list_unlinked_batch_report_repair_events(limit)
+            .await?
+        {
+            let result = async {
+                let Some(event) = DomainEventRepo::get_event(&*self.db, &event_id).await? else {
+                    return Ok(0);
+                };
+                let Some(signal) = self.classify_event(&event).await? else {
+                    return Ok(0);
+                };
+                self.admit_signal(&event, signal).await
+            }
+            .await;
+            match result {
+                Ok(count) => admitted += count,
+                Err(error) => tracing::warn!(
+                    event_id,
+                    %error,
+                    "batch review-report repair remains queued after a source-local recovery error"
                 ),
             }
         }
@@ -1769,6 +1802,9 @@ impl OrchestratorRuntime {
                 &*self.db, task_id,
             )
             .await?;
+        let exact_batch_repair = batch_scoped
+            && self.batch_report_repair_state(event).await?
+                == Some(db::BatchReportRepairState::Current);
         let current_coordination =
             TaskCoordinationRepo::get_task_coordination(&*self.db, task_id).await?;
         let guided_role_id=current_coordination.filter(|c|c.mode != db::TaskCoordinationMode::Manual && c.revoked_at.is_none() && !c.team_stale)
@@ -1830,10 +1866,14 @@ impl OrchestratorRuntime {
                 &signal.target,
             );
             for membership in targets {
-                if batch_scoped && !exact_batch_request && membership.actor_kind == ActorKind::Agent
+                if batch_scoped
+                    && !exact_batch_request
+                    && !exact_batch_repair
+                    && membership.actor_kind == ActorKind::Agent
                 {
                     // A Project batch owns Agent orchestration turns through
-                    // its exact coordination request. Generic events have no
+                    // its exact coordination request or its exact queued
+                    // invalid-report repair. Generic events have no
                     // batch receipt, so they cannot safely start an Agent
                     // Execution under the batch authorization.
                     continue;
@@ -1907,6 +1947,16 @@ impl OrchestratorRuntime {
             }
         }
         Ok(admitted)
+    }
+
+    async fn batch_report_repair_state(
+        &self,
+        event: &DomainEvent,
+    ) -> Result<Option<db::BatchReportRepairState>> {
+        if event.event_type != "task.rework_requested" {
+            return Ok(None);
+        }
+        Ok(self.db.batch_report_repair_state(&event.id).await?)
     }
 
     async fn dispatch_one(&self) -> Result<DispatchOutcome> {
@@ -2018,6 +2068,21 @@ impl OrchestratorRuntime {
             self.fail_wake(&wake, "durable wake WorkUnit context changed")
                 .await?;
             return Ok(DispatchOutcome::Retried);
+        }
+        if wake.actor_kind == ActorKind::Agent {
+            match self.batch_report_repair_state(&source_event).await? {
+                Some(db::BatchReportRepairState::Waiting) => {
+                    self.defer_wake(&wake, "Project batch is paused or its plan changed")
+                        .await?;
+                    return Ok(DispatchOutcome::Retried);
+                }
+                Some(db::BatchReportRepairState::Inactive) => {
+                    self.fail_wake(&wake, "Project batch repair authority is no longer active")
+                        .await?;
+                    return Ok(DispatchOutcome::Retried);
+                }
+                Some(db::BatchReportRepairState::Current) | None => {}
+            }
         }
         let mut coordination_request = coordination_request;
         if source_event.event_type == "task.coordination_requested" {
@@ -2665,9 +2730,11 @@ impl OrchestratorRuntime {
                 // A pause can win after admission even for ordinary event
                 // wakes. Preserve only a proven NoAttempt for the next resume.
                 if evidence == ProviderStartReceiptEvidence::NoAttempt
-                    && TaskLifecycleRepo::get_task_dispatch(&*self.db, &wake.task_id)
+                    && (TaskLifecycleRepo::get_task_dispatch(&*self.db, &wake.task_id)
                         .await?
                         .is_some_and(|dispatch| dispatch.state == db::TaskDispatchState::Paused)
+                        || self.batch_report_repair_state(&source_event).await?
+                            == Some(db::BatchReportRepairState::Waiting))
                 {
                     self.fail_start_execution_if_running(&execution, reason)
                         .await?;

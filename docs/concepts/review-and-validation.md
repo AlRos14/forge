@@ -683,7 +683,9 @@ next normal independent reviewer attempt; Rust rechecks the current grant,
 Actor, role, source wake and frozen subject. Ordinary launch cannot bypass that
 receipt. The authorization and its exact typed coordinator action receipt commit
 together; recovery can finish a receipt for an already durable authorization
-without another model turn or retry grant. The reviewer receives the actual parser/validation failure plus the
+without another model turn or retry grant. The same recovery applies inside a
+Project batch under its live grant, including repairs queued before a restart or
+pause. The reviewer receives the actual parser/validation failure plus the
 full range contract, including the closed P0/P1/P2/P3 severity set. The reviewer
 owns the new judgment and acceptance still requires its valid report and Gates.
 The ordinary failure budget bounds these attempts. Exhaustion stops new work
@@ -702,6 +704,14 @@ rounds and failure retries; increasing it does not accept a report or reset
 consumption.
 
 ### One-time development evidence
+
+An evidence search over an unchanged head is not another review round. When an
+independent report already inspected the same base, head, policy revision and
+Human context, the reviewer reads only what the frozen inputs need. Missing
+proof stays open under its original ID with the sources inspected, the absent
+observation and the minimum permission required. New P0/P1 evidence is still
+reported. Without that earlier report the reviewer receives the complete range
+assignment.
 
 After an independent evidence search, a Project owner or admin can **check
 readiness** for a single eligible finding. This is a local check. The operator

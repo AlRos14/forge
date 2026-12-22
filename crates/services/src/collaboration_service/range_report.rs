@@ -286,9 +286,10 @@ pub(crate) fn validate_range_report(
         bounded(&resolution.finding_id, 64, "resolution finding_id")?;
         bounded(&resolution.evidence, 4096, "resolution evidence")?;
         let Some(finding) = frozen.get(resolution.finding_id.as_str()) else {
-            return Err(invalid_findings(
-                "resolutions may only name the frozen input findings",
-            ));
+            return Err(invalid_findings(format!(
+                "resolutions may only name the frozen input findings; {:?} is not one of them. Copy each finding_id exactly from the frozen input",
+                resolution.finding_id
+            )));
         };
         if claimed
             .insert(resolution.finding_id.as_str(), resolution.outcome)

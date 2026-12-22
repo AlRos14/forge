@@ -330,13 +330,24 @@ recorded directly and is never inferred from an authorization-version change.
 
 While that authorization version remains batch-bound, generic Task events do
 not create Agent coordinator wakes. Batch-bound Agent coordination starts only
-from its typed Scheduler, Quality Replan, Human Replan, or ReviewTriage request; Human-targeted
+from its typed Scheduler, Quality Replan, Human Replan, or ReviewTriage request,
+or from the exact queued repair of an invalid range report; Human-targeted
 collaboration remains available. Terminal events for existing batch-linked
 coordinator Executions continue to reconcile against their exact durable wake,
 attempt, and request. A fresh explicit Human authorization with a new version
 restores generic standalone coordination after the batch is inactive. Provider
 Start checks the batch request and Execution link in its write transaction, so
 a generic wake racing with batch authorization fails closed.
+
+An Agent range review has a frozen subject independent of plan Artifact
+provenance. In the admission transaction Forge follows the successful
+per-repository integration at the frozen head to its producer's batch link.
+The head producer must be a recorded contributor. All contributing Executions
+must belong to the same Task, batch and current authorization. An attribution
+alone grants no execution authority. Without that proof the entire admission
+rolls back, including pending Start and checkpoint changes. This also applies
+when retrying an in-review checkpoint. Provider Start still independently
+revalidates the live grant (INV-008, INV-016, INV-018, INV-030 and INV-033).
 
 ## Review, validation, and Gates
 
@@ -511,7 +522,13 @@ and current coordination grant. The existing failure receipt wakes the current
 orchestrator; only its typed `repair_review_report` action can authorize the next
 normal reviewer admission. The dispatcher supplies the validation failure and
 full frozen contract to the fresh attempt. No report verdict or failed attempt
-is rewritten. Result capture for already-running work remains separate from the
+is rewritten. In a Project batch, the failed reviewer Execution's batch link and
+the repair's pinned authorization version are the exact origin. Wake admission
+checks that live grant under its write lock, and the coordinator Execution is
+linked to the same batch in its admission transaction, so Provider Start applies
+the normal batch fence. A paused batch defers the turn; a revoked or completed
+batch cannot start it. A durable scan admits a repair whose event was already
+acknowledged, and wake identity prevents a second turn. Result capture for already-running work remains separate from the
 failure-budget fence on new admission and Provider Start. INV-016, INV-017,
 INV-018, INV-030 and INV-038 remain binding.
 

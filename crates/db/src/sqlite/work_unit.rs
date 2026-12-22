@@ -504,6 +504,37 @@ async fn validate_work_unit_execution_leases_in_tx(
     Ok(())
 }
 
+/// A scheduled range review has no plan Artifact provenance. Bind it before
+/// the admission, leases, checkpoint transition or pending Start can commit.
+async fn bind_batch_range_review(
+    tx: &mut Transaction<'_, Sqlite>,
+    execution: &Execution,
+) -> Result<()> {
+    let required: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM work_unit_review_range r
+            JOIN task_coordination c ON c.task_id = r.task_id
+            JOIN project_plan_batch_coordination_authorization a
+              ON a.task_id = c.task_id AND a.authorization_version = c.authorization_version
+            WHERE r.review_work_unit_id = ? AND r.task_id = ?
+         )",
+    )
+    .bind(execution.work_unit_id.as_deref())
+    .bind(&execution.task_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if required {
+        let link = sqlx::query(include_str!("batch_range_review.sql"))
+            .bind(&execution.id)
+            .execute(&mut **tx)
+            .await?;
+        if link.rows_affected() != 1 {
+            return Err(DbError::ProjectPlanBatchInactive);
+        }
+    }
+    Ok(())
+}
+
 async fn insert_work_unit_execution_in_tx(
     db: &SqliteDb,
     tx: &mut Transaction<'_, Sqlite>,
@@ -537,6 +568,9 @@ async fn insert_work_unit_execution_in_tx(
         DbError::Sqlx(error) => work_unit_write_error(error),
         error => error,
     })?;
+    if execution.agent_id.is_some() {
+        bind_batch_range_review(tx, &execution).await?;
+    }
     for artifact_id in artifact_input_ids {
         super::collaboration::pin_execution_artifact_input_in_tx(
             tx,

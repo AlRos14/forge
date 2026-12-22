@@ -100,15 +100,48 @@ impl TaskService {
         execution_id: &str,
         error: String,
     ) -> Result<db::Execution> {
+        self.finish_dispatch_failure(execution_id, error, false)
+            .await
+    }
+
+    pub(super) async fn fail_prepared_start(
+        &self,
+        execution_id: &str,
+        error: &ServiceError,
+    ) -> Result<db::Execution> {
+        let plan_denied = matches!(
+            error,
+            ServiceError::Db(
+                db::DbError::ProjectPlanBatchInactive
+                    | db::DbError::ProjectDependencyUnsatisfied
+                    | db::DbError::ProjectPlanApplyIncomplete
+            )
+        );
+        self.finish_dispatch_failure(execution_id, error.to_string(), plan_denied)
+            .await
+    }
+
+    async fn finish_dispatch_failure(
+        &self,
+        execution_id: &str,
+        error: String,
+        plan_denied: bool,
+    ) -> Result<db::Execution> {
         let current = ExecutionRepo::get_by_id(&*self.db, execution_id)
             .await?
             .ok_or_else(|| ServiceError::not_found("execution", execution_id.to_owned()))?;
         let failed_at = now_rfc3339();
-        let event = super::super::execution_status_domain_event(
+        let mut event = super::super::execution_status_domain_event(
             &current,
             &ExecutionStatus::Failed,
             &failed_at,
         );
+        if plan_denied {
+            let mut payload: Value = serde_json::from_str(&event.payload_json)
+                .map_err(|error| ServiceError::invalid_operation(error.to_string()))?;
+            payload["project_plan_start_denied"] = json!(true);
+            event.payload_json = payload.to_string();
+        }
         let update = db::UpdateExecution {
             id: execution_id.to_owned(),
             status: Some(ExecutionStatus::Failed),
@@ -153,7 +186,20 @@ impl TaskService {
         self.revoke_active_workspace_lease_for_execution(&execution.task_id, &execution.id)
             .await;
         super::publish_terminal_execution_event(self, &execution);
-        if should_block_task_for_failed_execution(&execution) {
+        if plan_denied && execution.work_unit_id.is_some() {
+            crate::task_lifecycle::TaskLifecycleService::new(
+                Arc::clone(&self.db),
+                Arc::clone(&self.event_bus),
+            )
+            .block(
+                &execution.task_id,
+                crate::task_lifecycle::LifecycleCause::Execution(execution.id.clone()),
+                "project_plan_start_denied",
+                execution.id.clone(),
+                format!("project-plan-start-denied:{}", execution.id),
+            )
+            .await?;
+        } else if should_block_task_for_failed_execution(&execution) {
             if let Err(error) = self.annotate_dispatch_failure_block(&execution).await {
                 tracing::warn!(
                     execution_id = %execution.id,

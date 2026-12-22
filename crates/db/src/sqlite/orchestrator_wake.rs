@@ -133,11 +133,20 @@ async fn admit_orchestrator_wake_with_autonomy_fence(
                 } else {
                     false
                 };
-            if !exact_batch_request {
+            // A queued invalid-report repair is the other exact origin. Its
+            // immutable source Execution pins the batch and its grant.
+            let exact_report_repair = !exact_batch_request
+                && input.coordination_request_id.is_none()
+                && super::batch_report_repair::load(&mut tx, &input.event_id)
+                    .await?
+                    .is_some_and(|repair| {
+                        repair.admits(&input.task_id, &input.task_role_id, &input.actor_id)
+                    });
+            if !exact_batch_request && !exact_report_repair {
                 // A generic Agent wake cannot inherit a Project batch grant,
                 // and a stale batch request cannot become a standalone turn.
-                // Only the request row and source event bound to the exact
-                // current batch authorization can admit the coordinator.
+                // Only a request or repair whose source event is bound to the
+                // exact current batch authorization can admit the coordinator.
                 tx.rollback().await?;
                 return Ok(false);
             }
