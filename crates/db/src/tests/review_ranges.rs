@@ -12,15 +12,15 @@ use super::{
 };
 use crate::{
     create_sqlite_pool, new_uuid_v4, now_rfc3339, run_migrations, run_migrations_from,
-    ActivateReviewCheckpoint, BatchReportRepairState, ClaimOrchestratorWake,
-    CreateOrchestratorWake, DomainEvent, DomainEventRepo, ExecutionRepo, OrchestratorWakeRepo,
-    ReserveOrchestratorWakeExecution, TaskRoleRepo, ActorKind, ActorRef, AgentRepo, AgentStatus,
+    ActivateReviewCheckpoint, ActorKind, ActorRef, AgentRepo, AgentStatus,
     ApplyReviewCorrectionBatch, ApplyReviewCorrections, ArtifactKind, ArtifactStorageKind,
-    CollaborationRepo, CreateAgent, CreateArtifact, CreateDecision, CreateDomainEvent,
-    CreateExecution, CreateProposal, CreateReviewCorrectionBatch, CreateRoleMembership, CreateTask,
-    CreateWorkUnit, CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome,
-    ExecutionStatus, HumanDecisionRepo, IngestRangeReport, PageRequest, ProjectRepo,
-    ProposalTarget, ProposalTargetKind, ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint,
+    BatchReportRepairState, ClaimOrchestratorWake, CollaborationRepo, CreateAgent, CreateArtifact,
+    CreateDecision, CreateDomainEvent, CreateExecution, CreateOrchestratorWake, CreateProposal,
+    CreateReviewCorrectionBatch, CreateRoleMembership, CreateTask, CreateWorkUnit,
+    CreateWorkUnitExecution, CreateWorkspace, DbError, DecisionOutcome, DomainEvent,
+    DomainEventRepo, ExecutionRepo, ExecutionStatus, HumanDecisionRepo, IngestRangeReport,
+    OrchestratorWakeRepo, PageRequest, ProjectRepo, ProposalTarget, ProposalTargetKind,
+    ReserveOrchestratorWakeExecution, ReviewAttributionKind, ReviewBaseSource, ReviewCheckpoint,
     ReviewCheckpointReason, ReviewCheckpointRepo, ReviewCheckpointState,
     ReviewCorrectionBatchSource, ReviewCorrectionLink, ReviewFinding, ReviewFindingFilter,
     ReviewFindingLocation, ReviewFindingResolution, ReviewFindingSeverity, ReviewHumanDecision,
@@ -30,9 +30,9 @@ use crate::{
     ReviewSizeThreshold, ReviewTriggerMode, ReviewVerdict, RoleMembershipRepo,
     RoleMembershipStatus, SortBy, SortOrder, SqliteDb, TaskDispatchOperation, TaskDispatchState,
     TaskLifecycleRepo, TaskLifecycleState, TaskRepo, TaskRepositoryRole, TaskRepositorySetRepo,
-    TaskRepositoryWrite, TransitionTaskDispatch, UpdateProject, UpsertQueuedReviewCheckpoint,
-    WorkUnitExecutionRepo, WorkUnitReviewRange, WorkspaceRepo, WorkspaceStatus,
-    WriteProjectReviewPolicy, WriteTaskReviewPolicy,
+    TaskRepositoryWrite, TaskRoleRepo, TransitionTaskDispatch, UpdateProject,
+    UpsertQueuedReviewCheckpoint, WorkUnitExecutionRepo, WorkUnitReviewRange, WorkspaceRepo,
+    WorkspaceStatus, WriteProjectReviewPolicy, WriteTaskReviewPolicy,
 };
 use sqlx::SqlitePool;
 
@@ -2239,7 +2239,8 @@ async fn review_range_batch_report_repair_admits_and_links_only_its_exact_coordi
     start.entity_type = "execution".to_owned();
     start.actor_type = "agent".to_owned();
     start.actor_id = Some(coordinator.clone());
-    let turns = "SELECT turn_count FROM task_coordination WHERE coordinator_task_role_id IS NOT NULL";
+    let turns =
+        "SELECT turn_count FROM task_coordination WHERE coordinator_task_role_id IS NOT NULL";
     let turns_before = count(pool, turns).await;
 
     // Revocation wins between reservation and admission.
